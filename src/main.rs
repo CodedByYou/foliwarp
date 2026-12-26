@@ -1,7 +1,9 @@
 use foliwarp::{AssetBundle, MAX_HTML_BYTES, render};
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,10 +14,12 @@ const HELP: &str = "Foliwarp — HTML to PDF
 
 Usage: foliwarp render INPUT.html -o OUTPUT.pdf [FONT ...]
        foliwarp INPUT.html OUTPUT.pdf [FONT ...]
+       foliwarp batch -o DIRECTORY [FONT ...] -- INPUT.html [INPUT.html ...]
        foliwarp --version
 
 Use trusted, self-contained UTF-8 HTML up to 15 MiB.
-Pass the fonts used by the document. Existing files are never overwritten.";
+Pass the fonts used by the document. Existing files are never overwritten.
+Batch loads fonts once and writes one PDF per input to an existing directory.";
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -28,6 +32,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("foliwarp {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if first == "batch" {
+        return batch(args);
+    }
     let input = if first == "render" {
         let path = args.next().ok_or(HELP)?;
         let flag = args.next().ok_or(HELP)?;
@@ -39,18 +46,59 @@ fn run() -> Result<(), Box<dyn Error>> {
         first
     };
     let output = args.next().ok_or(HELP)?;
+    let assets = load_fonts(args)?;
+    print_file(Path::new(&input), Path::new(&output), assets)
+}
+
+fn load_fonts(fonts: impl IntoIterator<Item = OsString>) -> Result<AssetBundle, Box<dyn Error>> {
+    let mut assets = AssetBundle::new();
+    for font in fonts {
+        assets
+            .add_font_file(&font)
+            .map_err(|e| format!("{}: {e}", font.to_string_lossy()))?;
+    }
+    Ok(assets)
+}
+
+fn batch(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let flag = args.next().ok_or(HELP)?;
+    if flag != "-o" && flag != "--output" {
+        return Err(HELP.into());
+    }
+    let dir = std::path::PathBuf::from(args.next().ok_or(HELP)?);
+    if !dir.is_dir() {
+        return Err(format!("{}: expected an existing output directory", dir.display()).into());
+    }
+    let fonts: Vec<_> = args.by_ref().take_while(|x| x != "--").collect();
+    let mut jobs = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for input in args {
+        let name = Path::new(&input).file_name().ok_or(HELP)?;
+        let output = dir.join(name).with_extension("pdf");
+        if !names.insert(output.clone()) || output.try_exists()? {
+            return Err(format!("{}: duplicate or existing output", output.display()).into());
+        }
+        jobs.push((input, output));
+    }
+    if jobs.is_empty() {
+        return Err(HELP.into());
+    }
+    let assets = load_fonts(fonts)?;
+    for (input, output) in jobs {
+        // Clones share the font buffers and isolate each document's embedded images.
+        print_file(Path::new(&input), &output, assets.clone())?;
+    }
+    Ok(())
+}
+
+fn print_file(input: &Path, output: &Path, assets: AssetBundle) -> Result<(), Box<dyn Error>> {
     let mut html = String::new();
-    File::open(&input)
-        .map_err(|e| format!("{}: {e}", input.to_string_lossy()))?
+    File::open(input)
+        .map_err(|e| format!("{}: {e}", input.display()))?
         .take(MAX_HTML_BYTES as u64 + 1)
         .read_to_string(&mut html)?;
-    let mut assets = AssetBundle::new();
-    for font in args {
-        assets.add_font_file(font)?;
-    }
-    let pdf = render(&html, assets)?;
-    let mut dest =
-        File::create_new(&output).map_err(|e| format!("{}: {e}", output.to_string_lossy()))?;
+    let pdf = render(&html, assets).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut dest = File::create_new(output).map_err(|e| format!("{}: {e}", output.display()))?;
     dest.write_all(&pdf)?;
     dest.flush()?;
     Ok(())

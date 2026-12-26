@@ -29,6 +29,24 @@ Here's the sample invoice on macOS with Arial installed.
 
 Open `invoice.pdf` and look for the signature at the bottom of the page. To try another typeface, change the CSS family in the example and pass its regular and bold font files. Use a fresh output filename for each render. The CLI refuses to overwrite existing files.
 
+## Reuse fonts across documents
+
+For a set of invoices with the same fonts, use one process. The CLI loads each font once, then renders the inputs in order. Each document keeps its own HTML and images.
+
+```sh
+mkdir -p printed
+./target/release/foliwarp batch -o printed \
+  "/System/Library/Fonts/Supplemental/Arial.ttf" \
+  "/System/Library/Fonts/Supplemental/Arial Bold.ttf" \
+  -- examples/*.html
+```
+
+The directory must exist. Each input gets its own PDF with the same filename stem. Use distinct names. The command stops on the first error and leaves completed PDFs in place.
+
+For a Rust server, load fonts into an `AssetBundle` once at startup and pass `assets.clone()` to each `render` call. Clones share the font bytes. Repeated renders on the same thread with the same bundle also reuse font registration. Replace the bundle when deploying new font files.
+
+TTF and OTF files can be used directly. WOFF2 files are decompressed when added to the bundle, so repeated loads can be expensive. WOFF1 is unsupported.
+
 ## Writing templates
 
 - Use trusted, self-contained UTF-8 HTML up to 15 MiB, including embedded assets. Render any JavaScript-driven content to static HTML first.
