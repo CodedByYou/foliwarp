@@ -1,0 +1,33 @@
+[package]
+name = "foliwarp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Render self-contained HTML and CSS to PDF in Rust"
+repository = "https://github.com/CodedByYou/foliwarp"
+publish = false
+
+[dependencies]
+fulgur-blitz = { path = "vendor/fulgur-blitz", features = ["chrome-print"] }
+base64 = "0.22"
+data-url = "0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = "=0.1.52"
+
+[workspace]
+resolver = "2"
+exclude = ["vendor"]
+
+[profile.release]
+lto = "fat"
+strip = "symbols"
+
+[patch.crates-io]
+blitz-dom = { path = "vendor/blitz-dom" }
+parley = { path = "vendor/parley" }
+fontique = { path = "vendor/fontique" }
+taffy = { path = "vendor/taffy" }
+krilla = { path = "vendor/krilla" }
+tiny-skia-path = { path = "vendor/tiny-skia-path" }

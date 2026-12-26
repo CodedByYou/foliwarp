@@ -1,0 +1,751 @@
+use super::*;
+
+/// Dispatcher entry for `<table>` elements. Returns `true` when an entry
+/// was inserted into `out.tables` (and any cell descendants registered).
+pub(super) fn try_convert(
+    doc: &BaseDocument,
+    node_id: usize,
+    ctx: &mut super::ConvertContext<'_>,
+    depth: usize,
+    out: &mut crate::drawables::Drawables,
+) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    let Some(elem_data) = node.element_data() else {
+        return false;
+    };
+    if elem_data.name.local.as_ref() != "table" {
+        return false;
+    }
+    convert_table(doc, node, ctx, depth, out);
+    true
+}
+
+fn convert_table(
+    doc: &BaseDocument,
+    node: &Node,
+    ctx: &mut ConvertContext<'_>,
+    depth: usize,
+    out: &mut crate::drawables::Drawables,
+) {
+    let (width, height) = size_in_pt(node.final_layout.size);
+    let style = extract_block_style(node, ctx.assets);
+    let clipping = style.has_overflow_clip();
+    let (opacity, visible) = extract_opacity_visible(node);
+
+    out.tables.insert(
+        node.id,
+        crate::drawables::TableEntry {
+            style,
+            opacity,
+            visible,
+            id: extract_block_id(node),
+            layout_size: Some(Size { width, height }),
+            width,
+            cached_height: height,
+            clip_descendants: Vec::new(),
+        },
+    );
+
+    let mark = clipping.then(|| out.draw_mark());
+
+    // A page break discards the fractional position of the rows above it.
+    // Recover the first body row origin on each continuation page.
+    let cells = node.layout_children.borrow();
+    let ids = cells.as_deref().unwrap_or_default();
+    // A table immediately following a page-spanning table starts at the
+    // latter's local outer edge, including any fractional part lost at the break.
+    if let Some((parent, page, end, local_end)) = out.continued_table_end.take()
+        && node.layout_parent.get() == parent
+        && (node.unrounded_layout.location.y - end).abs() < 0.001
+    {
+        // Carry the page-local bottom through a contiguous second table.
+        let raw = &node.unrounded_layout;
+        if ctx.pagination_geometry.get(&node.id).is_some_and(|g|
+            g.fragments.len() == 1 && g.fragments[0].page_index == page)
+        {
+            out.continued_table_end = Some((parent, page, end + raw.size.height,
+                local_end + raw.size.height));
+        }
+        for &id in ids {
+            let Some(cell) = doc.get_node(id) else { continue };
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if geom.fragments.len() != 1 || geom.fragments[0].page_index != page { continue; }
+            let offset = local_end + cell.unrounded_layout.location.y - geom.fragments[0].y.to_f32();
+            if offset.abs() < 1.0 { out.cell_y.insert(id, offset); }
+        }
+    }
+    if ctx.pagination_geometry.get(&node.id).is_some_and(|g| g.is_split()) {
+        if !ctx.column_styles.get(&node.id).is_some_and(|s|s.clone_decoration==Some(true)) {
+            out.split_cells.insert(node.id);
+        }
+        for &id in ids {
+            if ctx.pagination_geometry.get(&id).is_some_and(|g| g.is_split() && !g.is_repeat) {
+                out.split_cells.insert(id);
+                if node.collapsed_borders.is_none() && out.split_cells.contains(&node.id)
+                    && !ctx.column_styles.get(&id).is_some_and(|s| s.clone_decoration == Some(true))
+                {
+                    out.split_row_frames.insert(node.id);
+                    out.split_row_frames.insert(id);
+                }
+            }
+        }
+    }
+    let mut page_padding = 0.0;
+    let mut page_bottoms = std::collections::BTreeMap::<u32, f32>::new();
+    if let Some(table) = ctx.pagination_geometry.get(&node.id)
+        && table.fragments.len() > 1
+        // A cut within a cell already has a physical continuation height.
+        // Rebasing the next row would erase small nonzero remainders.
+        && !ids.iter().any(|id| ctx.pagination_geometry.get(id)
+            .is_some_and(|g| !g.is_repeat && g.fragments.len() > 1))
+        && let Some(first) = table.fragments.first()
+        && let Some(last) = table.fragments.last()
+    {
+        let mut first_row = std::collections::BTreeMap::<u32, f32>::new();
+        let mut body_top = f32::INFINITY;
+        for &id in ids {
+            let Some(cell) = doc.get_node(id) else { continue };
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if geom.is_repeat || geom.fragments.len() != 1 { continue; }
+            let y = cell.unrounded_layout.location.y;
+            let fragment = &geom.fragments[0];
+            if fragment.page_index < last.page_index {
+                page_bottoms.entry(fragment.page_index)
+                    .and_modify(|v| *v = v.max(y + cell.unrounded_layout.size.height))
+                    .or_insert(y + cell.unrounded_layout.size.height);
+            }
+            body_top = body_top.min(y);
+            first_row.entry(geom.fragments[0].page_index)
+                .and_modify(|v| *v = v.min(y)).or_insert(y);
+        }
+        let mut padding = 0.0;
+        let mut ancestor = node.layout_parent.get();
+        while let Some(n) = ancestor.and_then(|id| doc.get_node(id)) {
+            if n.unrounded_layout.padding.top > 0.0
+                && !(ctx.pagination_geometry.get(&n.id).is_some_and(|g| g.is_split())
+                    && n.element_data().is_some_and(|e| matches!(e.name.local.as_ref(),"td" | "th"))
+                    && !ctx.column_styles.get(&n.id).is_some_and(|s|s.clone_decoration == Some(true))) {
+                padding = n.unrounded_layout.padding.top;
+            }
+            ancestor = n.layout_parent.get();
+        }
+        page_padding = padding;
+        let repeats_header = ids.iter().any(|other| ctx.pagination_geometry.get(other)
+            .is_some_and(|row| row.is_repeat));
+        for &id in ids {
+            let Some(cell) = doc.get_node(id) else { continue };
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if geom.is_repeat || geom.fragments.len() != 1 { continue; }
+            let f = &geom.fragments[0];
+            if f.page_index <= first.page_index { continue; }
+            // A reallocated row already has its page-local origin.
+            if f.height.to_f32() > cell.final_layout.size.height
+                || (f.y.to_f32() == 0. && cell.collapsed_borders.is_none() && padding == 0.
+                    && node.final_layout.border.top == 0. && node.final_layout.padding.top == 0.)
+            { continue; }
+            let local = padding + body_top + (cell.unrounded_layout.location.y - first_row[&f.page_index]);
+            let offset = local - f.y.to_f32();
+            if offset.abs() < 3.0 {
+                // The resumed row starts at the shared edge's center, with
+                // no fresh table block-start inset. This does not alter
+                // the separately accounted outer end of the table.
+                let at_edge = f.y.to_f32() == 0. && padding == 0.
+                    && cell.collapsed_borders.as_ref().is_some_and(|e| e[0].0 > 0.)
+                    && cell.unrounded_layout.location.y == first_row[&f.page_index]
+                    && node.unrounded_layout.padding.top == 0.
+                    && !repeats_header;
+                let phase = if at_edge { 0. } else { offset };
+                out.cell_y.insert(id, phase);
+                if f.page_index == last.page_index
+                    && let Some(edges) = cell.collapsed_borders.as_ref()
+                    && edges[2].3
+                {
+                    let raw = &node.unrounded_layout;
+                    let end = cell.unrounded_layout.location.y + cell.unrounded_layout.size.height + edges[2].0 * 0.5;
+                    if (raw.size.height - end).abs() < 0.001 {
+                        out.continued_table_end = Some((node.layout_parent.get(), f.page_index,
+                            raw.location.y + raw.size.height,
+                            local + cell.unrounded_layout.size.height + edges[2].0 * 0.5));
+                    }
+                }
+            }
+        }
+    }
+    // Resolve a nested table's cells from their containing cell's
+    // physical origin. A snapped stitched offset can be on the other
+    // side of a half-border after the containing row changes page.
+    if !out.cell_y.is_empty() && node.collapsed_borders.is_some()
+        && let Some(owner) = node.layout_parent.get()
+        && let Some(&phase) = out.cell_y.get(&owner)
+        && doc.get_node(owner).is_some_and(|cell| cell.collapsed_borders.is_some())
+        && let Some(outer) = ctx.pagination_geometry.get(&owner)
+        && let [parent] = outer.fragments.as_slice()
+        && parent.page_index > 0 && parent.y.to_f32() == 0.
+        && ctx.pagination_geometry.get(&node.id).is_some_and(|g| !g.is_split())
+    {
+        let top = parent.y.to_f32() + phase + node.unrounded_layout.location.y;
+        for &id in ids {
+            let Some(cell) = doc.get_node(id) else { continue };
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            let [f] = geom.fragments.as_slice() else { continue };
+            if f.page_index == parent.page_index && !geom.is_repeat {
+                let local = top + cell.unrounded_layout.location.y;
+                out.cell_y.insert(id, local - f.y.to_f32());
+            }
+        }
+    }
+    // At a break between complete rows a rowspan can continue
+    // beside a shared edge. Close only the cells ending on that edge.
+    if page_bottoms.is_empty() && node.collapsed_borders.is_some()
+        && let Some(g) = ctx.pagination_geometry.get(&node.id)
+        && let [first, second] = g.fragments.as_slice()
+        && first.page_index < second.page_index
+    {
+        let mut end = f32::NEG_INFINITY;
+        let mut start = f32::INFINITY;
+        for &id in ids {
+            let Some(cell) = doc.get_node(id) else { continue };
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            let [f] = geom.fragments.as_slice() else { continue };
+            let raw = &cell.unrounded_layout;
+            if f.page_index == first.page_index {
+                end = end.max(raw.location.y + raw.size.height);
+            } else if f.page_index == second.page_index {
+                start = start.min(raw.location.y);
+            }
+        }
+        if end == start {
+            page_bottoms.insert(first.page_index, end);
+        }
+    }
+    // A physical page cut can create a new perimeter. Keep these on
+    // the existing fragment closure path.
+    // A later cell's background can cover an earlier segment because
+    // the current painter interleaves fills and borders. Trimming that
+    // later edge is only safe when all cell backgrounds are clear.
+    let join = node.collapsed_borders.is_some()
+        && ctx.pagination_geometry.get(&node.id).is_some_and(|g| !g.is_repeat)
+        && ids.iter().all(|&id| doc.get_node(id).is_some_and(|n|
+            n.primary_styles().is_some_and(|s|
+                s.clone_background_color().resolve_to_absolute(&s.clone_color()).is_transparent()
+                && s.clone_background_image().0.iter().all(|i|
+                    matches!(i, ::style::values::computed::image::Image::None)))));
+    // Walk table children to recurse cells.
+    for &child_id in &node.children {
+        let Some(child_node) = doc.get_node(child_id) else {
+            continue;
+        };
+        let is_thead = is_table_section(child_node, "thead");
+        collect_table_cells(doc, child_id, is_thead, join, ctx, depth, out);
+    }
+
+    let segmented = join && segment_rules(doc, node, ids, ctx, out).is_some();
+    // Paint an adjoining nested table frame in the background phase
+    // before the neighbouring cell's inline replacement is composited.
+    if !clipping && node.collapsed_borders.is_none() && visible && opacity == 1. {
+        for pair in ids.windows(2) {
+            let [before,after] = *pair else {continue};
+            let (Some(first), Some(second)) = (doc.get_node(before),doc.get_node(after)) else {continue};
+            if first.parent != second.parent { continue; }
+            let ([image],[nested]) = (first.children.as_slice(),second.children.as_slice()) else {continue};
+            if !out.block_styles.get(image).is_some_and(|e|e.style.empty_image_frame) {continue;}
+            if !out.tables.get(nested).is_some_and(|e| e.visible && e.opacity==1.
+                && e.style.rule_segments.is_some() && !e.style.has_overflow_clip()) { continue; }
+            if [before,after].iter().all(|id| out.block_styles.get(id).is_none_or(|b|
+                !b.style.has_overflow_clip() && b.visible && b.opacity==1. && b.style.background_color.is_none()
+                && b.style.background_layers.is_empty())) {
+                out.visible_overflow.push((before,*nested));
+            }
+        }
+    }
+    // Repeated headers have a new subpixel origin on continuation pages.
+    if !page_bottoms.is_empty() {
+        for &id in ids {
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if !geom.is_repeat || geom.fragments.len() < 2 { continue; }
+            let Some(cell) = doc.get_node(id) else { continue };
+            let Some(block) = out.block_styles.get_mut(&id) else { continue };
+            let raw = &cell.unrounded_layout;
+            let snap = &cell.final_layout;
+            let inset = raw.padding.top + raw.border.top - snap.padding.top - snap.border.top;
+            let mut original = inset;
+            let mut cursor = Some(cell);
+            while let Some(n) = cursor {
+                original += n.unrounded_layout.location.y - n.final_layout.location.y;
+                cursor = n.layout_parent.get().and_then(|id| doc.get_node(id));
+            }
+            let repeated = page_padding + raw.location.y - geom.fragments[1].y.to_f32() + inset;
+            if (repeated - original).abs() < 1.0 {
+                block.style.repeat_baseline_delta =
+                    ((repeated + 0.5).floor() - (original + 0.5).floor()) * 0.75;
+            }
+        }
+    }
+    // The next row owns a shared horizontal edge in continuous layout.
+    // When it lands on another page, close the preceding fragment as well.
+    // A segmented grid already emits that edge at its page boundary.
+    if !segmented && !page_bottoms.is_empty() {
+        for &id in ids {
+            let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if geom.is_repeat || geom.fragments.len() != 1 { continue; }
+            let Some(&end) = page_bottoms.get(&geom.fragments[0].page_index) else { continue };
+            let Some(cell) = doc.get_node(id) else { continue };
+            let raw = &cell.unrounded_layout;
+            if (raw.location.y + raw.size.height - end).abs() < 0.01
+                && let Some(block) = out.block_styles.get_mut(&id)
+                && let Some(edges) = block.style.collapsed_borders.as_mut()
+                && edges[2].0.to_f32() > 0.0
+            {
+                edges[2].1 = true;
+            }
+        }
+    }
+    if let Some(mark) = mark {
+        let descendants: Vec<usize> = out
+            .drawn_since(mark)
+            .into_iter()
+            .filter(|&id| id != node.id)
+            .collect();
+        if let Some(entry) = out.tables.get_mut(&node.id) {
+            entry.clip_descendants = descendants;
+        }
+    }
+}
+
+fn is_table_section(node: &Node, section_name: &str) -> bool {
+    if let Some(elem) = node.element_data() {
+        elem.name.local.as_ref() == section_name
+    } else {
+        false
+    }
+}
+
+// A spanning cell suppresses interior edges but not the track boundaries
+// along its perimeter. Keep the earliest source owner for each segment.
+// For uniform rules, both axes can win at a corner of the same owner.
+fn segment_rules(doc: &BaseDocument, node: &Node, ids: &[usize], ctx: &ConvertContext<'_>,
+    out: &mut crate::drawables::Drawables) -> Option<()> {
+    use blitz_dom::node::SpecialElementData;
+    let SpecialElementData::TableRoot(table) = &node.element_data()?.special_data else {return None};
+    let roots = &ctx.pagination_geometry.get(&node.id)?.fragments;
+    let root = roots.first()?;
+    let split = roots.len()>1;
+    let mut width = 0;
+    let mut height = 0;
+    for (_, [_,_,r,b]) in table.cell_tracks() {
+        width = width.max(r);
+        height = height.max(b);
+    }
+    if width==0 || height==0 || width.checked_mul(height)? > ids.len()*8 {return None;}
+    // A row can move as a unit. Reuse logical edge ownership, but
+    // resolve the start and end on each side of the cut independently.
+    // Fall back for repeated rows, a split within a row, or a page
+    // without an untransformed single-page cell to anchor its rules.
+    let mut rows = if split { vec![None;height] } else {Vec::new()};
+    let mut coordinates = vec![None;width+height+2];
+    let (xs,ys) = coordinates.split_at_mut(width+1);
+    let mut phases = vec![false;width+height+2];
+    let (xc,yc) = phases.split_at_mut(width+1);
+    let mut color = None;
+    // The two entries at a grid point own the horizontal and vertical
+    // segments that start there. Absent segments never win intersections.
+    let stride = width+2;
+    let mut owners = vec![[usize::MAX;2];stride*(height+2)];
+    let index = |x:usize,y:usize| (y+1)*stride + x+1;
+    let mut budget = ids.len()*12;
+    for (order,(id,[l,t,r,b])) in table.cell_tracks().enumerate() {
+        if ids.get(order)!=Some(&id) || l>=r || t>=b { return None; }
+        let n = doc.get_node(id)?;
+        let cell = out.block_styles.get(&id)?;
+        let style = &cell.style;
+        let edges = style.collapsed_borders?;
+        let tint = *color.get_or_insert(style.border_colors[0]);
+        if tint[3]!=255 || style.border_colors != [tint;4] || edges.iter().any(|e|e.0.to_f32()!=0.75)
+            || !style.border_styles.iter().all(|s|matches!(s, crate::draw_primitives::BorderStyleValue::Solid
+                | crate::draw_primitives::BorderStyleValue::Inset | crate::draw_primitives::BorderStyleValue::Outset))
+            || !cell.visible || cell.opacity!=1. || out.transforms.contains_key(&id) { return None; }
+        let geom = ctx.pagination_geometry.get(&id)?;
+        let frag = geom.fragments.first()?;
+        let [dt,dr,db,dl] = style.edge_delta;
+        [yc[t],xc[r],yc[b],xc[l]] = style.edge_phase;
+        let x = frag.x.to_f32()-root.x.to_f32();
+        let size = n.final_layout.size;
+        if *xs[l].get_or_insert(x+dl/0.75) != x+dl/0.75
+            || *xs[r].get_or_insert(x+size.width+dr/0.75) != x+size.width+dr/0.75 {return None;}
+        if split {
+            if geom.is_repeat || style.has_overflow_clip() || geom.fragments.len()>b-t {return None;}
+            if b==t+1 {
+                let start = frag.y.to_f32()+dt/0.75;
+                let end = (frag.y.to_f32()+frag.height.to_f32()+db/0.75).round();
+                let row = rows[t].get_or_insert((frag.page_index,start,end,id,frag.x.to_f32(),frag.y.to_f32()));
+                if row.0!=frag.page_index || row.1!=start {return None;}
+                row.2=row.2.max(end);
+            }
+        } else {
+            if geom.fragments.len()!=1 || frag.page_index!=root.page_index {return None;}
+            let y = frag.y.to_f32()-root.y.to_f32();
+            if *ys[t].get_or_insert(y+dt/0.75)!=y+dt/0.75
+                || *ys[b].get_or_insert(y+size.height+db/0.75)!=y+size.height+db/0.75 {return None;}
+        }
+        budget = budget.checked_sub(r-l+b-t)?;
+        for i in l..r {
+            for j in [t,b] {let slot=&mut owners[index(i,j)][0]; *slot=(*slot).min(order);}
+        }
+        for j in t..b {
+            for i in [l,r] {let slot=&mut owners[index(i,j)][1]; *slot=(*slot).min(order);}
+        }
+    }
+    // A merged track without a separate physical start has zero extent.
+    for i in (1..width).rev() {if xs[i].is_none(){xs[i]=xs[i+1];xc[i]=xc[i+1];}}
+    for j in 1..height {if ys[j].is_none(){ys[j]=ys[j-1];yc[j]=yc[j-1];}}
+    // Validate the complete plan before suppressing individual cell edges.
+    if split {
+        for (id,[_,t,_,b]) in table.cell_tracks() {
+            let mut fragments = ctx.pagination_geometry.get(&id)?.fragments.iter();
+            let mut previous = None;
+            for row in &rows[t..b] {
+                let page = (*row)?.0;
+                if previous != Some(page) {
+                    if fragments.next()?.page_index!=page {return None;}
+                    previous = Some(page);
+                }
+            }
+            if fragments.next().is_some() {return None;}
+        }
+    }
+    let mut plans = Vec::with_capacity(if split {roots.len()} else {0});
+    let mut lo=0;
+    for root in roots {
+        let (hi,anchor,dx,dy) = if split {
+            let (page,_,_,id,ax,ay) = (*rows.get(lo)?)?;
+            if page!=root.page_index {return None;}
+            let mut hi=lo;
+            while hi<height {
+                let (next,y,end,_,_,_)=rows[hi]?;
+                if next!=page {break;}
+                if hi>lo && ys[hi]!=Some(y) {return None;}
+                ys[hi]=Some(y);
+                ys[hi+1]=Some(end);
+                hi+=1;
+            }
+            (hi,Some(id),root.x.to_f32()-ax,-ay)
+        } else {(height,None,0.,0.)};
+        let mut parts=Vec::with_capacity((hi-lo)*(width+1)*2);
+        for j in lo..=hi {
+            for i in 0..=width {
+                let start=index(i,j);
+                for axis in [1,0] {
+                    if axis==1 && j==hi {continue;}
+                    let owner=owners[start][axis];
+                    if owner==usize::MAX {continue;}
+                    let end=start+if axis==0 {1} else {stride};
+                    let extension = |p:usize, at_end:bool| {
+                        let h = owners[p][0].min(owners[p-1][0]);
+                        let v = if split && p/stride == lo+1 {owners[p][1]}
+                            else {owners[p][1].min(owners[p-stride][1])};
+                        let grow = if h==usize::MAX || v==usize::MAX {
+                            if axis==0 {xc[i+usize::from(at_end)]}else{yc[j+usize::from(at_end)]}
+                        } else { (owner==h.min(v))==at_end };
+                        if grow {1.} else {0.}
+                    };
+                    let a=if split && lo>0 && j==lo && axis==1 {0.} else {extension(start,false)};
+                    let z=extension(end,true);
+                    // Coincident tracks still have a painted join. A horizontal
+                    // cap survives a merged column. A vertical through an empty
+                    // row starts at the previous join instead of skipping it.
+                    let part=if axis==0 {
+                        let len = xs[i+1]?-xs[i]?+z-a;
+                        let cap = xs[i] != xs[width] && xs[i] == xs[i+1] && owners[start][1]==usize::MAX && owners[start-stride][1]==usize::MAX;
+                        [xs[i]?+a,ys[j]?,if cap {len.max(1.)} else {len},1.]
+                    } else {
+                        let a = if j>0 && j+1<height && ys[j]==ys[j-1] && owners[start][0]==usize::MAX
+                            && owners[start-1][0]==usize::MAX {0.} else {a};
+                        [xs[i]?,ys[j]?+a,1.,ys[j+1]?-ys[j]?+z-a]
+                    };
+                    let [x,y,w,h] = part;
+                    let clipped = if split && lo>0 {y.min(0.)} else {0.};
+                    if w>0. && h+clipped>0. {
+                        parts.push([x+dx,y-clipped+dy,w,h+clipped].map(|v|v*0.75));
+                    }
+                }
+            }
+        }
+        if let Some(id) = anchor {
+            plans.push((id,parts.into_boxed_slice()));
+        } else {
+            let style=&mut out.tables.get_mut(&node.id)?.style;
+            style.border_colors[0]=color?;
+            style.rule_segments=Some(parts.into_boxed_slice());
+        }
+        lo=hi;
+    }
+    if lo!=height {return None;}
+    for (id,parts) in plans {
+        let style = &mut out.block_styles.get_mut(&id)?.style;
+        style.border_colors[0]=color?;
+        style.rule_segments=Some(parts);
+    }
+    for id in ids {
+        if let Some(edges)=out.block_styles.get_mut(id)?.style.collapsed_borders.as_mut() {
+            for edge in edges {edge.1=false;}
+        }
+    }
+    Some(())
+}
+
+fn collect_table_cells(
+    doc: &BaseDocument,
+    node_id: usize,
+    is_header: bool,
+    join: bool,
+    ctx: &mut ConvertContext<'_>,
+    depth: usize,
+    out: &mut crate::drawables::Drawables,
+) {
+    if depth >= MAX_DOM_DEPTH {
+        return;
+    }
+    let Some(node) = doc.get_node(node_id) else {
+        return;
+    };
+
+    let layout_children_guard = node.layout_children.borrow();
+    let effective_children = layout_children_guard.as_deref().unwrap_or(&node.children);
+    for &child_id in effective_children {
+        let Some(child_node) = doc.get_node(child_id) else {
+            continue;
+        };
+        if matches!(&child_node.data, NodeData::Comment) {
+            continue;
+        }
+        if is_non_visual_element(child_node) {
+            continue;
+        }
+
+        if child_node.flags.contains(blitz_dom::node::NodeFlags::COLLAPSED_CELL) {
+            continue;
+        }
+        let cw = child_node.final_layout.size.width.as_px().in_pt();
+        let ch = child_node.final_layout.size.height.as_px().in_pt();
+
+        let child_effective_is_empty = child_node
+            .layout_children
+            .borrow()
+            .as_deref()
+            .unwrap_or(&child_node.children)
+            .is_empty();
+        if ch == Pt::ZERO && cw == Pt::ZERO && !child_effective_is_empty {
+            let child_is_header = is_header || is_table_section(child_node, "thead");
+            collect_table_cells(doc, child_id, child_is_header, join, ctx, depth + 1, out);
+            continue;
+        }
+
+        if ch == Pt::ZERO && cw == Pt::ZERO {
+            continue;
+        }
+
+        // Actual cell — recurse via convert_node so its block / paragraph
+        // entries land in the standard maps.
+        convert_node(doc, child_id, ctx, depth + 1, out);
+        // A stretched row may grow on the next page even when the cell
+        // itself fits in one piece. Paint its allocated border box.
+        if let Some(g) = ctx.pagination_geometry.get(&child_id)
+            && let [frag] = g.fragments.as_slice()
+            && frag.page_index > 0 && frag.height.to_f32() > child_node.final_layout.size.height
+            && let Some(size) = out.block_styles.get_mut(&child_id).and_then(|e|e.layout_size.as_mut())
+        {
+            size.height = frag.height.in_pt();
+        }
+        if let Some(entry) = out.block_styles.get_mut(&child_id)
+            && entry.style.collapsed_borders.is_some()
+        {
+            if join {
+                use blitz_dom::node::NodeFlags;
+                let flags = child_node.flags;
+                // A row-spanning edge can own the closing intersection
+                // ahead of the preceding cell of the final row.
+                entry.style.join_open_only = child_node.attr("rowspan".into())
+                    .is_some_and(|v| v.parse::<u16>().is_ok_and(|n| n>1));
+                entry.style.join_trim = [flags.contains(NodeFlags::JOIN_LEFT),
+                    flags.contains(NodeFlags::JOIN_RIGHT), flags.contains(NodeFlags::JOIN_TOP)
+                        && ctx.pagination_geometry.get(&child_id).is_some_and(|g|g.fragments.first()
+                            .is_some_and(|f| f.y.to_f32()>0.))];
+            }
+            let mut cursor = Some(child_node);
+            let mut dx = 0.0;
+            let mut dy = 0.0;
+            while let Some(n) = cursor {
+                dx += n.unrounded_layout.location.x - n.final_layout.location.x;
+                dy += n.unrounded_layout.location.y - n.final_layout.location.y;
+                cursor = n.layout_parent.get().and_then(|id| doc.get_node(id));
+            }
+            dy = out.cell_y.get(&child_id).copied().unwrap_or(dy);
+            let size = child_node.unrounded_layout.size;
+            let snap = child_node.final_layout.size;
+            let raw = [dy, dx + size.width - snap.width, dy + size.height - snap.height, dx];
+            for (i, value) in raw.into_iter().enumerate() {
+                let origin = if i % 2 == 1 { out.print_origin_x } else { 0.0 };
+                let outer = (value - origin).floor() + origin;
+                entry.style.edge_delta[i] = outer * 0.75;
+                entry.style.edge_phase[i] = value - outer >= 0.5;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // --- overflow: hidden on <table> — clip_descendants path ---
+    //
+    // A table with `overflow: hidden` (or any non-Visible overflow) triggers
+    // `has_overflow_clip()` → `clipping = true` → `draw_mark()` fires →
+    // the `if let Some(mark) = mark { ... entry.clip_descendants = ... }` block
+    // executes (lines 62–70 of table.rs). Without this test that entire block
+    // is dead from the test runner's perspective.
+    #[test]
+    fn table_overflow_hidden_produces_valid_pdf() {
+        let html = "<!DOCTYPE html><html><body>\
+            <table style=\"overflow: hidden; width: 200px;\">\
+                <tr><td style=\"width: 100px; height: 20px;\">Cell</td></tr>\
+            </table>\
+            </body></html>";
+        let pdf = crate::engine::Engine::builder()
+            .build()
+            .render(html)
+            .expect("render");
+        assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    // Targeted assertion: `clip_descendants` must be non-empty for a table
+    // with `overflow: hidden` that contains real cell content.  This verifies
+    // the assignment `entry.clip_descendants = descendants` (table.rs:70)
+    // rather than just confirming the engine doesn't panic.
+    #[test]
+    fn table_overflow_hidden_populates_clip_descendants() {
+        use crate::units::F32Units;
+        use std::ops::DerefMut;
+
+        let html = "<!DOCTYPE html><html><body>\
+            <table style=\"overflow: hidden; width: 200px;\">\
+                <tr><td style=\"width: 100px; height: 20px;\">A</td></tr>\
+            </table>\
+            </body></html>";
+
+        let mut doc = crate::blitz_adapter::parse_and_layout(
+            html,
+            595.0_f32.as_px(),
+            842.0_f32.as_px(),
+            &[],
+            true,
+        );
+        let column_styles = crate::blitz_adapter::extract_column_style_table(&doc, &[]);
+        let multicol_geometry = crate::multicol_layout::run_pass(doc.deref_mut(), &column_styles);
+        let pagination_geometry = crate::pagination_layout::run_pass(doc.deref_mut(), 842.0);
+        let running_store = crate::gcpm::running::RunningElementStore::new();
+        let mut ctx = crate::convert::ConvertContext {
+            running_store: &running_store,
+            assets: None,
+            font_cache: Default::default(),
+            string_set_by_node: Default::default(),
+            counter_ops_by_node: Default::default(),
+            bookmark_by_node: Default::default(),
+            column_styles,
+            multicol_geometry,
+            pagination_geometry,
+            link_cache: Default::default(),
+            viewport_size_px: Some((595.0, 842.0)),
+        };
+        let d = crate::convert::dom_to_drawables(&doc, &mut ctx);
+
+        assert!(!d.tables.is_empty(), "table entry must exist");
+        let has_clipped = d.tables.values().any(|t| !t.clip_descendants.is_empty());
+        assert!(
+            has_clipped,
+            "a table with overflow: hidden must have non-empty clip_descendants"
+        );
+    }
+
+    // --- comment node inside <tbody> ---
+    //
+    // HTML5 keeps comment nodes inside their table-section parent rather than
+    // foster-parenting them. `collect_table_cells` must skip them via the
+    // `NodeData::Comment` guard (table.rs:104) rather than trying to lay them
+    // out, so the real cell content still reaches the drawable maps.
+    #[test]
+    fn table_comment_in_tbody_produces_valid_pdf() {
+        let html = "<!DOCTYPE html><html><body>\
+            <table>\
+                <tbody>\
+                    <!-- comment node exercises NodeData::Comment guard -->\
+                    <tr><td>Cell</td></tr>\
+                </tbody>\
+            </table>\
+            </body></html>";
+        let pdf = crate::engine::Engine::builder()
+            .build()
+            .render(html)
+            .expect("render");
+        assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    // Regression: a table entry must be created even when the only content
+    // before the first real row is an HTML comment.
+    #[test]
+    fn table_comment_before_rows_still_registers_table_entry() {
+        use crate::units::F32Units;
+        use std::ops::DerefMut;
+
+        let html = "<!DOCTYPE html><html><body>\
+            <table>\
+                <tbody>\
+                    <!-- comment before rows -->\
+                    <tr><td style=\"width:50px;height:20px\">A</td></tr>\
+                </tbody>\
+            </table>\
+            </body></html>";
+
+        let mut doc = crate::blitz_adapter::parse_and_layout(
+            html,
+            595.0_f32.as_px(),
+            842.0_f32.as_px(),
+            &[],
+            true,
+        );
+        let column_styles = crate::blitz_adapter::extract_column_style_table(&doc, &[]);
+        let multicol_geometry = crate::multicol_layout::run_pass(doc.deref_mut(), &column_styles);
+        let pagination_geometry = crate::pagination_layout::run_pass(doc.deref_mut(), 842.0);
+        let running_store = crate::gcpm::running::RunningElementStore::new();
+        let mut ctx = crate::convert::ConvertContext {
+            running_store: &running_store,
+            assets: None,
+            font_cache: Default::default(),
+            string_set_by_node: Default::default(),
+            counter_ops_by_node: Default::default(),
+            bookmark_by_node: Default::default(),
+            column_styles,
+            multicol_geometry,
+            pagination_geometry,
+            link_cache: Default::default(),
+            viewport_size_px: Some((595.0, 842.0)),
+        };
+        let d = crate::convert::dom_to_drawables(&doc, &mut ctx);
+
+        assert!(
+            !d.tables.is_empty(),
+            "table entry must be present in drawables even when tbody has a leading comment"
+        );
+        // Stronger assertion: the cell content must also have been converted.
+        // `collect_table_cells` inserts `<td>` content via `convert_node`, which
+        // produces paragraph entries for inline text. A non-empty `paragraphs`
+        // map proves `collect_table_cells` walked past the comment and processed
+        // the real `<tr><td>` — something `!d.tables.is_empty()` alone cannot
+        // verify, since `TableEntry` is inserted before the child walk.
+        assert!(
+            !d.paragraphs.is_empty(),
+            "cell content must be converted to paragraph drawables, \
+             proving collect_table_cells walked past the comment node"
+        );
+    }
+}
