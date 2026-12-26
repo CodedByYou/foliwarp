@@ -1,6 +1,8 @@
 # Foliwarp
 
-Render HTML and CSS to PDF in Rust, without launching a browser. Give the CLI a template and its fonts and it writes a PDF in one process. No browser pool or background service required.
+Render HTML and CSS to PDF in Rust, without launching a browser.
+
+Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](https://github.com/fulgur-rs/fulgur) and adds a **Chromium print compatibility layer**. Its goal is to give you the same line breaks, page breaks and printed appearance you’d get from Chrome 159. The CLI takes your HTML and fonts and writes a PDF in one process.
 
 [![Foliwarp — Five Pixels. Watch the 72-second film](docs/film.jpg)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4)
 
@@ -34,9 +36,15 @@ Open `invoice.pdf` and look for the signature at the bottom of the page. To try 
 - Supply the fonts used by your design. A different font can change line breaks and pagination. For inline images, use double-quoted sources such as `<img src="data:image/png;base64,…">`.
 - Check your own templates before deploying. This is an early release tested on Apple silicon. CSS support and complex page breaks are still evolving.
 
-## How it works
+## What Foliwarp adds to Blitz
 
-Foliwarp builds on Fulgur and Blitz. Stylo resolves CSS, Taffy computes box geometry, and Parley shapes and lays out text. The print engine splits content across pages, then writes PDF text, images and vector graphics with Krilla. Skia handles selected paint effects.
+A fraction of a pixel can push the last word onto another line and send a signature to page two. By the time the PDF writer sees the text, that page break has already happened. That’s why Foliwarp applies Chromium’s print rules throughout the rendering process.
+
+1. **Layout.** Blitz uses Stylo to resolve CSS, Taffy to size and position boxes, and Parley to shape text. Foliwarp’s [layout patches](vendor/blitz-dom/src/layout) adjust how the engine measures tables, positions text and rounds fractional coordinates.
+2. **Pagination.** Foliwarp’s [print layout code](vendor/fulgur-blitz/src/pagination_layout.rs) builds on Fulgur to decide where content breaks, which margins carry across a break and where split elements resume on the next page.
+3. **PDF output.** The [renderer](vendor/fulgur-blitz/src/render.rs) translates each page’s layout into PDF coordinates and drawing operations. It uses Krilla to write text, images and vector graphics, and Skia for effects such as [box shadows](vendor/fulgur-blitz/src/print_shadow.rs).
+
+Chrome 159 is the [reference for comparison](#what-zero-pixels-means). You don’t need Chromium installed to render a document.
 
 The [Rust API](src/lib.rs) exposes `render(html, assets)`, `AssetBundle` and `Engine`. Build from this workspace so Cargo applies the renderer patches in [Cargo.toml](Cargo.toml). Run `cargo test --release --locked` to check image registration, input validation and the CLI.
 
