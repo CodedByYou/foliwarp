@@ -43,9 +43,17 @@ mkdir -p printed
 
 The directory must exist. Each input gets its own PDF with the same filename stem. Use distinct names. The command stops on the first error and leaves completed PDFs in place.
 
-For a Rust server, load fonts into an `AssetBundle` once at startup and pass `assets.clone()` to each `render` call. Clones share the font bytes. Repeated renders on the same thread with the same bundle also reuse font registration. Replace the bundle when deploying new font files.
+For a Rust server, build one `AssetBundle` at startup and pass `assets.clone()` to each `render` call. Clones share font bytes. Repeated renders on the same thread with the same bundle also reuse font registration. Replace the bundle when deploying new font files.
 
-TTF and OTF files can be used directly. WOFF2 files are decompressed when added to the bundle, so repeated loads can be expensive. WOFF1 is unsupported.
+```rust
+let assets = foliwarp::AssetBundle::from_font_files(["regular.woff2", "bold.woff2"])?;
+let first = foliwarp::render(first_html, assets.clone())?;
+let second = foliwarp::render(second_html, assets.clone())?;
+```
+
+TTF and OTF files load directly. The CLI and `from_font_files` can decompress consecutive WOFF2 files concurrently on up to four threads, including the caller. They register faces in input order. This trades some CPU time and peak memory for faster startup. Use `add_font_file` in a loop when you prefer sequential decoding. WOFF1 is unsupported.
+
+To measure both loaders on your machine, run `cargo run --release --locked --example woff_timing -- fonts/*.woff2`. The example checks that decoded bytes and order match and reports median and p95 load time for 100 paired runs.
 
 ## Writing templates
 

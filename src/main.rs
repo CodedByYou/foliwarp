@@ -46,18 +46,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         first
     };
     let output = args.next().ok_or(HELP)?;
-    let assets = load_fonts(args)?;
+    let assets = AssetBundle::from_font_files(args)?;
     print_file(Path::new(&input), Path::new(&output), assets)
-}
-
-fn load_fonts(fonts: impl IntoIterator<Item = OsString>) -> Result<AssetBundle, Box<dyn Error>> {
-    let mut assets = AssetBundle::new();
-    for font in fonts {
-        assets
-            .add_font_file(&font)
-            .map_err(|e| format!("{}: {e}", font.to_string_lossy()))?;
-    }
-    Ok(assets)
 }
 
 fn batch(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -83,7 +73,7 @@ fn batch(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>>
     if jobs.is_empty() {
         return Err(HELP.into());
     }
-    let assets = load_fonts(fonts)?;
+    let assets = AssetBundle::from_font_files(fonts)?;
     for (input, output) in jobs {
         // Clones share the font buffers and isolate each document's embedded images.
         print_file(Path::new(&input), &output, assets.clone())?;

@@ -1,5 +1,7 @@
 //! AssetBundle for managing CSS, fonts, and images.
 
+mod font_files;
+
 use crate::error::Error;
 use crate::error::Result;
 use std::collections::HashMap;
