@@ -1,0 +1,13 @@
+[package]
+name = "foliwarp-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+foliwarp = { path = "../.." }
+serde_json = "1"

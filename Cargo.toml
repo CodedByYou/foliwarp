@@ -17,6 +17,8 @@ data-url = "0.3"
 mimalloc = "=0.1.52"
 
 [workspace]
+members = ["bindings/native"]
+default-members = ["."]
 resolver = "2"
 exclude = ["vendor"]
 

@@ -8,6 +8,19 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 [Watch Five Pixels (MP4)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4) · [Subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.srt) · [Example invoice](examples/invoice.html)
 
+## Use Foliwarp from C# or Go
+
+The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. Build the local NuGet package for .NET 10 on Apple silicon or link the Go package with cgo.
+
+```csharp
+using Foliwarp;
+
+using var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf");
+byte[] pdf = renderer.Render(html);
+```
+
+[Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#net-10) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
+
 ## Print your first page
 
 Install Rust 1.95 or newer with Cargo and a native compiler toolchain. On macOS, install the Xcode command line tools. The first build needs network access for crates and Rust-Skia's native libraries. A target without cached Skia binaries may require a source build.

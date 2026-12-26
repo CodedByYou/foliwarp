@@ -773,6 +773,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "foliwarp-native"
+version = "0.1.0"
+dependencies = [
+ "foliwarp",
+ "serde_json",
+]
+
+[[package]]
 name = "font-types"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -2,3 +2,7 @@
 *.pdf
 .DS_Store
 *.swp
+/bindings/dotnet/**/bin/
+/bindings/dotnet/**/obj/
+*.nupkg
+*.snupkg
