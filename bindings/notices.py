@@ -20,7 +20,11 @@ with Path(sys.argv[1]).open("w", encoding="utf-8") as out:
         if package.get("license_file"):
             licenses.append(root / package["license_file"])
         if package["name"] == "skia-bindings":
-            licenses.append(root / "skia/LICENSE")
+            # Prebuilt Skia archives can omit the source checkout.
+            license_path = root / "skia/LICENSE"
+            if not license_path.is_file():
+                license_path = Path(__file__).resolve().parents[1] / "licenses/Skia.txt"
+            licenses.append(license_path)
         for path in sorted(licenses):
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             if text and text not in seen:

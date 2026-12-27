@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [release/windows-x64]
-    paths: ['bindings/dotnet/**', '.github/workflows/windows-bindings.yml']
+    paths: ['bindings/notices.py', 'licenses/Skia.txt', 'bindings/dotnet/**', '.github/workflows/windows-bindings.yml']
 permissions:
   contents: read
   actions: read
