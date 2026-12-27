@@ -562,15 +562,33 @@ fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
 // Split print RGBA directly into the two PDF planes. Preserve the
 // original alpha for neighbour selection and only dilate into RGB.
 // The caller verifies non-zero dimensions and the bounded buffer size.
-fn print_planes(pixels: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>) {
+fn print_planes(
+    reader: &mut png::Reader<Cursor<&[u8]>>,
+    frame: Option<&[u8]>,
+    width: usize,
+    height: usize,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let stride = width.div_ceil(64);
     let mut coverage = vec![0u64; height * stride];
     let mut rgb = vec![0; width*height*3];
     let mut alpha = vec![0; width*height];
-    for (((source, color), mask), flags) in pixels.chunks_exact(width*4)
-        .zip(rgb.chunks_exact_mut(width*3)).zip(alpha.chunks_exact_mut(width))
-        .zip(coverage.chunks_exact_mut(stride))
+    // Reuse the decoder's row scratch instead of materializing the entire
+    // RGBA image. Only final planes and immutable coverage survive each row.
+    for (y, ((color, mask), flags)) in rgb.chunks_exact_mut(width * 3)
+        .zip(alpha.chunks_exact_mut(width))
+        .zip(coverage.chunks_exact_mut(stride)).enumerate()
     {
+        let row;
+        let source = if let Some(pixels) = frame {
+            &pixels[y * width * 4..(y + 1) * width * 4]
+        } else {
+            row = reader.next_row().map_err(|e| e.to_string())?
+                .ok_or_else(|| "missing PNG row".to_string())?;
+            row.data()
+        };
+        if source.len() != width * 4 {
+            return Err("unexpected PNG row size".into());
+        }
         for (((chunk, dst), a8), bits) in source.chunks(256)
             .zip(color.chunks_mut(192)).zip(mask.chunks_mut(64)).zip(flags)
         {
@@ -609,6 +627,10 @@ fn print_planes(pixels: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>
             }
             *bits = occupied;
         }
+    }
+    // As in next_frame(), flush the remaining IDAT data and surface errors.
+    if frame.is_none() && reader.next_row().map_err(|e| e.to_string())?.is_some() {
+        return Err("unexpected extra PNG row".into());
     }
     for y in 0..height {
         let vertical = |col| {
@@ -649,7 +671,7 @@ fn print_planes(pixels: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>
             }
         }
     }
-    (rgb,alpha)
+    Ok((rgb, alpha))
 }
 
 fn decode_png(data: &[u8]) -> Result<Repr, String> {
@@ -659,27 +681,35 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
     let mut reader = decoder
         .read_info()
         .map_err(|e| e.to_string().to_ascii_lowercase())?;
-    let mut img_data = vec![0; reader.output_buffer_size()];
-    let _ = reader
-        .next_frame(&mut img_data)
-        .map_err(|e| e.to_string())?;
     let (color_type, bit_depth) = reader.output_color_type();
     let info = reader.info();
+    let size = reader.output_buffer_size();
     if matches!((color_type, bit_depth), (ColorType::Rgba, BitDepth::Eight))
-        && img_data.len() <= 12 * 1024 * 1024 && info.animation_control.is_none()
+        && size <= 12 * 1024 * 1024 && info.animation_control.is_none()
     {
         let (w, h) = (info.width as usize, info.height as usize);
-        if w != 0 && h != 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(img_data.len()) {
-            let (colors, mask) = print_planes(&img_data, w, h);
-            drop(img_data);
+        if w != 0 && h != 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(size) {
+            let (colors, mask) = if info.interlaced {
+                // Adam7 produces partial rows. Keep the existing complete-frame path.
+                let mut pixels = vec![0; size];
+                reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
+                print_planes(&mut reader, Some(&pixels), w, h)?
+            } else {
+                print_planes(&mut reader, None, w, h)?
+            };
+            drop(reader);
+            let color_channel = deflate_encode(&colors);
+            drop(colors);
             return Ok(Repr::Sampled(SampledRepr {
-                color_channel: deflate_encode(&colors),
+                color_channel,
                 alpha_channel: mask.iter().any(|&a| a != 255).then(|| deflate_encode(&mask)),
                 bits_per_component: BitsPerComponent::Eight,
             }));
         }
     }
-
+    let mut img_data = vec![0; size];
+    reader.next_frame(&mut img_data).map_err(|e| e.to_string())?;
+    let (color_type, bit_depth) = reader.output_color_type();
     let color_space = match color_type {
         ColorType::Rgb => ColorSpace::RGB,
         ColorType::Rgba => ColorSpace::RGBA,

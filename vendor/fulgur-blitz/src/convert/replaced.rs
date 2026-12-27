@@ -104,6 +104,10 @@ pub(super) fn resolve_image_dimensions(
     css_w: Option<f32>,
     css_h: Option<f32>,
 ) -> (f32, f32) {
+    // A definite pair already determines both axes, regardless of aspect.
+    if let (Some(w), Some(h)) = (css_w, css_h) {
+        return (w, h);
+    }
     let (iw, ih) = ImageRender::decode_dimensions(data, format).unwrap_or((1, 1));
     let iw = iw as f32;
     let ih = ih as f32;

@@ -1010,7 +1010,12 @@ fn walk_for_style_import_presence(doc: &HtmlDocument, node_id: usize, depth: usi
         && el.name.local.as_ref() == "style"
     {
         let css = style_text(doc, &node.children);
-        return css.contains('@') && !crate::gcpm::parser::extract_top_level_import_hrefs(&css).is_empty();
+        // Only an at-keyword can introduce an import. Escaped identifiers
+        // still use the full parser. False positives are harmless.
+        let possible = css.contains('\\') || css.split('@').skip(1).any(|tail| {
+            tail.as_bytes().get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"import"))
+        });
+        return possible && !crate::gcpm::parser::extract_top_level_import_hrefs(&css).is_empty();
     }
     node.children
         .iter()
