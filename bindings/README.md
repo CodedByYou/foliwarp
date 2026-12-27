@@ -2,7 +2,7 @@
 
 The Go and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML and returns a managed copy of the PDF. There is no browser or HTTP server involved.
 
-This preview was tested on macOS arm64 with Rust 1.100, Go 1.25 and .NET 10. Use trusted templates. A native crash can terminate the host. If a fault must be isolated, run the CLI in a separate process.
+Use trusted templates. A native crash can terminate the host. If a fault must be isolated, run the CLI in a separate process.
 
 ## Build the native library
 
@@ -15,9 +15,38 @@ export REL="$PWD/target/release"
 
 This builds the CLI and `libfoliwarp_native.dylib`. Both wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
 
+## .NET Framework 4.8 and .NET 10
+
+Download the `.nupkg` from the [preview release](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.2) to a folder configured as a local NuGet source. Use PackageReference.
+
+```xml
+<ItemGroup>
+  <PackageReference Include="Foliwarp" Version="0.1.1-preview.2" />
+</ItemGroup>
+```
+
+Windows applications should run as x64. Set Platform target to x64 and disable Prefer 32-bit. The .NET Framework target copies `foliwarp_native.dll` beside the executable. Keep it there during deployment. The .NET 10 package also supports macOS on Apple silicon.
+
+```csharp
+using Foliwarp;
+
+// Load fonts once and reuse the renderer across requests.
+using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
+{
+    byte[] pdf = renderer.Render(html);
+}
+```
+
+The [Framework smoke app](dotnet/FrameworkSmoke/Program.cs) exercises concurrent rendering, disposal and the 15 MiB UTF-8 limit. To run it with the release package, use the .NET 10 SDK and .NET Framework 4.8 targeting pack on Windows.
+
+```powershell
+dotnet build bindings/dotnet/FrameworkSmoke -c Release --source C:\packages
+.\bindings\dotnet\FrameworkSmoke\bin\Release\net48\FrameworkSmoke.exe
+```
+
 ## .NET 10
 
-Build a local NuGet package. The native library is included for `osx-arm64` only. Use a fresh local package cache when rebuilding the same preview version.
+To build your own package on macOS, use the following commands. Local packages contain only the native binaries available at pack time. Pass `-p:WindowsNativeDir=/path/to/directory` to include a separately built Windows x64 DLL. Use a fresh local package cache when rebuilding the same preview version.
 
 ```sh
 mkdir -p target/packages
@@ -32,12 +61,13 @@ dotnet build bindings/dotnet/Smoke -c Release --no-restore
 To install the package in another .NET 10 project, replace the paths below with the project file and local package directory.
 
 ```sh
-dotnet add MyApp.csproj package Foliwarp --version 0.1.0-preview.1 --source /path/to/target/packages
+dotnet add MyApp.csproj package Foliwarp --version 0.1.1-preview.2 --source /path/to/target/packages
 ```
 
 ```csharp
 using Foliwarp;
 
+// Load fonts once.
 using var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf");
 byte[] pdf = renderer.Render(html);
 ```

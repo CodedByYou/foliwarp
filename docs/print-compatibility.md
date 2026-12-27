@@ -1,0 +1,26 @@
+# What Foliwarp implements
+
+Stylo, the CSS style engine used by Firefox, resolves which declarations apply to an element. For example, a signature might have a particular font, a fixed line height and a request to avoid page breaks. Several more decisions determine whether it fits on the first page of a PDF.
+
+Foliwarp builds on Blitz and Fulgur. The repository carries changes at the stages where those decisions happen.
+
+| Stage | Decisions that affect the printed result | Source |
+| --- | --- | --- |
+| Layout | Table sizing, grid track contributions, available space and intrinsic dimensions | [Blitz tables](../vendor/blitz-dom/src/layout/table.rs), [Taffy grid](../vendor/taffy/src/compute/grid/track_sizing.rs) |
+| Text | Glyph advances, right-to-left placement, baselines, line formation and wrapping | [Parley](../vendor/parley/src/layout/data.rs), [inline layout](../vendor/fulgur-blitz/src/convert/inline_root.rs) |
+| Pagination | Print scale, where a box splits, which rows repeat and how content continues on the next sheet | [Fragmentation](../vendor/fulgur-blitz/src/pagination_layout.rs), [columns](../vendor/fulgur-blitz/src/multicol_layout.rs) |
+| PDF generation | Page transforms, glyph placement, border paths, clips, image color and alpha | [Print coordinates](../vendor/fulgur-blitz/src/render.rs), [PDF operators](../vendor/krilla/src/content.rs), [images](../vendor/krilla/src/graphics/image.rs) |
+
+A small difference in a glyph advance can move a word onto the next line. That extra line can push the signature onto another sheet. Correcting the final drawing coordinates would leave the page break wrong. This is why the compatibility changes span the layout and PDF libraries.
+
+## Checking a match
+
+Use the same self-contained HTML, fonts, paper size, margins, scale and background settings in Chrome 159 and Foliwarp. Inspect page breaks and glyph origins first. Then rasterize both PDFs with the same viewer settings and resolution and compare the resulting pixels. Repeat with other viewers and resolutions to catch differences in clipping, path precision or font rendering.
+
+A zero difference describes the tested inputs and viewer settings. It does not imply identical PDF bytes, accessibility information, selectable text or support for arbitrary web pages. Chrome is a reference for testing. The renderer runs without it.
+
+## Optional paired font sources
+
+Ordinary font files need no extra configuration. For a trusted pipeline that prepares fonts with an `Fsrc` table, `FOLIWARP_FONT_SOURCE_DIR` can point to an absolute directory of corresponding original fonts. The first two bytes of the table give a big-endian unsigned ID. A nonzero ID selects `<id>.ttf` in that directory for outline generation. The files must share the prepared fonts' glyph numbering. Without a usable source the renderer keeps the supplied font.
+
+Set the directory before starting the process and keep the mapping immutable. Restart to change it. See [glyph outline generation](../vendor/krilla/src/text/type3.rs).
