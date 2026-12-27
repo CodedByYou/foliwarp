@@ -12,20 +12,21 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Use Foliwarp from C# or Go
 
-**Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. For C#, choose the build that has the API you need.
+**Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. [NuGet preview.4](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) adds .NET 8 support and stream output.
 
-| Build | Targets | When to use it |
+| C# API | Targets | Use it for |
 | --- | --- | --- |
-| [NuGet preview.3](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) | .NET 10 and .NET Framework 4.8 | You need a complete PDF as a byte array. |
-| [Build from source](bindings/README.md#build-a-local-nuget-package) | .NET 8, .NET 10 and .NET Framework 4.8 | You need .NET 8 or direct stream output. Async writes are available on .NET 8 and 10. |
+| `Render` | .NET 8, .NET 10 and .NET Framework 4.8 | A complete PDF as a byte array |
+| `RenderTo` | All three targets | File and synchronous response streams |
+| `RenderToAsync` | .NET 8 and .NET 10 | Asynchronous ASP.NET Core delivery |
 
-For preview.3, enable **Include prerelease** in Visual Studio or run the following command.
+For preview.4, enable **Include prerelease** in Visual Studio or run the following command.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.3
+dotnet add package Foliwarp --version 0.1.1-preview.4
 ```
 
-For an ASP.NET Core endpoint using the source build and an injected singleton, write to the response directly.
+For an ASP.NET Core endpoint using an injected singleton, write to the response directly.
 
 ```csharp
 response.ContentType = "application/pdf";
@@ -34,7 +35,7 @@ await renderer.RenderToAsync(html, response.Body, cancellationToken);
 
 See [ASP.NET Core setup and load testing](docs/aspnet-core.md), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs). The .NET bindings support Windows x64 and Apple silicon. Framework 4.8 requires Windows x64.
 
-**New in preview.3** — Improved print layout, image sizing and font handling. Use `Render(html)` for standard print CSS. For templates that rely on Paged.js conventions, try [`RenderPagedJs(html)`](bindings/dotnet/README.md#paged-media) or pass `--paged-js` before the CLI command. Both paths run without JavaScript.
+Use `Render(html)` for standard print CSS. For templates that rely on Paged.js conventions, try [`RenderPagedJs(html)`](bindings/dotnet/README.md#paged-media) or pass `--paged-js` before the CLI command. Both paths run without JavaScript.
 
 [Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#build-a-local-nuget-package) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
 

@@ -9,6 +9,7 @@
     <PlatformTarget Condition="'$(TargetFramework)' == 'net48'">x64</PlatformTarget>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../Foliwarp/Foliwarp.csproj" />
+    <ProjectReference Condition="'$(FoliwarpTestVersion)' == ''" Include="../Foliwarp/Foliwarp.csproj" />
+    <PackageReference Condition="'$(FoliwarpTestVersion)' != ''" Include="Foliwarp" Version="[$(FoliwarpTestVersion)]" />
   </ItemGroup>
 </Project>

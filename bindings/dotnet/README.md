@@ -10,28 +10,28 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 
 | Use case | Method | Availability |
 | --- | --- | --- |
-| Sign a PDF, save a byte array or supply a known content length | `Render` | Preview.3 and source builds |
-| Write to a file or a classic ASP.NET response | `RenderTo` | Source build, all three targets |
-| Write an ASP.NET Core response | `await RenderToAsync` | Source build, .NET 8 and .NET 10 |
+| Sign a PDF, save a byte array or supply a known content length | `Render` | All three targets |
+| Write to a file or a classic ASP.NET response | `RenderTo` | All three targets |
+| Write an ASP.NET Core response | `await RenderToAsync` | .NET 8 and .NET 10 |
 
-Use [the local package instructions](https://github.com/CodedByYou/foliwarp/blob/main/bindings/README.md#build-a-local-nuget-package) for .NET 8 and stream output. If `Render` already meets your needs, keep it. Use the equivalent `RenderPagedJs`, `RenderPagedJsTo` or `RenderPagedJsToAsync` method for supported Paged.js CSS conventions.
+**New in preview.4** — .NET 8 support, synchronous stream output on all targets and asynchronous writes on .NET 8 and 10. If `Render` already meets your needs, keep it. Use the equivalent `RenderPagedJs`, `RenderPagedJsTo` or `RenderPagedJsToAsync` method for supported Paged.js CSS conventions.
 
-## Install preview.3 from NuGet.org
+## Install preview.4 from NuGet.org
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.3
+dotnet add package Foliwarp --version 0.1.1-preview.4
 ```
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
 
 | Target | Supported runtime |
 | --- | --- |
-| .NET 10 | Windows x64 or macOS on Apple silicon |
+| .NET 8 and .NET 10 | Windows x64 or macOS on Apple silicon |
 | .NET Framework 4.8 | Windows x64 |
 
 On Windows, install the Microsoft Visual C++ x64 runtime and run the application as x64. For .NET Framework, turn off **Prefer 32-bit**, keep `foliwarp_native.dll` in the application output and use a 64-bit IIS application pool.
 
-## .NET 10 with ASP.NET Core
+## .NET 8 and .NET 10 with ASP.NET Core
 
 Place your fonts in a `Fonts` folder under the content root and include them in deployment. Register a singleton in `Program.cs`. The host disposes it at shutdown. The optional startup render moves first-use work out of the first request.
 
@@ -91,8 +91,6 @@ byte[] pdf = MvcApplication.Pdf.Render(html);
 
 ## Writing directly to a stream
 
-These APIs are available in the source build after preview.3. The published 0.1.1-preview.3 package only has the byte-array methods.
-
 For a classic ASP.NET handler with a shared renderer, set the content type before writing. Use one destination per request.
 
 ```csharp
@@ -109,11 +107,11 @@ renderer.RenderPagedJsTo(html, file);
 
 Both methods render the full document in native memory, then write synchronously in chunks of at most 64 KiB. They leave the destination open, at its new position, without flushing it. A render error writes no bytes. A destination error can leave partial output and propagates to the caller. Discard that partial document.
 
-On .NET 8 and .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For asynchronous HTTP delivery, use the following source-build API.
+On .NET 8 and .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For asynchronous HTTP delivery, use the following async API.
 
 ## Async delivery in ASP.NET Core on .NET 8 and .NET 10
 
-The source build adds a .NET 8 target. The published preview.3 package targets .NET 10 and .NET Framework 4.8. With the singleton registration above, replace the invoice endpoint with this handler.
+With the singleton registration above, replace the invoice endpoint with this handler.
 
 ```csharp
 app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
@@ -148,7 +146,7 @@ This example writes PDFs next to the HTML files and replaces existing PDFs with 
 
 ## Paged media
 
-Use `renderer.Render(html)` for ordinary print CSS, including `@page` rules. Preview.3 improves image sizing, embedded fonts, font fallback and pagination. If your template relies on Paged.js conventions such as `.pagedjs_page` selectors, opt in per document on the same renderer.
+Use `renderer.Render(html)` for ordinary print CSS, including `@page` rules. If your template relies on Paged.js conventions such as `.pagedjs_page` selectors, opt in per document on the same renderer.
 
 ```csharp
 byte[] pdf = renderer.RenderPagedJs(html);

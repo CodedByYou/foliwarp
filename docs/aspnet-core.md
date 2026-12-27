@@ -1,8 +1,8 @@
 # Serving PDFs from ASP.NET Core
 
-The source build adds .NET 8 alongside .NET 10 and .NET Framework 4.8. The asynchronous output methods are available on .NET 8 and .NET 10. The published 0.1.1-preview.3 package predates these changes.
+Install [Foliwarp 0.1.1-preview.4](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) for .NET 8, .NET 10 or .NET Framework 4.8. The async methods require .NET 8 or .NET 10.
 
-[Build the local package](../bindings/README.md#build-a-local-nuget-package) before using this example. If your existing `Render` endpoint meets its latency and memory targets, keep it. Switch to `RenderToAsync` when the client needs a download and you can avoid storing a managed copy of the PDF.
+If your existing `Render` endpoint meets its latency and memory targets, keep it. Switch to `RenderToAsync` when the client needs a download and you can avoid storing a managed copy of the PDF.
 
 ## Write to the response
 
@@ -115,6 +115,6 @@ Verify the effective setting with `System.Runtime.GCSettings.IsServerGC`. Use `t
 
 ## Input buffering
 
-The source build reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
+Preview.4 reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
 
 For IIS tests, check the active GC mode inside the worker, use a separate application pool for each run, and repeat the tests in reverse order. Compare the same allocation strategy with both GC modes before adopting a host-wide change. In a short experiment, a reduced allocation rate can simply postpone the first collection.

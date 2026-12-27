@@ -47,3 +47,13 @@ jobs:
           if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD/invoice.pdf"),0,5) -ne '%PDF-') {
             throw 'Expected a PDF'
           }
+      - name: Verify installed .NET 8 and 10 streaming APIs
+        shell: pwsh
+        run: |
+          $env:NUGET_PACKAGES += '-stream'
+          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tfm in 'net8.0','net10.0') {
+            dotnet "bindings/dotnet/StreamSmoke/bin/Release/$tfm/StreamSmoke.dll" "$env:WINDIR/Fonts/arial.ttf"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
