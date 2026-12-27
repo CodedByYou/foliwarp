@@ -2,7 +2,9 @@
 
 Render HTML and CSS to PDF in Rust, without launching a browser.
 
-Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](https://github.com/fulgur-rs/fulgur) and adds a **Chromium print compatibility layer**. Its goal is to give you the same line breaks, page breaks and printed appearance you’d get from Chrome 159. The CLI takes your HTML and fonts and writes a PDF in one process. [How the compatibility layer works](docs/print-compatibility.md)
+**Pixel-perfect parity with Chrome 159 on 91 benchmark pages.** Every page matched at 96, 144, 300 and 600 DPI across five rendering configurations. [See the results and test conditions](#what-zero-pixels-means).
+
+Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](https://github.com/fulgur-rs/fulgur). Its [Chromium print compatibility layer](docs/print-compatibility.md) applies Chrome’s layout, pagination and painting rules throughout the pipeline. The CLI takes your HTML and fonts and writes a PDF in one process.
 
 [![Foliwarp — Five Pixels. Watch the 72-second film](docs/film.jpg)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4)
 
@@ -96,7 +98,22 @@ The [Rust API](src/lib.rs) exposes `render(html, assets)`, `AssetBundle` and `En
 
 ## What zero pixels means
 
-The film shows a controlled comparison against Chrome 159 using seven public [Napkin Canvas](https://github.com/rassul-red/napkin-canvas) documents. In that run, Poppler rasterized both sets of PDFs at 600 DPI and all 91 pages matched pixel for pixel. That result applies to the tested documents, fonts and rasterizer. Different inputs can produce different results.
+We printed seven [Napkin Canvas documents](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) with Chrome 159.0.8154.113 and Foliwarp on Apple silicon. The documents exercise tables, column breaks, grid and inline layout. All 91 pages had identical dimensions, and **zero pixels differed in 1,820 comparisons**.
+
+We compared the two PDFs from each input at four resolutions using PDFium 152 in viewing and print-preview modes, PDFium 153 with default settings, Poppler and Apple Quartz. A change in any RGB channel counted. Each renderer compared the two PDFs independently. Other templates, fonts and viewers can produce different results.
+
+### Rendering time
+
+Milliseconds per complete document, from 4 to 20 pages each. Each row summarizes a separate run of the same seven inputs on macOS.
+
+| Renderer | Reused median | Reused p95 | Fresh median | Fresh p95 |
+| --- | ---: | ---: | ---: | ---: |
+| .NET 10 · NuGet `0.1.1-preview.2` | 3.09 | 15.02 | 4.63 | 15.40 |
+| Native API · development build | 2.97 | 15.00 | 4.88 | 15.73 |
+
+Each run timed 7,560 renders. A fresh renderer loads four local font files inside a running process. A reused renderer already has the fonts loaded. The timings exclude process startup and file output. Chrome supplied the visual reference only.
+
+[Per-document results and methodology](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
 
 ## License and credits
 

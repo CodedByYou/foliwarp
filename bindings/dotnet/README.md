@@ -4,6 +4,8 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 
 **Create one renderer per font set and reuse it across requests.** A renderer loads its fonts when constructed. Concurrent calls to `Render(html)` each return an independent `byte[]`. Dispose the renderer when the application shuts down.
 
+**Pixel-perfect parity with Chrome 159 on 91 benchmark pages.** The .NET 10 package on Apple silicon produced PDFs that matched Chrome at 96, 144, 300 and 600 DPI across five rendering configurations. [See the benchmark details](https://github.com/CodedByYou/foliwarp/blob/main/docs/chrome-159.md).
+
 ## Install
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
@@ -89,5 +91,18 @@ using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
 ```
 
 This example writes PDFs next to the HTML files and replaces existing PDFs with the same name. HTML including embedded assets is limited to 15 MiB of UTF-8. Supply local font files and use process isolation if a native fault must not affect the host.
+
+## Rendering performance
+
+We timed `FoliwarpRenderer.Render(html)` with NuGet `0.1.1-preview.2` on .NET 10 and macOS on Apple silicon. Each time covers a complete document of 4 to 20 pages.
+
+| Renderer lifetime | Renders | Median | p95 |
+| --- | ---: | ---: | ---: |
+| Reused across calls | 5,040 | 3.09 ms | 15.02 ms |
+| Created for each call | 2,520 | 4.63 ms | 15.40 ms |
+
+The second row includes constructing the renderer and loading four local Arial fonts. Both rows include returning the PDF as a byte array. Process startup, disposal and disk output are excluded.
+
+The seven public [Napkin Canvas fixtures](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) matched Chrome 159.0.8154.113 in all 1,820 page comparisons. We checked RGB pixels with PDFium in three configurations, Poppler and Apple Quartz. These results cover the tested documents, fonts and platform. Check your own templates on your deployment target.
 
 [Source and binding guide](https://github.com/CodedByYou/foliwarp/tree/main/bindings)
