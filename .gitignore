@@ -6,3 +6,5 @@
 /bindings/dotnet/**/obj/
 *.nupkg
 *.snupkg
+
+__pycache__/

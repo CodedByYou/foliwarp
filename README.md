@@ -10,9 +10,11 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 [Watch Five Pixels (MP4)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4) · [Subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.srt) · [Example invoice](examples/invoice.html)
 
-## Use Foliwarp from C# or Go
+## Use Foliwarp from C#, Go or Python
 
-**Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. [NuGet preview.4](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) adds .NET 8 support and stream output.
+**Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.
+
+[NuGet preview.4](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) adds .NET 8 support and stream output.
 
 | C# API | Targets | Use it for |
 | --- | --- | --- |

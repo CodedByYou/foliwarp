@@ -57,3 +57,10 @@ jobs:
             dotnet "bindings/dotnet/StreamSmoke/bin/Release/$tfm/StreamSmoke.dll" "$env:WINDIR/Fonts/arial.ttf"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Exercise the Python wrapper with the installed Windows DLL
+        shell: pwsh
+        run: |
+          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/foliwarp/0.1.1-preview.4/runtimes/win-x64/native/foliwarp_native.dll"
+          $env:FOLIWARP_FONT = "$env:WINDIR/Fonts/arial.ttf"
+          python -m unittest discover -s bindings/python
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

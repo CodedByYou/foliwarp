@@ -1,6 +1,6 @@
 # Native bindings
 
-The Go and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing the completed PDF to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
+The Go, [Python](python/README.md) and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing the completed PDF to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
 
 Use trusted templates. A native crash can terminate the host. If a fault must be isolated, run the CLI in a separate process.
 
@@ -13,7 +13,7 @@ cargo build --release --locked -p foliwarp -p foliwarp-native
 export REL="$PWD/target/release"
 ```
 
-This builds the CLI and `libfoliwarp_native.dylib`. Both wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
+This builds the CLI and `libfoliwarp_native.dylib`. All three wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
 
 ## Choose a .NET build
 
