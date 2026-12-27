@@ -694,7 +694,14 @@ pub(super) fn extract_paragraph(
             && line.runs().nth(1).is_none();
         let mut item_padding = 0.;
         shifts.clear();
-        if rtl_sheet || metrics.offset > 0.0 || line.runs().nth(1).is_some()
+        // Parley uses a negative start offset when an RTL line overflows.
+        // It still aligns to the content edge. Round the directional span
+        // just as for positive free space, without snapping glyph advances.
+        let rtl_overflow = parley_layout.is_rtl() && metrics.offset < 0.
+            && metrics.trailing_whitespace == 0. && !node.flags.has_sideways_text()
+            && (metrics.offset + metrics.advance - (raw.size.width - raw.padding.left
+                - raw.padding.right - raw.border.left - raw.border.right)).abs() < 1. / 64.;
+        if rtl_sheet || rtl_overflow || metrics.offset > 0.0 || line.runs().nth(1).is_some()
             || (parley_layout.is_rtl() && metrics.trailing_whitespace > 0. && metrics.offset < 0.) {
             let mut total = 0.0;
             let mut extra = 0.0;
@@ -745,7 +752,7 @@ pub(super) fn extract_paragraph(
             // a right-aligned line even on a left-to-right page.
             let hanging_right = (rtl_sheet || parley_layout.is_rtl()) && first_space > 0. && metrics.offset < 0.
                 && metrics.offset + first_space > 0.;
-            if metrics.offset > 0.0 || hanging_right {
+            if metrics.offset > 0.0 || hanging_right || rtl_overflow {
                 // Adding the ink width back to the alignment offset in f32
                 // can overshoot an exact 1/64 boundary by one ULP. Recover
                 // the available edge only when it round-trips within the
@@ -756,7 +763,9 @@ pub(super) fn extract_paragraph(
                 let free = if (computed - available).abs() <= 2. * f32::EPSILON * available.abs() {
                     available
                 } else { computed };
-                if !rtl_sheet && (2.0 * metrics.offset + total - (raw.size.width - raw.padding.left - raw.padding.right)).abs() < 0.1 {
+                // A small negative offset can also fit the center-alignment
+                // tolerance. Overflow in RTL is always right aligned here.
+                if !rtl_overflow && !rtl_sheet && (2.0 * metrics.offset + total - (raw.size.width - raw.padding.left - raw.padding.right)).abs() < 0.1 {
                     line_dx += unit(metrics.offset - extra * 0.5 + 0.0001) - metrics.offset;
                 } else {
                     let right = if rtl_sheet { (free * 64.0).round() } else { (free * 64.0 - 0.001).ceil() };

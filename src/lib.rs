@@ -32,17 +32,39 @@ pub fn render_with_options(html: &str, mut assets: AssetBundle, options: RenderO
     Ok(Engine::builder().assets(assets).paged_js(options.paged_js).build().render(&source)?)
 }
 
-fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let decoded;
-    let uri = if uri.contains('&') {
-        decoded = uri
-            .replace("&#x3D;", "=")
-            .replace("&#x3d;", "=")
-            .replace("&#61;", "=");
-        &decoded
-    } else {
-        uri
+// Embedded images are registered before the HTML parser resolves character
+// references. Decode numeric Base64 punctuation once, without unescaping
+// markup or changing percent-encoded data URLs.
+fn image_attribute(uri: &str) -> std::borrow::Cow<'_, str> {
+    let Some(first) = uri.find("&#") else {
+        return std::borrow::Cow::Borrowed(uri);
     };
+    let mut out = String::with_capacity(uri.len());
+    let mut start = 0;
+    for (index, _) in uri[first..].match_indices("&#") {
+        let index = first + index;
+        let tail = &uri[index + 2..];
+        let (digits, radix) = match tail.as_bytes().first() {
+            Some(b'x' | b'X') => (&tail[1..], 16),
+            _ => (tail, 10),
+        };
+        let len = digits.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if digits.as_bytes().get(len) != Some(&b';') {
+            continue;
+        }
+        if let Ok(byte @ (b'+' | b'/' | b'=')) = u8::from_str_radix(&digits[..len], radix) {
+            out.push_str(&uri[start..index]);
+            out.push(char::from(byte));
+            start = uri.len() - digits.len() + len + 1;
+        }
+    }
+    out.push_str(&uri[start..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let decoded = image_attribute(uri);
+    let uri = decoded.as_ref();
     if let Some(text) = uri.strip_prefix("data:image/png;base64,") {
         if let Ok(bytes) = STANDARD.decode(text) {
             return Ok(bytes);
@@ -120,6 +142,19 @@ fn register_images<'a>(mut html: &'a str, assets: &mut AssetBundle) -> Result<st
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn razor_base64_punctuation() {
+        for src in ["+/8=", "&#x2B;&#47;8&#x3D;", "&#43;&#x2f;8&#61;", "&#X002b;/8="] {
+            let uri = format!("data:image/png;base64,{src}");
+            assert_eq!(image_bytes(&uri).unwrap(), [251, 255]);
+        }
+        let raw = "data:image/png;base64,+/8=";
+        assert!(matches!(image_attribute(raw), std::borrow::Cow::Borrowed(_)));
+        for text in ["&#x22;", "&amp;#43;", "&#43", "&#999;", "&#x2G;", "&#x2B&amp;"] {
+            assert_eq!(image_attribute(text), text);
+        }
+    }
+
     #[test]
     fn repeated_sources_share_a_key_and_preserve_existing_assets() {
         let mut assets = AssetBundle::new();

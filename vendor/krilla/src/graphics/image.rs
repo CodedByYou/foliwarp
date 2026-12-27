@@ -536,13 +536,16 @@ fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
         .icc_profile
         .as_ref()
         .and_then(|i| get_icc_profile_type(i, image_color_space));
-    // Preserve embedded profiles. For untagged web RGB, declare sRGB so
-    // soft-mask interpolation happens in the same space as browser output.
+    // A PNG sRGB chunk declares the color space even if the encoder also
+    // wrote gAMA or cHRM for older decoders. Prefer the embedded ICC profile
+    // and keep the existing untagged alpha-image fallback.
     #[cfg(feature = "chrome-print")]
     let icc = icc.or_else(|| {
-        if has_alpha && matches!(image_color_space, ImageColorspace::Rgb)
-            && info.icc_profile.is_none() && info.gama_chunk.is_none()
-            && info.chrm_chunk.is_none() {
+        let untagged_alpha = has_alpha && info.gama_chunk.is_none() && info.chrm_chunk.is_none();
+        if matches!(image_color_space, ImageColorspace::Rgb)
+            && info.icc_profile.is_none()
+            && (info.srgb.is_some() || untagged_alpha)
+        {
             static SRGB: std::sync::OnceLock<ICCProfile<3>> = std::sync::OnceLock::new();
             Some(GenericICCProfile::Rgb(SRGB.get_or_init(||
                 ICCProfile::new(include_bytes!("../../icc/sRGB-v2-magic.icc")).unwrap()).clone()))
