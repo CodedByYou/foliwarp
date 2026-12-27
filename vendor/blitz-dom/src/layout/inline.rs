@@ -364,10 +364,20 @@ impl BaseDocument {
                         let mut atom = child_inputs;
                         // Child margins cannot collapse through an atomic inline box.
                         atom.vertical_margins_are_collapsible = taffy::Line { start: false, end: false };
-                        if style.display == taffy::Display::Flex {
+                        let is_flex = style.display == taffy::Display::Flex;
+                        if is_flex {
                             atom.known_dimensions.width = self.inline_flex_width(ibox.id as usize, atom);
                         }
-                        let output = self.compute_child_layout(NodeId::from(ibox.id), atom);
+                        let mut output = self.compute_child_layout(NodeId::from(ibox.id), atom);
+                        // A size-only flex pass can omit its first baseline.
+                        // Parley needs it now to measure the enclosing line:
+                        // an end-edge fallback would inflate its ascent.
+                        if is_flex && atom.run_mode == taffy::RunMode::ComputeSize
+                            && output.first_baselines.y.is_none() && !scrolls
+                        {
+                            atom.run_mode = taffy::RunMode::PerformLayout;
+                            output = self.compute_child_layout(NodeId::from(ibox.id), atom);
+                        }
                         // The parent's opening and closing edges participate
                         // in line fitting and text alignment, not image size.
                         let edges = super::construct::positioned_edges(
@@ -421,6 +431,12 @@ impl BaseDocument {
                                 inline_layout.layout.content_widths_at_positions(|v| (v*64.).ceil()/64.)
                             } else { inline_layout.content_widths() }
                         } else { inline_layout.layout.calculate_content_widths() };
+                        let mut content_sizes = content_sizes;
+                        if scale == 1. && inline_layout.layout.inline_boxes().is_empty()
+                            && inline_layout.layout.is_rtl() && self.nodes[node_id].layout_parent.get()
+                                .is_some_and(|p| self.nodes[p].style.display == taffy::Display::Flex) {
+                            content_sizes.max = inline_layout.layout.directional_max_width(content_sizes.max);
+                        }
                         let computed_width = match available_space.width {
                             _ if nowrap => content_sizes.max,
                             AvailableSpace::MinContent => content_sizes.min,

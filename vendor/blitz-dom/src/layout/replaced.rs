@@ -91,7 +91,11 @@ pub fn replaced_measure_function(
 
     // Parent-provided dimensions already contain padding and borders.
     // Subtract before resolving the content, then add the inset once.
-    let known_dimensions = if image_context.attr_size.width.is_some()
+    let known_dimensions = if style.item_is_replaced {
+        // Parent dimensions are outer sizes. Apply the intrinsic ratio only
+        // to the content box and add padding and borders once at the end.
+        known_dimensions.maybe_sub(pb_sum).or(style_size)
+    } else if image_context.attr_size.width.is_some()
         && image_context.attr_size.height.is_some() && !style.size.width.is_auto()
         && !style.size.height.is_auto()
     { known_dimensions.maybe_sub(pb_sum) } else { known_dimensions };

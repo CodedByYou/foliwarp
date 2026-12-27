@@ -139,7 +139,8 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
     if cells.iter().map(|c| usize::from(c.span)*usize::from(span_rows(c))).sum::<usize>() != usize::from(rows) * usize::from(cols) { return; }
     // A uniform grid needs no conflict resolution across the segments of
     // a colspan. Let the lower and later cell paint each shared edge.
-    if vertical || cells.iter().any(|c| c.span > 1) {
+    let spanning = cells.iter().any(|c| c.span > 1);
+    if vertical || spanning {
         let edge = border_edges(&doc.nodes[cells[0].node_id])[0];
         let outer = border_edges(&doc.nodes[root]);
         let legacy = doc.nodes[root].attr(local_name!("border")).is_some()
@@ -148,34 +149,39 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
         if (!legacy && (edge.1 != B::Solid || outer.iter().any(|e| e.1 != B::None))) || edge.0 <= 0.0 ||
             items.iter().any(|i| border_edges(&doc.nodes[i.node_id]).iter().any(|e|
                 if i.kind == TableItemKind::Row { e.1 != B::None } else { *e != edge })) {
+            // Avoid expanding an adversarial grid of very wide spans.
+            // A rowspan needs vertical conflict resolution as well.
+            if vertical || usize::from(cols)*usize::from(rows) > cells.len().saturating_mul(4) {
+                return;
+            }
+        } else {
+            if legacy {
+                doc.nodes[root].collapsed_borders = Some(Box::new([(0., B::None, edge.2, false); 4]));
+            }
+            let half = style_helpers::length(edge.0 * 0.5);
+            table_style.border = taffy::Rect { left: half, right: half, top: half, bottom: half };
+            table_style.padding = taffy::Rect::zero();
+            table_style.gap = taffy::Size::zero();
+            let rtl = doc.nodes[root].primary_styles().unwrap().clone_direction()
+                == style::computed_values::direction::T::Rtl;
+            for cell in items.iter_mut().filter(|i| i.kind == TableItemKind::Cell) {
+                cell.style.border = table_style.border;
+                // Uniform legacy collapsed rules share the solid edge painter.
+                let mut sides = [if legacy { (edge.0, B::Solid, edge.2, edge.3) } else { edge }; 4];
+                sides[1].3 = rtl || cell.col + cell.span == cols;
+                sides[2].3 = cell.row + (span_rows(cell) - 1) == rows;
+                sides[3].3 = !rtl || cell.col == 0;
+                if !vertical || cell.row==1 {
+                    use crate::node::NodeFlags;
+                    let flags = &mut doc.nodes[cell.node_id].flags;
+                    flags.set(NodeFlags::JOIN_LEFT, !rtl && cell.col>0);
+                    flags.set(NodeFlags::JOIN_RIGHT, rtl && cell.col+cell.span<cols);
+                    flags.set(NodeFlags::JOIN_TOP, cell.row>1);
+                }
+                doc.nodes[cell.node_id].collapsed_borders = Some(Box::new(sides));
+            }
             return;
         }
-        if legacy {
-            doc.nodes[root].collapsed_borders = Some(Box::new([(0., B::None, edge.2, false); 4]));
-        }
-        let half = style_helpers::length(edge.0 * 0.5);
-        table_style.border = taffy::Rect { left: half, right: half, top: half, bottom: half };
-        table_style.padding = taffy::Rect::zero();
-        table_style.gap = taffy::Size::zero();
-        let rtl = doc.nodes[root].primary_styles().unwrap().clone_direction()
-            == style::computed_values::direction::T::Rtl;
-        for cell in items.iter_mut().filter(|i| i.kind == TableItemKind::Cell) {
-            cell.style.border = table_style.border;
-            // Uniform legacy collapsed rules share the solid edge painter.
-            let mut sides = [if legacy { (edge.0, B::Solid, edge.2, edge.3) } else { edge }; 4];
-            sides[1].3 = rtl || cell.col + cell.span == cols;
-            sides[2].3 = cell.row + (span_rows(cell) - 1) == rows;
-            sides[3].3 = !rtl || cell.col == 0;
-            if !vertical || cell.row==1 {
-                use crate::node::NodeFlags;
-                let flags = &mut doc.nodes[cell.node_id].flags;
-                flags.set(NodeFlags::JOIN_LEFT, !rtl && cell.col>0);
-                flags.set(NodeFlags::JOIN_RIGHT, rtl && cell.col+cell.span<cols);
-                flags.set(NodeFlags::JOIN_TOP, cell.row>1);
-            }
-            doc.nodes[cell.node_id].collapsed_borders = Some(Box::new(sides));
-        }
-        return;
     }
     let table_edges = border_edges(&doc.nodes[root]);
     let rtl = doc.nodes[root].primary_styles().unwrap().clone_direction()
@@ -190,13 +196,13 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
     let mut uniform = first.0 == 1. && matches!(first.1,
         B::Solid | B::Inset | B::Outset | B::Groove | B::Ridge);
     let mut shared: HashMap<(bool,u16,u16),(Edge,u8,usize,u16)> = HashMap::new();
-    let keys = |r:u16,c:u16| [(false,r-1,c),(true,c+1,r-1),(false,r,c),(true,c,r-1)];
+    let keys = |r:u16,c:u16,span:u16| [(false,r-1,c),(true,c+span,r-1),(false,r,c),(true,c,r-1)];
     for (i,cell) in cells.iter().enumerate() {
         let edges = if i == 0 { first_edges } else { border_edges(&doc.nodes[cell.node_id]) };
         uniform &= edges.iter().all(|e| e.0 == first.0 && e.1 == first.1);
         let row_edges = row_edges.get(&cell.row);
-        for (side,key) in keys(cell.row,cell.col).into_iter().enumerate() {
-            let outer = [cell.row == 1,cell.col+1 == cols,cell.row == rows,cell.col == 0][side];
+        for (side,key) in keys(cell.row,cell.col,cell.span).into_iter().enumerate() {
+            let outer = [cell.row == 1,cell.col+cell.span == cols,cell.row == rows,cell.col == 0][side];
             // At most three candidates per side. Keep the same order and
             // reuse one hash entry for the entire conflict.
             let candidates = [
@@ -204,13 +210,30 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
                 row_edges.filter(|_| side == 0 || side == 2 || outer).map(|e| (e[side],2)),
                 outer.then_some((table_edges[side],0)),
             ];
-            let entry = shared.entry(key).or_insert((edges[side],3,cell.node_id,cell.col));
-            entry.2 = cell.node_id;
-            for (edge,origin) in candidates.into_iter().flatten() {
-                let rank = edge_rank(&edge,origin);
-                let previous = edge_rank(&entry.0,entry.1);
-                if rank > previous || (rank == previous && key.0 && rtl && cell.col > entry.3) {
-                    entry.0 = edge; entry.1 = origin; entry.3 = cell.col;
+            let segments = if key.0 {1} else {cell.span};
+            for segment in 0..segments {
+                let key = (key.0, key.1, key.2 + segment);
+                let entry = shared.entry(key).or_insert((edges[side],3,cell.node_id,cell.col));
+                entry.2 = cell.node_id;
+                for (edge,origin) in candidates.into_iter().flatten() {
+                    let rank = edge_rank(&edge,origin);
+                    let previous = edge_rank(&entry.0,entry.1);
+                    if rank > previous || (rank == previous && key.0 && rtl && cell.col > entry.3) {
+                        entry.0 = edge; entry.1 = origin; entry.3 = cell.col;
+                    }
+                }
+            }
+        }
+    }
+    // A cell currently stores one winner and one paint owner per side.
+    // Reject mixed winners before changing any layout styles.
+    if spanning {
+        for cell in cells.iter().filter(|c| c.span > 1) {
+            for row in [cell.row-1,cell.row] {
+                let Some(&(edge,_,owner,_)) = shared.get(&(false,row,cell.col)) else {return};
+                for segment in 1..cell.span {
+                    let Some(&(other,_,painter,_)) = shared.get(&(false,row,cell.col+segment)) else {return};
+                    if edge != other || (owner == cell.node_id) != (painter == cell.node_id) {return;}
                 }
             }
         }
@@ -229,12 +252,12 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
             continue;
         }
         let edges = std::array::from_fn(|side| {
-            let (mut edge,_,owner,_) = shared[&keys(item.row,item.col)[side]];
+            let (mut edge,_,owner,_) = shared[&keys(item.row,item.col,item.span)[side]];
             if edge.1 == B::Hidden || edge.1 == B::None {edge.0=0.0;}
             edge.3 = owner == item.node_id;
             edge
         });
-        let outer = [item.row == 1,item.col+1 == cols,item.row == rows,item.col == 0];
+        let outer = [item.row == 1,item.col+item.span == cols,item.row == rows,item.col == 0];
         for side in 0..4 { if outer[side] {outside[side]=outside[side].max(edges[side].0*0.5);} }
         item.style.border = taffy::Rect {
             top:style_helpers::length(edges[0].0*0.5),right:style_helpers::length(edges[1].0*0.5),
@@ -243,7 +266,7 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
         use crate::node::NodeFlags;
         let cell = &mut doc.nodes[item.node_id];
         cell.flags.set(NodeFlags::JOIN_LEFT, uniform && !rtl && item.col > 0);
-        cell.flags.set(NodeFlags::JOIN_RIGHT, uniform && rtl && item.col + 1 < cols);
+        cell.flags.set(NodeFlags::JOIN_RIGHT, uniform && rtl && item.col + item.span < cols);
         cell.flags.set(NodeFlags::JOIN_TOP, uniform && item.row > 1);
         cell.collapsed_borders = Some(Box::new(edges));
     }
@@ -378,7 +401,7 @@ pub(crate) fn build_table_context(
 
     let auto_columns = spacing.is_none() && !is_fixed && column_sizes.iter().all(|v| v.tag() == taffy::CompactLength::AUTO_TAG)
         && items.iter().all(|i| i.span == 1);
-    let percentage_table_rtl = (is_fixed && collapse && !column_sizes.is_empty()
+    let percentage_table_rtl = (is_fixed && (collapse || css_gap.width.px() == 0.) && !column_sizes.is_empty()
         && column_sizes.iter().all(|v| v.tag() == taffy::CompactLength::PERCENT_TAG)
         && (column_sizes.iter().map(|v| v.into_raw().value()).sum::<f32>() - 1.0).abs() < 1e-6)
         .then_some(rtl);
@@ -499,7 +522,11 @@ pub(crate) fn collect_table_cells(
                     taffy::CompactLength::LENGTH_TAG => {
                         let len = style.size.width.value();
                         let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
-                        style_helpers::length(len + padding.left + padding.right)
+                        if style.box_sizing == taffy::BoxSizing::BorderBox {
+                            style_helpers::length(len)
+                        } else {
+                            style_helpers::length(len + padding.left + padding.right)
+                        }
                     }
                     taffy::CompactLength::PERCENT_TAG => {
                         style_helpers::percent(style.size.width.value())

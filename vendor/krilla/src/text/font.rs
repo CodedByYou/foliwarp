@@ -65,10 +65,24 @@ impl Font {
         );
 
         Some(Font(Arc::new(Prehashed::new(Repr {
+            reverse_cmap: Default::default(),
             font_data: data,
             font_ref_yoke,
             font_info,
         }))))
+    }
+
+    pub(crate) fn encoded_scalar(&self, id: GlyphId) -> Option<u32> {
+        let map = self.0.reverse_cmap.get_or_init(|| {
+            let mut map = vec![0u32; self.num_glyphs() as usize];
+            for (cp, glyph) in self.font_ref().charmap().mappings() {
+                if let Some(slot) = map.get_mut(glyph.to_u32() as usize) {
+                    if *slot == 0 { *slot = cp; }
+                }
+            }
+            map
+        });
+        map.get(id.to_u32() as usize).copied().filter(|cp| *cp != 0)
     }
 
     pub(crate) fn postscript_name(&self) -> Option<&str> {
@@ -233,6 +247,7 @@ pub(crate) struct FontInfo {
 }
 
 struct Repr {
+    reverse_cmap: std::sync::OnceLock<Vec<u32>>,
     font_info: Arc<FontInfo>,
     font_data: Data,
     font_ref_yoke: Yoke<FontRefYoke<'static>, Box<YokeData>>,

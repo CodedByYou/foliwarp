@@ -476,6 +476,16 @@ fn initialize_track_sizes(
             .definite_value(axis_inner_node_size, |val, basis| tree.calc(val, basis))
             .unwrap_or(f32::INFINITY);
 
+        // Resolve definite percentage tracks before distributing the
+        // remainder to auto tracks. Each length truncates independently.
+        if tree.use_logical_layout_units() && axis_inner_node_size.is_some() {
+            if track.min_track_sizing_function.uses_percentage() {
+                track.base_size = (track.base_size * 64.).trunc() / 64.;
+            }
+            if track.max_track_sizing_function.uses_percentage() {
+                track.growth_limit = (track.growth_limit * 64.).trunc() / 64.;
+            }
+        }
         // In all cases, if the growth limit is less than the base size, increase the growth limit to match the base size.
         if track.growth_limit < track.base_size {
             track.growth_limit = track.base_size;
@@ -1299,9 +1309,30 @@ fn expand_flexible_tracks(
 
     // For each flexible track, if the product of the used flex fraction and the track’s flex factor is greater
     // than the track’s base size, set its base size to that product.
+    // Blink ExpandFlexibleTracks computes the share in raw layout
+    // units and carries the fractional remainder to the next set.
+    // Do not round the sum, or move a constrained track below its base.
+    // Mixed tracks may still contain unresolved sub-unit percentages.
+    // Carrying fractions is valid only once the definite space and
+    // non-flexible contributions share the LayoutUnit basis.
+    let on_grid = |v: f32| (v * 64.).fract() == 0.;
+    let distribute_units = matches!(axis, AbstractAxis::Inline)
+        && matches!(axis_available_space_for_expansion, AvailableSpace::Definite(w) if on_grid(w))
+        && flex_fraction > 0.
+        && axis_tracks.iter().all(|t| t.max_track_sizing_function.is_fr() || on_grid(t.base_size));
+    let mut leftover = 0.0_f32;
     for track in axis_tracks.iter_mut().filter(|track| track.max_track_sizing_function.is_fr()) {
-        let track_flex_factor = track.max_track_sizing_function.0.value();
-        track.base_size = f32_max(track.base_size, track_flex_factor * flex_fraction);
+        let factor = track.max_track_sizing_function.0.value();
+        if distribute_units {
+            let share = (flex_fraction * 64.) * factor + leftover;
+            let units = (share + f32::EPSILON).trunc();
+            if units >= track.base_size * 64. {
+                track.base_size = units / 64.;
+                leftover = (share - units).max(0.);
+            }
+        } else {
+            track.base_size = f32_max(track.base_size, factor * flex_fraction);
+        }
     }
 }
 

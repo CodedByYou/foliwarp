@@ -93,6 +93,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
             WhiteSpaceCollapse::Collapse => {
                 let mut span_text = self.uncommitted_text.as_str();
 
+                // NBSP and other non-ASCII spaces still form a line at a span edge.
                 if self.is_span_first
                     || (self.last_item_kind == ItemKind::TextRun
                         && self
@@ -101,10 +102,10 @@ impl<B: Brush> TreeStyleBuilder<B> {
                             .last()
                             .is_some_and(|c| c.is_ascii_whitespace()))
                 {
-                    span_text = span_text.trim_start();
+                    span_text = span_text.trim_ascii_start();
                 }
                 if is_span_last {
-                    span_text = span_text.trim_end();
+                    span_text = span_text.trim_ascii_end();
                 }
 
                 // Collapse spaces

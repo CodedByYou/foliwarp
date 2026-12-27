@@ -45,6 +45,9 @@ public sealed class FoliwarpRenderer : IDisposable
     private static extern int fw_render(RendererHandle renderer, [In] byte[] html, nuint length, out NativeBuffer result);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int fw_render_paged_js(RendererHandle renderer, [In] byte[] html, nuint length, out NativeBuffer result);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void fw_buffer_free(NativeBuffer result);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
@@ -77,7 +80,12 @@ public sealed class FoliwarpRenderer : IDisposable
     }
 
     /// <summary>Return a managed PDF byte array. Input is limited to 15 MiB of UTF-8.</summary>
-    public byte[] Render(string html)
+    public byte[] Render(string html) => RenderCore(html, false);
+
+    /// <summary>Render using Paged.js CSS conventions. Scripts do not run.</summary>
+    public byte[] RenderPagedJs(string html) => RenderCore(html, true);
+
+    private byte[] RenderCore(string html, bool pagedJs)
     {
         if (html is null) throw new ArgumentNullException(nameof(html));
         if (handle.IsClosed) throw new ObjectDisposedException(nameof(FoliwarpRenderer));
@@ -89,7 +97,10 @@ public sealed class FoliwarpRenderer : IDisposable
             throw new ArgumentException("HTML exceeds 15 MiB", nameof(html));
         byte[] input = Allocate(length);
         Utf8.GetBytes(html, 0, html.Length, input, 0);
-        int status = fw_render(handle, input, (nuint)input.Length, out var result);
+        NativeBuffer result;
+        int status = pagedJs
+            ? fw_render_paged_js(handle, input, (nuint)input.Length, out result)
+            : fw_render(handle, input, (nuint)input.Length, out result);
         return CopyAndFree(status, result);
     }
 

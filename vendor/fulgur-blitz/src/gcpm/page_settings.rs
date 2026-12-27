@@ -168,6 +168,8 @@ fn should_warn_once(name: &str) -> bool {
 /// - `:right` — odd pages in LTR, even pages in RTL
 fn selector_matches(selector: &str, page_num: usize, first_page_is_left: bool) -> bool {
     match selector {
+        ":pagedjs" => true,
+        ":not(:first)" => page_num > 1,
         ":first" => page_num == 1,
         ":left" => {
             if first_page_is_left {
@@ -206,6 +208,15 @@ pub fn resolve_page_settings(
     config: &Config,
     first_page_is_left: bool,
 ) -> (PageSize, Margin, bool) {
+    resolve_named(rules,page_num,config,first_page_is_left,None)
+}
+
+pub(crate) fn resolve_named(
+    rules: &[PageSettingsRule], page_num: usize, config: &Config,
+    first_page_is_left: bool, name: Option<&str>,
+) -> (PageSize, Margin, bool) {
+    let mut named_size = None;
+    let mut named_margin = PartialMargin::default();
     // --- Collect CSS declarations, separating default from selector-matched ---
     let mut default_size: Option<&PageSizeDecl> = None;
     let mut default_margin = PartialMargin::default();
@@ -222,6 +233,10 @@ pub fn resolve_page_settings(
                 }
                 default_margin.merge(&rule.margin);
             }
+            Some(sel) if name == Some(sel.as_str()) => {
+                if rule.size.is_some() { named_size = rule.size.as_ref(); }
+                named_margin.merge(&rule.margin);
+            }
             Some(sel) => {
                 if selector_matches(sel, page_num, first_page_is_left) {
                     if rule.size.is_some() {
@@ -233,7 +248,8 @@ pub fn resolve_page_settings(
         }
     }
 
-    let css_size = matched_size.or(default_size);
+    matched_margin.merge(&named_margin);
+    let css_size = named_size.or(matched_size).or(default_size);
 
     // --- Resolve page size and landscape ---
     let (size, landscape) = if config.overrides.page_size {

@@ -227,6 +227,7 @@ fn shape_item<'a, B: Brush>(
     let item_text = &text[text_range.clone()];
     let item_infos = &infos[char_range.start..char_range.end]; // Only process current item
     let first_style_index = item_infos[0].1;
+    let web_metrics = fq.web_fallback();
     let mut font_selector =
         FontSelector::new(fq, rcx, styles, first_style_index, item.script, item.locale);
 
@@ -393,6 +394,7 @@ fn shape_item<'a, B: Brush>(
             FontData::new(font.font.blob.clone(), font.font.index),
             item.size,
             font.font.synthesis,
+            font.font.mac_web_ascent && web_metrics,
             &glyph_buffer,
             item.level,
             item.word_spacing,
@@ -495,6 +497,23 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             if is_emoji {
                 use core::iter::once;
                 let emoji_family = QueryFamily::Generic(fontique::GenericFamily::Emoji);
+                // Leave explicit author fonts first. A scalar with default
+                // presentation may be a monochrome symbol. Preserve emoji
+                // selection for colour overrides and composite sequences.
+                #[cfg(target_vendor = "apple")]
+                let fonts = {
+                    use swash::text::cluster::Emoji;
+                    let chars = cluster.chars();
+                    let mode = cluster.info().emoji();
+                    let symbol = match chars {
+                        [c] if mode != Emoji::Color =>
+                            self.query.symbol_family(c.ch, mode == Emoji::Text),
+                        [c, vs] if vs.ch == '\u{fe0e}' =>
+                            self.query.symbol_family(c.ch, true),
+                        _ => None,
+                    };
+                    fonts.chain(symbol.map(QueryFamily::Id))
+                };
                 self.query.set_families(fonts.chain(once(emoji_family)));
                 self.fonts_id = None;
             } else if self.fonts_id != Some(fonts_id) {

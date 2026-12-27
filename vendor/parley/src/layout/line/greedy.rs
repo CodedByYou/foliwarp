@@ -296,7 +296,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         // the remaining clusters that make up the ligature
                         let mut advance = cluster.advance();
                         if cluster.is_ligature_start() {
-                            while let Some(cluster) = run.get(self.state.cluster_idx + 1) {
+                            // The line cursor is paragraph-relative. Run::get adds
+                            // the run origin, including after bidi or font changes.
+                            while self.state.cluster_idx + 1 < cluster_end {
+                                let cluster = run.get(self.state.cluster_idx + 1 - cluster_start).unwrap();
                                 if !cluster.is_ligature_continuation() {
                                     break;
                                 } else {
@@ -550,11 +553,15 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         line.metrics.line_height = line.metrics.line_height.max(line_height);
 
                         // Compute the run's advance by summing the advances of its constituent clusters
-                        line_item.advance = self.layout.data.clusters
-                            [line_item.cluster_range.clone()]
-                        .iter()
-                        .map(|c| c.advance)
-                        .sum();
+                        let clusters = &self.layout.data.clusters[line_item.cluster_range.clone()];
+                        // The visual right edge of RTL text is recovered
+                        // from the measured span. Avoid losing a layout
+                        // unit when a long sum lands just above an edge.
+                        line_item.advance = if self.layout.data.base_level & 1 != 0 {
+                            clusters.iter().map(|c| f64::from(c.advance)).sum::<f64>() as f32
+                        } else {
+                            clusters.iter().map(|c| c.advance).sum()
+                        };
 
                         // Ignore trailing whitespace for metrics computation
                         // (we are iterating backwards so trailing whitespace comes first)
@@ -636,7 +643,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 .iter().any(|item| matches!(item.kind, LayoutItemKind::InlineBox));
             // With an explicit line height a fallback face supplies ink.
             // Use the style's primary font to position the line box.
-            if !has_inline_box && self.layout.has_uniform_fallback() {
+            if self.layout.data.inline_boxes.is_empty() {
                 if let Some((above, below)) = self.layout.data.baseline_strut {
                     line.metrics.ascent = above;
                     line.metrics.descent = below;
@@ -676,7 +683,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 line.metrics.line_height = line.metrics.ascent + line.metrics.descent;
             }
             // The caller supplied the already-quantized strut baseline.
-            let quantize = quantize && strut.is_none();
+            let quantize = quantize && (self.layout.data.baseline_strut.is_none()
+                || (!has_inline_box && !self.layout.data.inline_boxes.is_empty()));
             line.metrics.leading =
                 line.metrics.line_height - (line.metrics.ascent + line.metrics.descent);
 

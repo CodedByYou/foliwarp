@@ -65,6 +65,8 @@ impl Default for CollectionOptions {
 pub struct Collection {
     inner: Inner,
     query_state: query::QueryState,
+    /// Use browser standard-family fallback for unresolved CSS stacks.
+    pub web_fallback: bool,
 }
 
 impl Collection {
@@ -81,6 +83,7 @@ impl Collection {
         Self {
             inner: Inner::new(options),
             query_state: Default::default(),
+            web_fallback: false,
         }
     }
 

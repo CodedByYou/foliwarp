@@ -2,7 +2,8 @@ use std::{fs, process::Command};
 
 fn temp_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "foliwarp-{}-{}",
+        "foliwarp-{:?}-{}-{}",
+        std::thread::current().id(),
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

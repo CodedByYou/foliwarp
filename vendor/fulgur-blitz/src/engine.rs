@@ -17,6 +17,7 @@ pub struct Engine {
     data: Option<serde_json::Value>,
     serialize_settings: SerializeSettings,
     system_fonts: bool,
+    paged_js: bool,
 }
 
 /// Renderer-agnostic layout result produced by [`Engine::layout`].
@@ -70,6 +71,7 @@ struct LayoutArtifacts {
     implicit_href_map: BTreeMap<usize, String>,
     collected_anchor_map: AnchorMap,
     needs_pass_two: bool,
+    page_counters: Option<crate::blitz_adapter::PageCounters>,
 }
 
 /// A larger print viewport can leave every column input unchanged.
@@ -153,6 +155,7 @@ impl Engine {
             data: None,
             serialize_settings: SerializeSettings::default(),
             system_fonts: true,
+            paged_js: false,
         }
     }
 
@@ -201,7 +204,7 @@ impl Engine {
         // Pass 1 does NOT invoke `render_v2` — its PDF output would be
         // discarded on the 2-pass path (fulgur-6vl0). Mirrors `layout()`'s
         // 2-pass loop; the final PDF serialization happens exactly once.
-        let pass1 = self.layout_to_drawables(html, None, self.config.effective_tagging())?;
+        let pass1 = self.layout_to_drawables(html, None, None, self.config.effective_tagging())?;
         if !pass1.needs_pass_two {
             return self.render_artifacts(pass1, None);
         }
@@ -209,10 +212,10 @@ impl Engine {
         // substitute resolved values instead of fixed-width placeholders, then
         // serialize once.
         let LayoutArtifacts {
-            collected_anchor_map: anchor_map,
+            collected_anchor_map: anchor_map, page_counters,
             ..
         } = pass1;
-        let pass2 = self.layout_to_drawables(html, Some(&anchor_map), self.config.effective_tagging())?;
+        let pass2 = self.layout_to_drawables(html, Some(&anchor_map), page_counters, self.config.effective_tagging())?;
         self.render_artifacts(pass2, Some(&anchor_map))
     }
 
@@ -236,6 +239,7 @@ impl Engine {
         &self,
         html: &str,
         anchor_map: Option<&AnchorMap>,
+        page_counters: Option<crate::blitz_adapter::PageCounters>,
         record_semantics: bool,
     ) -> Result<LayoutArtifacts> {
         // Reject non-finite/non-positive page size or margin values before
@@ -282,6 +286,16 @@ impl Engine {
                 self.system_fonts,
                 self.base_path.as_deref(),
             );
+        #[cfg(feature = "chrome-print")]
+        if let Some(assets) = self.assets.as_ref().filter(|a| !a.images.is_empty()) {
+            // Registered assets bypass the network loader. Read headers only.
+            // CSS sizing and constraint resolution stay in the replaced layout path.
+            doc.set_print_image_sizes(|src| {
+                use crate::image::ImageRender;
+                let bytes = assets.get_image(src)?;
+                ImageRender::decode_dimensions(bytes, ImageRender::detect_format(bytes)?)
+            });
+        }
         gcpm.extend_from(link_gcpm);
 
         // Inline `<style>` blocks in the HTML are parsed by stylo for
@@ -289,8 +303,17 @@ impl Engine {
         // DOM to collect any `@page`, margin-box, running-element, and
         // counter constructs declared inline so they are honored
         // alongside the AssetBundle / link-loaded contexts (fulgur-mq5).
+        if self.paged_js && (html.contains("&:has(") || html.contains("subgrid") || html.contains('+')) { crate::paged_selectors::prepare(&mut doc); }
         let inline_gcpm = crate::blitz_adapter::extract_gcpm_from_inline_styles(&doc);
         gcpm.extend_from(inline_gcpm);
+        gcpm.page_settings.retain_mut(|rule| {
+            let Some(sel) = rule.page_selector.as_deref() else { return true };
+            if let Some(suffix) = sel.strip_prefix(":pagedjs|") {
+                if !self.paged_js { return false; }
+                rule.page_selector = Some(if suffix.is_empty() { ":pagedjs".into() } else { suffix.into() });
+            }
+            true
+        });
 
         // Cache the predicate once gcpm is fully populated. It feeds three
         // gates inside this pass (snapshot recording, the bookmark+anchor
@@ -365,6 +388,23 @@ impl Engine {
             resolved_content_height_px,
         );
 
+        if self.paged_js {
+            let css = |pt:f32| (pt / 0.75 * 64.).floor()/64.;
+            // The named sheet uses rounded PDF points in the configuration.
+            // Resolve its CSS containing block from physical units, just as
+            // for explicit dimensions, before truncating to LayoutUnit.
+            let inline_pt = if chrome_a4 {
+                (210.0_f32 * 72. / 25.4 - resolved_page_margin.left
+                    - resolved_page_margin.right).max(0.)
+            } else {
+                resolved_content_width_pt
+            };
+            doc.set_print_inline_size(css(inline_pt));
+            // Percentage heights and auto margins resolve against the CSS
+            // sheet area, before conversion to the integer device viewport.
+            doc.print_block_size = Some(css(resolved_content_height_pt));
+            doc.print_offset = (css(resolved_page_margin.left).fract(),css(resolved_page_margin.top).fract());
+        }
         // Build and apply DOM passes
         let mut passes: Vec<Box<dyn crate::blitz_adapter::DomPass>> = Vec::new();
 
@@ -462,10 +502,19 @@ impl Engine {
         }
 
         // Extract running elements via DomPass (before resolve)
-        let running_store = if !gcpm.running_mappings.is_empty() {
+        let mut running_store = if !gcpm.running_mappings.is_empty() {
             let pass = crate::blitz_adapter::RunningElementPass::new(gcpm.running_mappings.clone());
             crate::blitz_adapter::apply_single_pass(&pass, &mut doc, &ctx);
-            pass.into_running_store()
+            let store = pass.into_running_store();
+            for id in store.node_ids() {
+                if let Some(el) = doc.get_node_mut(id).and_then(|n| n.element_data_mut()) {
+                    el.attrs.set(crate::blitz_adapter::make_qual_name("data-fulgur-running"), "");
+                }
+            }
+            crate::blitz_adapter::apply_single_pass(&crate::blitz_adapter::InjectCssPass {
+                css: "[data-fulgur-running] { display:none!important }".into()
+            }, &mut doc, &ctx);
+            store
         } else {
             crate::gcpm::running::RunningElementStore::new()
         };
@@ -522,12 +571,17 @@ impl Engine {
         // value is the full nesting chain (`Vec<i32>`, outer-to-inner)
         // per CSS Lists 3 §4.5, so both `counter()` (innermost) and
         // `counters()` (joined) can resolve directly.
+        let bind_pages = page_counters.is_none() && gcpm.content_counter_mappings.iter().any(|m|
+            m.content.iter().any(|item| matches!(item,crate::gcpm::ContentItem::Counter {name,..} if name=="page" || name=="pages")));
+        let mut page_nodes = Vec::new();
         let (counter_ops_by_node_vec, counter_css, counter_snapshots) =
             if !gcpm.counter_mappings.is_empty() || !gcpm.content_counter_mappings.is_empty() {
                 let mut pass = crate::blitz_adapter::CounterPass::new(
                     gcpm.counter_mappings.clone(),
                     gcpm.content_counter_mappings.clone(),
                 );
+                pass.bind_body_pages = self.paged_js;
+                pass.page_counters = page_counters;
                 if record_counter_snapshots {
                     pass = pass.with_snapshot_recording();
                 }
@@ -535,6 +589,7 @@ impl Engine {
                     pass = pass.with_anchor_map(map.clone());
                 }
                 crate::blitz_adapter::apply_single_pass(&pass, &mut doc, &ctx);
+                if bind_pages {page_nodes = pass.page_nodes.take();}
                 let snapshots = pass.take_node_snapshots();
                 let (ops, css) = pass.into_parts();
                 (ops, css, snapshots)
@@ -621,6 +676,26 @@ impl Engine {
         // then by the convert pass (for column-rule wrapping).
         let mut column_styles =
             crate::blitz_adapter::extract_column_style_table(&doc, &link_column_css);
+        // Split page wrappers normally discard the adjoining padding.
+        // Author-important block padding wins over that reset. Feed the
+        // measured insets to the existing cloned-decoration fragmenter,
+        // leaving explicit box-decoration-break choices intact.
+        if self.paged_js && gcpm.cleaned_css.contains(".pagedjs_page") && !gcpm.page_settings.iter()
+            .any(|r|r.page_selector.as_deref()==Some(":not(:first)"))
+        {
+            for props in column_styles.values_mut() {
+                if props.important_block_padding {
+                    props.clone_decoration.get_or_insert(true);
+                }
+            }
+        }
+        if self.paged_js && gcpm.cleaned_css.contains(".pagedjs_pages")
+            && !column_styles.values().any(|s| matches!(s.break_before,Some(crate::draw_primitives::BreakBefore::Page))
+                || matches!(s.break_after,Some(crate::draw_primitives::BreakAfter::Page)) || s.page.is_some())
+            && !has_fixed && columns.is_empty()
+        {
+            crate::blitz_adapter::single_sheet_context(&mut doc, resolved_content_height_px, &gcpm.cleaned_css);
+        }
         // Legacy vertical boxes establish an independent context even with
         // visible overflow. Measure the inline root before capping flow height.
         let mut restore = Vec::new();
@@ -819,6 +894,33 @@ impl Engine {
         // here so the fragmenter, fixed-element layout, and viewport
         // sizing all share a single content box — see the resolve block
         // up at the start of this function.
+        if let Some(height) = doc.print_block_size.filter(|_| print_scale == 1.) {
+            // The fragmenter consumes rounded layout boxes. Its capacity
+            // must use the same two snapped edges as the root.
+            let top = doc.print_offset.1;
+            resolved_content_height_px = (top + height).round() - top.round();
+        }
+        running_store.paged_js = self.paged_js;
+        if gcpm.page_settings.iter().any(|r|r.page_selector.as_deref().is_some_and(|s| !s.starts_with(':'))) {
+            for props in column_styles.values() {
+                let Some(crate::column_css::PageName::Named(name)) = &props.page else {continue};
+                if running_store.named_heights.contains_key(name) {continue;}
+                let (size,m,landscape) = crate::gcpm::page_settings::resolve_named(
+                    &gcpm.page_settings,2,&self.config,false,Some(name));
+                let h = (if landscape {size.width} else {size.height} - m.top - m.bottom)/0.75;
+                if h.is_finite() && h > 0. {
+                    running_store.named_heights.insert(name.clone(),h);
+                }
+            }
+        }
+        if gcpm.page_settings.iter().any(|r| r.page_selector.as_deref() == Some(":not(:first)")) {
+            let (_, m, _) = crate::gcpm::page_settings::resolve_page_settings(
+                &gcpm.page_settings, 2, 0, &self.config, false);
+            let height = (resolved_page_size.height - m.top - m.bottom) / 0.75;
+            if height.is_finite() && height > 0. {
+                running_store.continuation_height = Some(height);
+            }
+        }
         let mut pagination_geometry = crate::pagination_layout::run_pass_with_break_and_running(
             doc.deref_mut(),
             resolved_content_height_px,
@@ -826,6 +928,50 @@ impl Engine {
             &running_store,
         );
 
+        // Page references in body pseudos use their nearest fragment.
+        // Do not repeat layout for single-page documents, unmatched selectors,
+        // or content evaluated only inside running margin boxes.
+        let mut page_counters = None;
+        if !page_nodes.is_empty() {
+            let total_pages = crate::pagination_layout::implied_page_count(&pagination_geometry).max(1);
+            let mut pages = crate::blitz_adapter::PageCounters { total: total_pages, ..Default::default() };
+            for id in page_nodes {
+                let mut current = Some(id);
+                while let Some(n) = current {
+                    if running_store.instance_for_node(n).is_some() { break; }
+                    if let Some(g) = pagination_geometry.get(&n)
+                        && let (Some(a),Some(b)) = (g.fragments.first(),g.fragments.last()) {
+                        pages.by_node.insert(id,(a.page_index+1,b.page_index+1));
+                        break;
+                    }
+                    current = doc.get_node(n).and_then(|node| node.parent);
+                }
+            }
+            if total_pages > 1 && !pages.by_node.is_empty() {
+                if !has_fixed && !has_target_refs && print_scale == 1.0 && multicol_geometry.is_empty()
+                    && !bookmark_active && gcpm.counter_mappings.is_empty()
+                    && gcpm.static_content_mappings.is_empty()
+                    && gcpm.cleaned_css.contains(".pagedjs_page")
+                {
+                    // Counter values are now known. Reuse the prepared DOM and
+                    // font registration. Repaginate because new digits can
+                    // change line breaks. Complex flows retain the full pass.
+                    let mut pass = crate::blitz_adapter::CounterPass::new(
+                        Vec::new(),gcpm.content_counter_mappings.clone());
+                    pass.bind_body_pages = self.paged_js;
+                    pass.page_counters = Some(pages);
+                    crate::blitz_adapter::apply_single_pass(&pass,&mut doc,&ctx);
+                    let (_,css) = pass.into_parts();
+                    if !css.is_empty() {
+                        crate::blitz_adapter::apply_single_pass(
+                            &crate::blitz_adapter::InjectCssPass{css},&mut doc,&ctx);
+                        crate::blitz_adapter::resolve(&mut doc);
+                        pagination_geometry = crate::pagination_layout::run_pass_with_break_and_running(
+                            doc.deref_mut(),resolved_content_height_px,&column_styles,&running_store);
+                    }
+                } else { page_counters = Some(pages); }
+            }
+        }
         // fulgur-rpvu: append per-page fragments for every `position:
         // fixed` element so v2's geometry-driven dispatch repeats them
         // on every page. The fragmenter itself skips out-of-flow nodes
@@ -837,6 +983,22 @@ impl Engine {
         // The added geometry entries set `is_repeat = true` so paragraph
         // / block slicers know each fragment carries the *full* content
         // rather than a slice (see `PaginationGeometry::is_split`).
+        // Fast unfragmented subtrees have no individual marker geometry.
+        // Register the assignment on the page of its enclosing fragment.
+        for id in running_store.node_ids() {
+            if pagination_geometry.contains_key(&id) { continue; }
+            let mut ancestor = doc.get_node(id).and_then(|n| n.parent);
+            while let Some(parent) = ancestor {
+                if let Some(first) = pagination_geometry.get(&parent).and_then(|g| g.fragments.first()) {
+                    let mut marker = first.clone();
+                    marker.height = 0f32.as_px();
+                    marker.width = 0f32.as_px();
+                    pagination_geometry.entry(id).or_default().fragments.push(marker);
+                    break;
+                }
+                ancestor = doc.get_node(parent).and_then(|n| n.parent);
+            }
+        }
         let total_pages = crate::pagination_layout::implied_page_count(&pagination_geometry).max(1);
         if has_fixed {
             crate::pagination_layout::append_position_fixed_fragments(
@@ -889,6 +1051,45 @@ impl Engine {
         // so anchor pages reflect the final paginated layout.
         // `walk_anchors` short-circuits on `MAX_DOM_DEPTH`.
         let needs_anchor_map_for_pass_two = anchor_map.is_none() && has_target_refs;
+        // The page name follows the fragments of its owner, including
+        // continuations. Margin content and destinations use the same map.
+        if gcpm.page_settings.iter().any(|r| r.page_selector.as_deref().is_some_and(|s|!s.starts_with(':')))
+            || gcpm.margin_boxes.iter().any(|r|r.page_selector.as_deref().is_some_and(|s|!s.starts_with(':'))) {
+            for (&id,props) in &column_styles {
+                let Some(crate::column_css::PageName::Named(name)) = &props.page else { continue };
+                if let Some(parts) = pagination_geometry.get(&id) {
+                    for part in &parts.fragments {
+                        running_store.sheet_names.insert(part.page_index as usize,name.clone());
+                    }
+                }
+            }
+        }
+        if self.paged_js && !needs_anchor_map_for_pass_two && page_counters.is_none() {
+            running_store.baseline_phase = (0..total_pages as usize).map(|index| {
+                let (_,m,_) = crate::gcpm::page_settings::resolve_named(
+                    &gcpm.page_settings,index+1,&self.config,false,
+                    running_store.sheet_names.get(&index).map(String::as_str));
+                let origin = (m.top / 0.75 * 64.).floor()/64.;
+                origin - (m.top / 0.75).round()
+            }).collect();
+        }
+        if self.paged_js && total_pages > 1 && page_counters.is_none() && !needs_anchor_map_for_pass_two {
+            if gcpm.cleaned_css.contains(".pagedjs_page:first-child") {
+                crate::blitz_adapter::resolve_first_sheet(&mut doc, &mut pagination_geometry,&column_styles,
+                    resolved_content_width_pt/0.75,resolved_content_height_pt/0.75,&gcpm.cleaned_css,fonts,self.system_fonts);
+            }
+            crate::blitz_adapter::finish_last_column(&doc, &mut pagination_geometry, total_pages-1,
+                resolved_content_width_px,running_store.sheet_names.get(&(total_pages as usize - 1))
+                    .and_then(|name| running_store.named_heights.get(name).copied())
+                    .or(running_store.continuation_height).unwrap_or(resolved_content_height_px),
+                &running_store.baseline_phase,
+                &gcpm.cleaned_css,fonts,self.system_fonts);
+        }
+        if self.paged_js && total_pages > 1 && !running_store.baseline_phase.is_empty() {
+            crate::pagination_layout::rebase_sheet_groups(
+                &doc, &mut pagination_geometry, &column_styles, &running_store.baseline_phase,
+            );
+        }
         let collected_anchor_map = if needs_anchor_map_for_pass_two {
             build_anchor_map(&doc, &pagination_geometry, &counter_snapshots_for_anchor)
         } else {
@@ -955,7 +1156,7 @@ impl Engine {
 
         let mut drawables = crate::convert::dom_to_drawables_with_semantics(&doc, &mut convert_ctx, record_semantics);
         drawables.print_scale = print_scale;
-        drawables.print_stride_px = resolved_content_height_px;
+        drawables.print_stride_px = if self.paged_js { (resolved_page_size.height / 0.75).round() } else { resolved_content_height_px };
         let html_title = crate::blitz_adapter::extract_html_title(&doc);
         let html_lang = crate::blitz_adapter::extract_html_lang(&doc);
         // Reclaim the post-convert geometry without partially moving
@@ -976,7 +1177,8 @@ impl Engine {
             html_lang,
             implicit_href_map,
             collected_anchor_map,
-            needs_pass_two: needs_anchor_map_for_pass_two,
+            needs_pass_two: needs_anchor_map_for_pass_two || page_counters.is_some(),
+            page_counters,
         })
     }
 
@@ -1035,6 +1237,7 @@ impl Engine {
             &drawables,
             &gcpm,
             &running_store,
+            self.assets.as_ref(),
             fonts,
             self.system_fonts,
             &string_set_for_render,
@@ -1072,7 +1275,7 @@ impl Engine {
         // Mirror `render`'s 2-pass loop: pass 1 always runs; when it reports
         // `target-*` cross-references, pass 2 re-lays-out with the pass-1
         // AnchorMap so those resolve. Project the final artifacts once.
-        let pass1 = self.layout_to_drawables(html, None, true)?;
+        let pass1 = self.layout_to_drawables(html, None, None, true)?;
         let artifacts = if pass1.needs_pass_two {
             // Retain only the AnchorMap across passes (as `render`'s loop
             // does — its pass-1 drawables/geometry are dropped when only
@@ -1081,10 +1284,10 @@ impl Engine {
             // before pass 2 allocates, keeping peak memory single-pass-sized
             // for large raster/OCR inputs.
             let LayoutArtifacts {
-                collected_anchor_map,
+                collected_anchor_map, page_counters,
                 ..
             } = pass1;
-            self.layout_to_drawables(html, Some(&collected_anchor_map), true)?
+            self.layout_to_drawables(html, Some(&collected_anchor_map), page_counters, true)?
         } else {
             pass1
         };
@@ -1561,9 +1764,17 @@ pub struct EngineBuilder {
     data: Option<serde_json::Value>,
     serialize_settings: SerializeSettings,
     system_fonts: bool,
+    paged_js: bool,
 }
 
 impl EngineBuilder {
+    /// Opt into Paged.js generated page selectors, margin variables and
+    /// repeat attributes. This does not evaluate scripts or load Paged.js.
+    pub fn paged_js(mut self, enabled: bool) -> Self {
+        self.paged_js = enabled;
+        self
+    }
+
     pub fn page_size(mut self, size: PageSize) -> Self {
         self.config_builder = self.config_builder.page_size(size);
         self
@@ -1687,6 +1898,7 @@ impl EngineBuilder {
             data: self.data,
             serialize_settings: self.serialize_settings,
             system_fonts: self.system_fonts,
+            paged_js: self.paged_js,
         }
     }
 }
@@ -1944,7 +2156,7 @@ mod tests {
                 node_id,
                 crate::pagination_layout::PaginationGeometry {
                     fragments: vec![frag_on_page(page_index)],
-                    local_y: f32::NAN, resume_units: 0,
+                    local_y: f32::NAN, physical: false, resume_units: 0,
                     is_repeat: false,
                 },
             );
@@ -2062,7 +2274,7 @@ mod tests {
             p_id,
             crate::pagination_layout::PaginationGeometry {
                 fragments: vec![frag_on_page(2)],
-                local_y: f32::NAN, resume_units: 0,
+                local_y: f32::NAN, physical: false, resume_units: 0,
                 is_repeat: false,
             },
         );

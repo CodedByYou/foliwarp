@@ -100,13 +100,29 @@ pub unsafe extern "C" fn fw_render(
     len: usize,
     out: *mut Buffer,
 ) -> i32 {
+    unsafe { render_mode(handle, data, len, out, false) }
+}
+
+/// Render one document using Paged.js markup conventions without scripting.
+/// # Safety
+/// The pointer and lifetime requirements are the same as for fw_render.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_paged_js(
+    handle: *const AssetBundle, data: *const u8, len: usize, out: *mut Buffer,
+) -> i32 {
+    unsafe { render_mode(handle, data, len, out, true) }
+}
+
+unsafe fn render_mode(
+    handle: *const AssetBundle, data: *const u8, len: usize, out: *mut Buffer, paged_js: bool,
+) -> i32 {
     unsafe {
         boundary(out, || {
             let assets = handle.as_ref().ok_or("Missing renderer")?;
             if len > foliwarp::MAX_HTML_BYTES {
                 return Err("HTML exceeds 15 MiB".into());
             }
-            foliwarp::render(utf8(data, len)?, assets.clone()).map_err(|e| e.to_string())
+            foliwarp::render_with_options(utf8(data, len)?, assets.clone(), foliwarp::RenderOptions { paged_js }).map_err(|e| e.to_string())
         })
     }
 }

@@ -234,24 +234,11 @@ impl CIDFont {
             sc.register_validation_error(ValidationError::RestrictedLicense(self.font.clone()));
         }
 
-        let (subsetted, global_bbox) = subset_font(self.font.clone(), glyph_remapper)?;
-        let num_glyphs = subsetted.num_glyphs();
-        let subsetted_data = subsetted.font_data().0;
-
-        let font_stream = {
-            let mut data = subsetted_data.as_ref().as_ref();
-
-            // If we have a CFF font, only embed the standalone CFF program.
-            let subsetted_ref = skrifa::FontRef::new(data).map_err(|_| {
-                KrillaError::Font(self.font.clone(), "failed to read font subset".to_string())
-            })?;
-
-            if let Some(cff) = subsetted_ref.data_for_tag(Cff::TAG) {
-                data = cff.as_bytes();
-            }
-
-            FilterStreamBuilder::new_from_binary_data(data).finish(&sc.serialize_settings())
-        };
+        let program = subset_font(self.font.clone(), glyph_remapper)?;
+        let num_glyphs = program.glyphs;
+        let global_bbox = program.bbox;
+        let font_stream = FilterStreamBuilder::new_from_deflated(&program.deflated)
+            .finish(&sc.serialize_settings());
 
         let base_font = base_font_name(&self.font, &self.glyph_remapper);
         let base_font_type0 = if is_cff {
@@ -428,11 +415,22 @@ pub(crate) fn base_font_name<T: Hash>(font: &Font, data: &T) -> String {
     format!("{subset_tag}+{trimmed}")
 }
 
+// Store the final immutable program instead of an uncompressed
+// parsed face. Resource ids, encoding filters, ToUnicode and CIDs
+// are still produced by the requesting PDF.
+#[derive(Clone)]
+struct FontProgram {
+    deflated: Arc<Vec<u8>>,
+    glyphs: u32,
+    bbox: Rect,
+    source_len: usize,
+}
+
 #[cfg_attr(feature = "comemo", comemo::memoize)]
-fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<(Font, Rect)> {
+fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<FontProgram> {
     // Cache immutable font programs only. CID order matters and each
     // document still constructs its own widths, resources and ToUnicode.
-    type Entry = (Font, Vec<u16>, (Font, Rect));
+    type Entry = (Font, Vec<u16>, FontProgram);
     thread_local! {
         static PROGRAMS: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -441,26 +439,63 @@ fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<(Font
         return build_subset(font, glyph_remapper);
     }
     let found = PROGRAMS.with_borrow(|entries| {
-        entries.iter().rev().find(|(original, ids, _)| {
-            let src = original.font_data();
-            std::ptr::eq(src.as_ref(), data.as_ref())
-                && original.index() == font.index()
-                && original.variation_coordinates() == font.variation_coordinates()
-                && ids.iter().copied().eq(glyph_remapper.remapped_gids())
-        }).map(|entry| entry.2.clone())
+        entries
+            .iter()
+            .rev()
+            .find(|(original, ids, _)| {
+                let src = original.font_data();
+                std::ptr::eq(src.as_ref(), data.as_ref())
+                    && original.index() == font.index()
+                    && original.variation_coordinates() == font.variation_coordinates()
+                    && ids.iter().copied().eq(glyph_remapper.remapped_gids())
+            })
+            .map(|entry| entry.2.clone())
     });
-    if let Some(hit) = found { return Ok(hit); }
+    if let Some(hit) = found {
+        return Ok(hit);
+    }
     let value = build_subset(font.clone(), glyph_remapper)?;
-    if value.0.font_data().as_ref().len() <= 128 * 1024 {
+    if value.source_len <= 128 * 1024 && value.deflated.len() <= 128 * 1024 {
         PROGRAMS.with_borrow_mut(|entries| {
-            if entries.len() == 6 { entries.remove(0); }
-            entries.push((font, glyph_remapper.remapped_gids().collect(), value.clone()));
+            // Keep the original six source fonts and byte budget.
+            // Small programs for different glyph orders may share a face.
+            let mut remaining = 6 * 128 * 1024 - value.deflated.len();
+            let mut sources = [std::ptr::null(); 6];
+            sources[0] = data.as_ref().as_ptr();
+            let mut count = 1;
+            let keep = entries
+                .iter()
+                .rev()
+                .take(31)
+                .take_while(|(source, _, program)| {
+                    let ptr = source.font_data().as_ref().as_ptr();
+                    if !sources[..count].contains(&ptr) {
+                        if count == sources.len() {
+                            return false;
+                        }
+                        sources[count] = ptr;
+                        count += 1;
+                    }
+                    if program.deflated.len() > remaining {
+                        return false;
+                    }
+                    remaining -= program.deflated.len();
+                    true
+                })
+                .count();
+            let discard = entries.len() - keep;
+            entries.drain(..discard);
+            entries.push((
+                font,
+                glyph_remapper.remapped_gids().collect(),
+                value.clone(),
+            ));
         });
     }
     Ok(value)
 }
 
-fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<(Font, Rect)> {
+fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<FontProgram> {
     let mut bbox: Option<Rect> = None;
 
     let variation_coordinates = font
@@ -494,7 +529,19 @@ fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<(Fon
         }
     }
 
-    Ok((font, bbox.unwrap_or(global_bbox)))
+    let bytes = font.font_data();
+    let data = bytes.as_ref();
+    // CFF files embed only the CFF table. Compress once on a miss.
+    let face = skrifa::FontRef::new(data).map_err(|_| {
+        KrillaError::Font(font.clone(), "failed to read font subset".to_string())
+    })?;
+    let embedded = face.data_for_tag(Cff::TAG).map_or(data, |cff| cff.as_bytes());
+    Ok(FontProgram {
+        deflated: Arc::new(crate::stream::deflate_encode(embedded)),
+        glyphs: font.num_glyphs(),
+        bbox: bbox.unwrap_or(global_bbox),
+        source_len: data.len(),
+    })
 }
 
 #[cfg_attr(feature = "comemo", comemo::memoize)]

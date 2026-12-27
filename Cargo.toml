@@ -1,6 +1,6 @@
 [package]
 name = "foliwarp"
-version = "0.1.1-preview.2"
+version = "0.1.1-preview.3"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

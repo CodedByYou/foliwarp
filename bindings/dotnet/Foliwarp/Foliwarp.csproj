@@ -4,9 +4,10 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.1.1-preview.2</Version>
+    <Version>0.1.1-preview.3</Version>
     <Authors>CodedByYou</Authors>
     <Description>In-process HTML to PDF rendering with Foliwarp. Preview for Windows x64 and Apple silicon.</Description>
+    <PackageReleaseNotes>Improved print layout, font fallback, embedded font handling and image sizing. RenderPagedJs opts into supported paged-media CSS conventions without running JavaScript.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -29,7 +30,7 @@
     <None Include="../README.md" Pack="true" PackagePath="README.md" />
     <None Include="../../../LICENSE;../../../THIRD_PARTY.md" Pack="true" PackagePath="/" />
     <None Include="../../../vendor/**/LICENSE*;../../../vendor/**/NOTICE.md" Pack="true" PackagePath="vendor/" />
-    <None Include="../../../licenses/MPL-2.0.txt" Pack="true" PackagePath="licenses/" />
+    <None Include="../../../licenses/MPL-2.0.txt;../../../licenses/Napkin-Canvas.txt" Pack="true" PackagePath="licenses/" />
     <None Include="$(Notices)" Condition="'$(Notices)' != ''" Pack="true" PackagePath="notices/" />
   </ItemGroup>
   <Target Name="CheckNative" BeforeTargets="GenerateNuspec">

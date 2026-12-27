@@ -464,6 +464,45 @@ pub struct GcpmContext {
 }
 
 impl GcpmContext {
+    pub(crate) fn running_counter_css(&self, page: usize, pages: usize, subtree: &str) -> String {
+        let mut css = String::new();
+        'rules: for rule in &self.content_counter_mappings {
+            // Don't make an invariant running header page-specific because
+            // a different subtree (usually the footer) contains a counter.
+            // Only skip simple, unescaped class/id selectors. Be conservative
+            // for encoded markup, which can hide a matching identifier.
+            if let ParsedSelector::Class(token) | ParsedSelector::Id(token) = &rule.parsed
+                && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && !subtree.contains(token.as_str())
+                && !subtree.contains('&')
+            {
+                continue;
+            }
+            // Each generated counter and literal has its own intrinsic
+            // contribution. Preserve the item boundaries for inline layout.
+            let mut parts = Vec::with_capacity(rule.content.len());
+            for item in &rule.content {
+                match item {
+                    ContentItem::String(s) => parts.push(std::borrow::Cow::Borrowed(s.as_str())),
+                    ContentItem::Counter { name, style } => {
+                        let number = match name.as_str() {
+                            "page" => page,
+                            "pages" => pages,
+                            _ => continue 'rules,
+                        };
+                        parts.push(std::borrow::Cow::Owned(counter::format_counter(number as i32, *style)));
+                    },
+                    _ => continue 'rules,
+                }
+            }
+            if !parts.is_empty() {
+                crate::blitz_adapter::append_generated_content(
+                    &mut css, &rule.parsed, rule.pseudo, parts.iter().map(|s| s.as_ref()));
+            }
+        }
+        css
+    }
+
     /// Returns `true` if no GCPM features that require the margin-box /
     /// running-element render pipeline were found.
     ///

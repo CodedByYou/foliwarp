@@ -122,16 +122,26 @@ pub struct PaginationGeometry {
     /// Fractional part lost when a resumed row ends on a painted
     /// edge. Layout units fit in the padding next to is_repeat.
     pub resume_units: i8,
+    /// Origin has already been snapped including the sheet margin.
+    pub physical: bool,
 }
 
 impl Default for PaginationGeometry {
     fn default() -> Self {
         // A single fragment is the common case. Never reserve four up front.
-        Self { fragments: Vec::with_capacity(1), is_repeat: false, local_y: f32::NAN, resume_units: 0 }
+        Self { fragments: Vec::with_capacity(1), is_repeat: false, local_y: f32::NAN, physical: false, resume_units: 0 }
     }
 }
 
 impl PaginationGeometry {
+    /// Unsplit, moved boxes can use the physical phase only when the
+    /// layout coordinate snaps to this fragment. Other formatting contexts
+    /// may still store a position in the stitched document here.
+    pub(crate) fn moved_box(&self) -> Option<&Fragment> {
+        let [f] = self.fragments.as_slice() else { return None };
+        (!self.is_repeat && f.page_index > 0 && (self.physical || self.local_y.round() == f.y.to_f32())).then_some(f)
+    }
+
     /// Whether this node's content was *split* across multiple pages —
     /// i.e. each fragment is a slice of the same content. Returns
     /// `false` when the geometry represents per-page repetition
@@ -498,6 +508,7 @@ impl<'a> PaginationLayoutTree<'a> {
         let mut page_index: u32 = 0;
         let mut cursor_y: f32 = 0.0;
         let mut emitted = 0usize;
+        let page_flow = self.running_store.filter(|s|s.paged_js || !s.named_heights.is_empty());
         let mut remaining_repeat_budget = crate::MAX_SUBTREE_PAGE_FRAGMENTS;
         // Avoid a DOM walk for every in-flow child if the stylesheet
         // contains no forced breaks. Named pages are checked separately.
@@ -1013,6 +1024,16 @@ impl<'a> PaginationLayoutTree<'a> {
                     !n.style.size.height.is_auto() && crate::blitz_adapter::is_multicol_container(n))
             { (available_strip - body_layout.location.y).max(0.) } else { available_strip };
             let avoid_fits_whole_page = avoid_inside && child_h <= self.page_height_px + 1.0;
+            // The preflight cursor includes the leading inset in its first
+            // child offset. Reserve the trailing inset here too, so the
+            // probe and the actual split both honor cloned decorations.
+            let inner = self.page_height_px - raw.padding.top - raw.padding.bottom;
+            let cloned_strip = break_props.clone_decoration == Some(true)
+                && inner > 1.0 && (layout.padding.top > 0.0 || layout.padding.bottom > 0.0)
+                && cursor_y == 0.0 && !is_multicol;
+            let probe_room = if cloned_strip {
+                column_room.min(inner + layout.padding.top)
+            } else { column_room };
             let needs_recursion = cursor_y < self.page_height_px && has_splittable_children
                 && (!is_multicol || multicol_has_span_all)
                 && ((has_forced_breaks && has_forced_break_below(self.doc, child_id, self.column_styles, 0))
@@ -1027,7 +1048,7 @@ impl<'a> PaginationLayoutTree<'a> {
                             self.column_styles,
                             self.doc,
                             child_id,
-                            column_room,
+                            probe_room,
                             self.page_height_px,
                             0,
                         )));
@@ -1038,17 +1059,21 @@ impl<'a> PaginationLayoutTree<'a> {
                 // inset, so rebase once and restore it on every fragment.
                 let top = layout.padding.top;
                 let bottom = layout.padding.bottom;
-                let inner = self.page_height_px - top - bottom;
-                let (new_page, new_cursor) = if break_props.clone_decoration == Some(true)
-                    && inner > 1.0 && (top > 0.0 || bottom > 0.0)
-                    && cursor_y == 0.0 && !is_multicol
-                {
+                let (new_page, new_cursor) = if cloned_strip {
                     let mut parts = PaginationGeometryTable::new();
                     let (end, y) = fragment_block_subtree_inner(
                         &mut parts, self.doc, self.column_styles, self.used_page_names.as_ref(),
                         child_id, child_w, child_x_in_body, page_index, 0.0, inner,
-                        0, None, top, false, false, &mut remaining_repeat_budget,
+                        0, None, top, false, false,
+                        page_flow.filter(|s| s.continuation_height.is_none() && s.named_heights.is_empty()),
+                        &mut remaining_repeat_budget,
                     );
+                    if end > page_index && child.style.display == taffy::Display::Flex
+                        && child.style.flex_direction == taffy::FlexDirection::Column
+                        && child.style.flex_wrap == taffy::FlexWrap::NoWrap
+                    {
+                        rebase_column(self.doc, child, &mut parts, page_index, inner, raw.padding.top, top, self.column_styles);
+                    }
                     for (id, mut item) in parts {
                         for fragment in &mut item.fragments {
                             if id == child_id {
@@ -1069,7 +1094,7 @@ impl<'a> PaginationLayoutTree<'a> {
                         // rows have their own shared start and co-split state.
                         cursor_y > 0. && emitted > 0
                             && !crate::blitz_adapter::is_flex_or_grid_container_node(child),
-                        &mut remaining_repeat_budget,
+                        page_flow, &mut remaining_repeat_budget,
                     )
                 };
                 // A line break inside a row flex item reflows the
@@ -1374,7 +1399,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 cursor_y,
                 frag_x,
                 0,
-                snap_origin.map(|origin| raw.location.y - origin),
+                snap_origin.map(|origin| raw.location.y - origin), None,
             );
 
             cursor_y += child_h;
@@ -1495,11 +1520,11 @@ fn record_subtree_descendants(
     depth: usize,
 ) {
     record_subtree_at_origin(geometry, doc, parent_id, page_index, parent_page_y,
-        parent_x_in_body, depth, None);
+        parent_x_in_body, depth, None, None);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_subtree_at_origin(
+pub(crate) fn record_subtree_at_origin(
     geometry: &mut PaginationGeometryTable,
     doc: &BaseDocument,
     parent_id: usize,
@@ -1508,6 +1533,7 @@ fn record_subtree_at_origin(
     parent_x_in_body: f32,
     depth: usize,
     raw_parent_y: Option<f32>,
+    strip_inset: Option<f32>,
 ) {
     if depth >= crate::MAX_DOM_DEPTH {
         return;
@@ -1547,7 +1573,11 @@ fn record_subtree_at_origin(
         // stitched layout. Snap the two image edges in that coordinate
         // system, preserving true overflow beyond the parent's bottom.
         let local_top = raw_parent_y.map(|top| top + child.unrounded_layout.location.y);
-        let h = if let Some(y) = local_top && child.unrounded_layout.size.height.fract() != 0.
+        let h = if strip_inset.is_some() && let Some(y) = local_top {
+            let raw = child.unrounded_layout.size.height;
+            let h = (y + raw).round() - y.round();
+            if h == 0. && raw > 4./64. { 1. } else { h }
+        } else if let Some(y) = local_top && child.unrounded_layout.size.height.fract() != 0.
             && crate::blitz_adapter::is_multicol_container(child) {
             (y + child.unrounded_layout.size.height).round() - y.round()
         } else if let Some(y) = local_top
@@ -1573,14 +1603,14 @@ fn record_subtree_at_origin(
                 page_index,
                 parent_page_y + layout.location.y,
                 parent_x_in_body + layout.location.x,
-                depth + 1, local_top,
+                depth + 1, local_top, strip_inset,
             );
             continue;
         }
         let child_x = parent_x_in_body + layout.location.x;
         // A fragmentainer resets the rounding origin. Relative positions
         // inside a multicolumn context inherit that physical phase.
-        let child_y = if let (Some(top),Some(base)) = (local_top,raw_parent_y)
+        let child_y = if let (Some(inset), Some(top)) = (strip_inset, local_top) { top.round() - inset } else if let (Some(top),Some(base)) = (local_top,raw_parent_y)
             && child.unrounded_layout.location.y.fract() != 0.
             && crate::blitz_adapter::is_multicol_container(parent)
             && child.style.position != taffy::Position::Absolute
@@ -1603,7 +1633,7 @@ fn record_subtree_at_origin(
             page_index,
             child_y,
             child_x,
-            depth + 1, local_top,
+            depth + 1, local_top, strip_inset,
         );
     }
 }
@@ -1849,6 +1879,47 @@ fn positioned_flex_gap(doc: &blitz_dom::BaseDocument, parent: &blitz_dom::Node, 
                 && n.primary_styles().is_some_and(|s| s.get_box().clone_position() ==
                     ::style::properties::longhands::position::computed_value::T::Absolute)
         })))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slice_parallel_boxes(geometry: &mut PaginationGeometryTable, doc: &BaseDocument,
+    parent_id:usize, page_in:u32, parent_x_in_body:f32, cursor_in:f32, parent_w:f32,
+    height:f32, cut:f32, image_tail:Option<(usize,f32)>) {
+        let mut slice = |id: usize, x: f32, y: f32, w: f32, h: f32| {
+            let end = y + h;
+            let parts = &mut geometry.entry(id).or_default().fragments;
+            if y < cut {
+                parts.push(Fragment { page_index: page_in, x: x.as_px(),
+                    y: (cursor_in + y).as_px(), width: w.as_px(), height: (end.min(cut)-y).as_px() });
+            }
+            if end > cut {
+                parts.push(Fragment { page_index: page_in + 1, x: x.as_px(),
+                    y: (y-cut).max(0.).as_px(), width: w.as_px(), height: (end-y.max(cut)).as_px() });
+            }
+        };
+        slice(parent_id, parent_x_in_body, 0., parent_w, height);
+        let children = doc.get_node(parent_id).unwrap().layout_children.borrow();
+        let ids = children.as_deref().unwrap_or_default();
+        for &id in ids {
+            let l = doc.get_node(id).unwrap().final_layout;
+            let h = image_tail.filter(|(image, _)| *image == id)
+                .map_or(l.size.height, |(_,h)| h.min(cut - l.location.y));
+            slice(id, parent_x_in_body + l.location.x, l.location.y, l.size.width, h);
+        }
+}
+
+// Empty, fragmentable grid items can split in parallel. The grid's
+// remaining block-size is independent of the last occupied row.
+fn splittable_grid(doc:&BaseDocument, grid:&blitz_dom::Node,
+    styles:Option<&crate::column_css::ColumnStyleTable>) -> bool {
+    grid.style.display == taffy::Display::Grid && !grid.flags.is_table_root()
+        && grid.layout_children.borrow().as_deref().is_some_and(|ids| !ids.is_empty()
+        && ids.iter().all(|&id|doc.get_node(id).is_some_and(|item|
+            item.style.position != taffy::Position::Absolute
+            && item.children.is_empty() && item.style.display == taffy::Display::Block
+            && !styles.and_then(|map| map.get(&id)).is_some_and(|s| matches!(s.break_inside, Some(crate::draw_primitives::BreakInside::Avoid)))
+            && item.layout_children.borrow().as_deref().is_none_or(|items| items.is_empty())
+        )))
 }
 
 fn single_in_flow<'a>(doc: &'a BaseDocument, n: &blitz_dom::Node) -> Option<&'a blitz_dom::Node> {
@@ -2685,6 +2756,7 @@ fn fragment_block_subtree(
     page_height_px: f32,
     depth: usize,
     initial_page_occupied: bool,
+    page_flow: Option<&crate::gcpm::running::RunningElementStore>,
     remaining_repeat_budget: &mut usize,
 ) -> (u32, f32) {
     if depth < crate::MAX_DOM_DEPTH
@@ -2704,7 +2776,7 @@ fn fragment_block_subtree(
             page_height_px,
             depth,
             initial_page_occupied,
-            remaining_repeat_budget,
+            page_flow, remaining_repeat_budget,
         );
     }
     fragment_block_subtree_inner(
@@ -2723,7 +2795,7 @@ fn fragment_block_subtree(
         0.0,
         false,
         initial_page_occupied,
-        remaining_repeat_budget,
+        page_flow, remaining_repeat_budget,
     )
 }
 
@@ -2847,6 +2919,17 @@ fn append_repeated_header_fragments(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn enclosing_repeat_band(doc: &BaseDocument, id: usize) -> Option<&blitz_dom::Node> {
+    let table = doc.get_node(id)?;
+    let group = doc.get_node(table.parent?)?;
+    crate::blitz_adapter::get_attr(group.element_data()?, "data-repeat-container")?;
+    let band = group.children.iter().filter_map(|&n| doc.get_node(n))
+        .find(|n| n.final_layout.size.height > 0.)?;
+    if band.id == id {return None;}
+    crate::blitz_adapter::get_attr(band.element_data()?, "data-repeat-element")?;
+    Some(band)
+}
+
 fn fragment_repeating_table(
     geometry: &mut PaginationGeometryTable,
     doc: &BaseDocument,
@@ -2860,6 +2943,7 @@ fn fragment_repeating_table(
     page_height_px: f32,
     depth: usize,
     initial_page_occupied: bool,
+    page_flow: Option<&crate::gcpm::running::RunningElementStore>,
     remaining_repeat_budget: &mut usize,
 ) -> (u32, f32) {
     if header.band_height_px >= page_height_px {
@@ -2883,7 +2967,7 @@ fn fragment_repeating_table(
             0.0,
             false,
             initial_page_occupied,
-            remaining_repeat_budget,
+            page_flow, remaining_repeat_budget,
         );
     }
 
@@ -2920,6 +3004,12 @@ fn fragment_repeating_table(
     );
 
     let body_page_height = page_height_px - header.band_height_px;
+    // A continued table can be inside a separate repeating section.
+    // The first sheet already includes the section in normal flow.
+    let outside = page_flow.filter(|f|f.paged_js)
+        .and_then(|_|enclosing_repeat_band(doc,header.table_id))
+        .filter(|n|n.final_layout.size.height + first_row_reserve <= page_height_px);
+    let reserve = outside.map_or(0.,|n| n.final_layout.size.height);
     let mut body_geometry = PaginationGeometryTable::new();
     let (body_end_page, body_end_cursor) = fragment_block_subtree_inner(
         &mut body_geometry,
@@ -2933,11 +3023,11 @@ fn fragment_repeating_table(
         first_table_top,
         body_page_height,
         depth,
-        Some(&header.body_cell_ids),
+        Some((&header.body_cell_ids, reserve)),
         header.body_origin_px,
         true,
         first_table_top > 0.0,
-        remaining_repeat_budget,
+        page_flow, remaining_repeat_budget,
     );
 
     // Pages that actually carry body content. A forced break after the last
@@ -2999,6 +3089,7 @@ fn fragment_repeating_table(
             for fragment in &mut source.fragments {
                 let tail = if fragment.page_index == body_end_page { trailing_edge } else { 0.0 };
                 fragment.height = (fragment.height.to_f32() + header.band_height_px + tail).as_px();
+                if fragment.page_index > first_page { fragment.y += reserve.as_px(); }
                 let table_top = fragment.y.to_f32();
                 table_pages
                     .entry(fragment.page_index)
@@ -3015,7 +3106,8 @@ fn fragment_repeating_table(
                 .fragments
                 .retain(|fragment| body_content_pages.contains(&fragment.page_index));
             for fragment in &mut source.fragments {
-                fragment.y = (fragment.y.to_f32() + header.band_height_px).as_px();
+                let extra = if fragment.page_index > first_page {reserve} else {0.};
+                fragment.y = (fragment.y.to_f32() + header.band_height_px + extra).as_px();
             }
         }
         let target = geometry.entry(node_id).or_default();
@@ -3053,9 +3145,32 @@ fn fragment_repeating_table(
     // trailing forced break can leave the end page with none (see the `retain`
     // above), and adding the band here would push the table's next sibling down
     // by a header that was never drawn.
+    if let Some(band) = outside {
+        let mut template = PaginationGeometryTable::new();
+        let table_x = doc.get_node(header.table_id).unwrap().final_layout.location.x;
+        let x = parent_x_in_body - table_x + band.final_layout.location.x;
+        template.entry(band.id).or_default().fragments.push(Fragment {
+            page_index:first_page, x:x.as_px(), y:0f32.as_px(),
+            width:band.final_layout.size.width.as_px(),height:reserve.as_px(),
+        });
+        record_subtree_descendants(&mut template,doc,band.id,first_page,0.,x,depth+1);
+        for &(index,_) in &table_pages {
+            if index<=first_page || *remaining_repeat_budget < template.len() {continue;}
+            *remaining_repeat_budget -= template.len();
+            for (&node,src) in &template {
+                let record = geometry.entry(node).or_default();
+                record.is_repeat = true;
+                for frag in &src.fragments {
+                    let mut copy = frag.clone();
+                    copy.page_index = index;
+                    record.fragments.push(copy);
+                }
+            }
+        }
+    }
     let end_page_carries_band = table_pages.iter().any(|&(page, _)| page == body_end_page);
     let end_cursor = if end_page_carries_band {
-        body_end_cursor + header.band_height_px + trailing_edge
+        body_end_cursor + header.band_height_px + trailing_edge + if body_end_page > first_page {reserve} else {0.}
     } else {
         body_end_cursor
     };
@@ -3075,10 +3190,11 @@ fn fragment_block_subtree_inner(
     cursor_in: f32,
     page_height_px: f32,
     depth: usize,
-    children_override: Option<&[usize]>,
+    children_override: Option<(&[usize], f32)>,
     initial_taffy_origin: f32,
     co_split_rows: bool,
     mut initial_page_occupied: bool,
+    page_flow: Option<&crate::gcpm::running::RunningElementStore>,
     remaining_repeat_budget: &mut usize,
 ) -> (u32, f32) {
     if depth >= crate::MAX_DOM_DEPTH {
@@ -3105,6 +3221,17 @@ fn fragment_block_subtree_inner(
         return (page_in, cursor_in);
     };
 
+    // Share the same checked band reservation for breaking and placement.
+    let continuation_height = match children_override {
+        Some((_, reserve)) => (reserve > 0.).then_some(page_height_px - reserve),
+        None => page_flow.and_then(|f|f.continuation_height),
+    };
+    let page_height_px = page_flow.and_then(|flow| {
+        if flow.named_heights.is_empty() {return None;}
+        let crate::column_css::PageName::Named(name) =
+            column_styles?.get(&parent_id)?.page.as_ref()? else {return None};
+        flow.named_heights.get(name).copied()
+    }).unwrap_or(page_height_px);
     if children_override.is_none() && page_in + 1 < crate::MAX_PAGES
         && let Some((item,cut)) = parallel_tail(doc,parent,page_height_px-cursor_in,page_height_px,column_styles)
     {
@@ -3122,6 +3249,31 @@ fn fragment_block_subtree_inner(
         emit(parent_id,parent_x_in_body,parent_w,cut.normal,remaining);
         emit(item.id,parent_x_in_body+l.location.x,l.size.width,cut.child,cut.extent-cut.child);
         return if cut.at_end {(page_in,cursor_in+cut.normal)} else {(page_in+1,remaining)};
+    }
+    // A definite wrapper can reach block-end on this sheet while its
+    // visible overflow continues. Only the grid owns that continuation.
+    if children_override.is_none() && !parent.style.size.height.is_auto()
+        && parent.style.display == taffy::Display::Block && !clips_overflow(parent)
+        && let Some(grid) = single_in_flow(doc,parent)
+        && let l = grid.final_layout
+        && let room = page_height_px - cursor_in - if page_in == 0 {body_origin_in_px(doc).1} else {0.}
+        && parent.final_layout.size.height <= room && l.location.y < room
+        && l.location.y + l.size.height > room && l.size.height <= page_height_px
+        && page_in + 1 < crate::MAX_PAGES && splittable_grid(doc,grid,column_styles)
+        && !column_styles.and_then(|map|map.get(&grid.id)).is_some_and(|s|
+            matches!(s.break_inside,Some(crate::draw_primitives::BreakInside::Avoid)))
+        && !has_forced_break_below(doc,parent_id,column_styles,depth)
+        && !has_page_name_change_below(doc,parent_id,used_page_names,depth)
+    {
+        let h = parent.final_layout.size.height;
+        geometry.entry(parent_id).or_default().fragments.push(Fragment {
+            page_index:page_in,x:parent_x_in_body.as_px(),y:cursor_in.as_px(),width:parent_w.as_px(),height:h.as_px()
+        });
+        let top=cursor_in+l.location.y;
+        let x=parent_x_in_body+l.location.x;
+        let cut=room-l.location.y;
+        slice_parallel_boxes(geometry,doc,grid.id,page_in,x,top,l.size.width,l.size.height,cut,None);
+        return (page_in,cursor_in+h);
     }
     // Preserve grid alignment space when a sheet ends in an empty
     // track or a gap. Cuts through items need normal fragmentation.
@@ -3150,6 +3302,8 @@ fn fragment_block_subtree_inner(
     // Physical cuts operate on the first-page remainder.
     // Continuations already begin in page-local coordinates.
     let inset = if page_in == 0 && (parent.flags.is_table_root() || ratio_grid
+        || (parent.style.display==taffy::Display::Grid && !parent.style.size.height.is_auto()
+            && cursor_in + parent.final_layout.size.height > page_height_px && splittable_grid(doc,parent,column_styles))
         || (depth == 0 && single_in_flow(doc, parent).is_some_and(|n|
             !n.style.size.height.is_auto() && crate::blitz_adapter::is_multicol_container(n))))
     {
@@ -3299,6 +3453,8 @@ fn fragment_block_subtree_inner(
             return Some(cut.min(l.location.y + l.size.height - l.padding.bottom - l.border.bottom));
         }
         if positioned_flex_gap(doc, parent, cut) { return Some(cut); }
+        if cut > 0. && height > cut && !parent.style.size.height.is_auto()
+            && splittable_grid(doc,parent,column_styles) {return Some(cut);}
         if ratio_grid && cut > 0. {
             let children = parent.layout_children.borrow();
             let ids = children.as_deref()?;
@@ -3327,27 +3483,9 @@ fn fragment_block_subtree_inner(
         let height = if trim_gap {cut} else {height};
         // Slice all columns against the same cut, including spanning cells.
         // Original y offsets retain inter-row and trailing border spacing.
-        let mut slice = |id: usize, x: f32, y: f32, w: f32, h: f32| {
-            let end = y + h;
-            let parts = &mut geometry.entry(id).or_default().fragments;
-            if y < cut {
-                parts.push(Fragment { page_index: page_in, x: x.as_px(),
-                    y: (cursor_in + y).as_px(), width: w.as_px(), height: (end.min(cut)-y).as_px() });
-            }
-            if end > cut {
-                parts.push(Fragment { page_index: page_in + 1, x: x.as_px(),
-                    y: (y-cut).max(0.).as_px(), width: w.as_px(), height: (end-y.max(cut)).as_px() });
-            }
-        };
-        slice(parent_id, parent_x_in_body, 0., parent_w, height);
+        slice_parallel_boxes(geometry,doc,parent_id,page_in,parent_x_in_body,cursor_in,parent_w,height,cut,image_tail);
         let children = parent.layout_children.borrow();
         let ids = children.as_deref().unwrap_or_default();
-        for &id in ids {
-            let l = doc.get_node(id).unwrap().final_layout;
-            let h = image_tail.filter(|(image, _)| *image == id)
-                .map_or(l.size.height, |(_,h)| h.min(cut - l.location.y));
-            slice(id, parent_x_in_body + l.location.x, l.location.y, l.size.width, h);
-        }
         // A table stretched across a grid track is measured again
         // with the unused part of the first fragment included. Distribute
         // it over the auto rows while keeping the grid's own flow end.
@@ -3405,7 +3543,7 @@ fn fragment_block_subtree_inner(
                 fragment_block_subtree(geometry, doc, column_styles, used_page_names, nested_id,
                     nl.size.width, parent_x_in_body + l.location.x + nl.location.x,
                     page_in, cursor_in + l.location.y + nl.location.y,
-                    cursor_in + cut + inset, depth + 1, true, remaining_repeat_budget);
+                    cursor_in + cut + inset, depth + 1, true, None, remaining_repeat_budget);
                 continue;
             }
             record_subtree_descendants(geometry, doc, id, page_in + u32::from(next),
@@ -3545,10 +3683,18 @@ fn fragment_block_subtree_inner(
     // pre-recursion-page fragment in mo-006/008 (flex/grid + tall
     // monolithic + trailing inline text).
     let layout_children = parent.layout_children.borrow();
-    let walk_children = children_override
+    let walk_children = children_override.map(|(cells,_)|cells)
         .or_else(|| layout_children.as_deref().filter(|v| !v.is_empty()))
         .unwrap_or(&parent.children);
-    for &child_id in walk_children {
+    let repeat = parent.element_data()
+        .filter(|_| page_flow.is_some_and(|f|f.paged_js))
+        .filter(|el| crate::blitz_adapter::get_attr(el, "data-repeat-container").is_some())
+        .filter(|_| !parent.flags.is_table_root() && children_override.is_none())
+        .and_then(|_| walk_children.iter().filter_map(|&id| doc.get_node(id))
+            .find(|n| n.final_layout.size.height > 0.))
+        .filter(|n| n.element_data().is_some_and(|el| crate::blitz_adapter::get_attr(el, "data-repeat-element").is_some()));
+    for (pos, &child_id) in walk_children.iter().enumerate() {
+        let page_height_px = if page_index > 0 && (children_override.is_none() || page_index > page_in) { continuation_height.unwrap_or(page_height_px) } else { page_height_px };
         let Some(child) = doc.get_node(child_id) else {
             continue;
         };
@@ -3660,7 +3806,12 @@ fn fragment_block_subtree_inner(
                     cursor_y = rs.max_end_cursor_y;
                     if rs.max_end_page > rs.start_page {
                         page_start_y = 0.0;
-                        origin_pending_target_y = Some(rs.max_end_cursor_y);
+                        // A repeated group has already placed its first resumed
+                        // row. Keep the separation to the next row on this sheet.
+                        let gap = if repeat.is_some() {
+                            (this_top_in_parent - rs.row_bottom).max(0.)
+                        } else { 0. };
+                        origin_pending_target_y = Some(rs.max_end_cursor_y + gap);
                         origin_pending_same_row = None;
                     } else {
                         page_start_y = rs.start_page_start_y;
@@ -3904,7 +4055,15 @@ fn fragment_block_subtree_inner(
                 && child_page_y > 0. && group <= page_height_px && child_page_y + group > page_height_px
                 && page_index + 1 < crate::MAX_PAGES && !parent.flags.is_table_root()
                 && child.style.aspect_ratio.is_some() && parent.style.display == taffy::Display::Grid;
-            if (cursor_y > page_start_y || first_overflows) && child_page_y + para_total_h > page_height_px {
+            // A normal-flow paragraph in a column flex container can consume
+            // the current strip when its opening lines fit. Keep row siblings
+            // on their existing parallel-flow path.
+            let column_paragraph = parent.style.display == taffy::Display::Flex
+                && parent.style.flex_direction == taffy::FlexDirection::Column
+                && child.style.size.height.is_auto()
+                && child.style.max_size.height.is_auto();
+            let required = if column_paragraph { group } else { para_total_h };
+            if (cursor_y > page_start_y || first_overflows) && child_page_y + required > page_height_px {
                 // Do not reserve the parent page for a fragment we abandon.
                 let should_emit = !(first_overflows && cursor_y <= page_start_y)
                     && row_state.as_mut()
@@ -3976,7 +4135,7 @@ fn fragment_block_subtree_inner(
                 page_index,
                 page_height_px,
                 &line_metrics,
-                parent.style.display == taffy::Display::Flex,
+                parent.style.display == taffy::Display::Flex && !column_paragraph,
             );
             if _emitted == 1 && lines.is_some_and(|l| !l.layout.inline_boxes().is_empty()) {
                 record_subtree_descendants(geometry, doc, child_id, page_index,
@@ -4227,7 +4386,7 @@ fn fragment_block_subtree_inner(
             } else {
                 fragment_block_subtree(geometry, doc, column_styles, used_page_names,
                     child_id, child_w, child_x_in_body, page_index, child_page_y,
-                    page_height_px, depth + 1, initial_page_occupied, remaining_repeat_budget)
+                    page_height_px, depth + 1, initial_page_occupied, page_flow, remaining_repeat_budget)
             };
             let occupied_page_extent = if occupied_before_recursion || row_started_on_occupied_strip
             {
@@ -4476,8 +4635,41 @@ fn fragment_block_subtree_inner(
         let displaced_table = child_page_y > 0. && child_h <= page_height_px &&
             child.primary_styles().is_some_and(|s| s.clone_display().inside() ==
                 ::style::values::specified::box_::DisplayInside::Table);
+        // A preferred break before a column item can keep it with the
+        // next row or opening lines. Do not move the pair if the opening
+        // group cannot fit even on an empty page.
+        let keep_next = break_props.break_after == Some(crate::draw_primitives::BreakAfter::Avoid)
+            && parent.style.display == taffy::Display::Flex
+            && parent.style.flex_direction == taffy::FlexDirection::Column
+            && parent.style.flex_wrap == taffy::FlexWrap::NoWrap
+            && walk_children.get(pos+1).and_then(|&id| doc.get_node(id)).is_some_and(|next| {
+                if next.style.position == taffy::Position::Absolute { return false; }
+                let start = next.unrounded_layout.location.y - child.unrounded_layout.location.y;
+                if child_page_y + start + next.unrounded_layout.size.height <= page_height_px
+                    || start >= page_height_px { return false; }
+                let next_break = column_styles.and_then(|t| t.get(&next.id));
+                if next_break.is_some_and(|s| s.break_before == Some(crate::draw_primitives::BreakBefore::Page)) {
+                    return false;
+                }
+                let atomic = next_break.is_some_and(|s|s.break_inside == Some(crate::draw_primitives::BreakInside::Avoid));
+                let first = if atomic {
+                    next.unrounded_layout.size.height
+                } else if next.flags.is_table_root() {
+                    next.layout_children.borrow().as_deref().unwrap_or_default().iter()
+                        .filter_map(|&id|doc.get_node(id))
+                        .map(|n|n.unrounded_layout.location.y+n.unrounded_layout.size.height)
+                        .fold(next.unrounded_layout.size.height, f32::min)
+                } else if let Some(text) = next.element_data().and_then(|e|e.inline_layout_data.as_deref())
+                    && text.layout.len() >= 4
+                {
+                    let layout = &next.unrounded_layout;
+                    layout.padding.top + layout.border.top
+                        + text.layout.lines().take(2).map(|l|l.metrics().line_height).sum::<f32>()
+                } else { next.unrounded_layout.size.height };
+                start + first <= page_height_px && child_page_y + start + first > page_height_px
+            });
         if (child_page_y > page_start_y || displaced_table || (initial_page_occupied && page_index == page_in))
-            && child_page_y + child_h > page_height_px
+            && (keep_next || child_page_y + child_h > page_height_px)
         {
             let should_emit = row_state
                 .as_mut()
@@ -4506,8 +4698,38 @@ fn fragment_block_subtree_inner(
             page_index += 1;
             cursor_y = 0.0;
             page_start_y = 0.0;
-            page_taffy_origin = this_top_in_parent - carry;
-            child_page_y = carry;
+            // A continued group paints its leading band before the
+            // first resumed atomic child. The band consumes real room.
+            let mut start = carry;
+            if let Some(band) = repeat.filter(|h| h.id != child_id) {
+                let height = band.final_layout.size.height;
+                let available = continuation_height.unwrap_or(page_height_px);
+                // Preserve the measured separation of the title and its
+                // first item. The repeat and the resumed item must both fit.
+                let gap = walk_children.iter().filter_map(|&id| doc.get_node(id))
+                    .find(|n| n.id != band.id && n.final_layout.size.height > 0.)
+                    .map_or(0., |n| (n.final_layout.location.y - band.final_layout.location.y - height).max(0.));
+                if start + height + gap + child_h <= available && *remaining_repeat_budget > 0 {
+                    let mut copy = PaginationGeometryTable::new();
+                    let left = parent_x_in_body + band.final_layout.location.x;
+                    copy.entry(band.id).or_default().fragments.push(Fragment {
+                        page_index, x: left.as_px(), y: start.as_px(),
+                        width: band.final_layout.size.width.as_px(), height: height.as_px(),
+                    });
+                    record_subtree_descendants(&mut copy,doc,band.id,page_index,start,left,depth+1);
+                    if copy.len() <= *remaining_repeat_budget {
+                        *remaining_repeat_budget -= copy.len();
+                        for (id, item) in copy {
+                            let g = geometry.entry(id).or_default();
+                            g.is_repeat = true;
+                            g.fragments.extend(item.fragments);
+                        }
+                        start += height + gap;
+                    }
+                }
+            }
+            page_taffy_origin = this_top_in_parent - start;
+            child_page_y = start;
         }
         initial_page_occupied = false;
 
@@ -4527,14 +4749,20 @@ fn fragment_block_subtree_inner(
                 width: child_w.as_px(),
                 height: child_h.as_px(),
             });
-        record_subtree_descendants(
-            geometry,
-            doc,
-            child_id,
-            page_index,
-            child_page_y,
-            child_x_in_body,
-            depth + 1,
+        // A cloned wrapper paginates its inner strip. Its descendants
+        // need a physical (unsnapped) origin but a strip-relative paint
+        // edge, just like place_column_item. The outer loop restores the
+        // snapped padding once. Ordinary flow keeps its existing basis.
+        let cloned_strip = (break_before_page || after_break) && page_index > page_in
+            && depth == 0 && children_override.is_none()
+            && column_styles.and_then(|t| t.get(&parent_id))
+                .is_some_and(|style| style.clone_decoration == Some(true))
+            && initial_taffy_origin == parent.final_layout.padding.top;
+        record_subtree_at_origin(
+            geometry, doc, child_id, page_index, child_page_y,
+            child_x_in_body, depth + 1,
+            cloned_strip.then_some(parent.unrounded_layout.padding.top + child_page_y),
+            cloned_strip.then_some(initial_taffy_origin),
         );
         // Track the lowest point reached on this page so the
         // overflow / break-before checks above see the full row's
@@ -4785,6 +5013,14 @@ fn fragment_inline_context(
         let projected_bottom_in_body = paragraph_top_in_body + (line_bottom_local - frag_top_local);
 
         if projected_bottom_in_body > page_height_px && i > fragment_start_idx {
+            // Back up the last legal break when the final fragment
+            // would otherwise contain just one line. A parallel flex
+            // item may continue independently of its siblings.
+            let i = if !parallel_flex && total_lines - i < WIDOWS_MIN
+                && total_lines - fragment_start_idx >= ORPHANS_MIN + WIDOWS_MIN
+            {
+                total_lines - WIDOWS_MIN
+            } else { i };
             // fulgur-s67g Phase 2.1: honour widow / orphan minimums.
             let first_size = i - fragment_start_idx;
             let remaining_size = total_lines - i;
@@ -6407,7 +6643,7 @@ mod tests {
             800.0,                // page_height_px
             crate::MAX_DOM_DEPTH, // depth → trips the guard immediately
             false,
-            &mut remaining_repeat_budget,
+            None, &mut remaining_repeat_budget,
         );
 
         // The bail pushes exactly ONE whole fragment for parent_id at its
@@ -6481,7 +6717,7 @@ mod tests {
             100.0,
             crate::MAX_DOM_DEPTH,
             false,
-            &mut remaining_repeat_budget,
+            None, &mut remaining_repeat_budget,
         );
 
         assert_eq!(page_out, 0);
@@ -11249,7 +11485,7 @@ h2 { string-set: chapter-title content(text); }
     #[test]
     fn is_split_two_fragments_is_repeat_returns_false() {
         let mut geom = PaginationGeometry {
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: true,
             ..Default::default()
         };
@@ -11676,7 +11912,7 @@ h2 { string-set: chapter-title content(text); }
     #[test]
     fn pagination_geometry_clone_preserves_is_repeat_and_fragments() {
         let mut g = PaginationGeometry {
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: true,
             ..Default::default()
         };
@@ -11908,4 +12144,392 @@ pub(crate) fn fractional_text_lines(node: &blitz_dom::Node) -> bool {
             let h = line.metrics().line_height;
             h > 0. && (h * 64.).fract() == 0.
         })
+}
+
+// An unwrapped column advances serially. A fragment starts its own
+// rounding phase, with cloned padding included once at the page origin.
+// Use differences of logical positions so inter-item margins survive
+// even when an earlier item was consumed on a different page.
+fn rebase_column(
+    doc: &BaseDocument,
+    parent: &blitz_dom::Node,
+    parts: &mut PaginationGeometryTable,
+    mut page: u32,
+    capacity: f32,
+    inset: f32,
+    snapped_inset: f32,
+    styles: Option<&crate::column_css::ColumnStyleTable>,
+) {
+    let mut prior_id = None;
+    let mut start = Some(inset);
+    let mut table_end = None;
+    let first = page;
+    let mut prior_after = 0.;
+    let children = parent.layout_children.borrow();
+    for &id in children.as_deref().unwrap_or(&parent.children) {
+        let Some(g) = parts.get(&id) else { continue };
+        let Some(last) = g.fragments.last() else {
+            continue;
+        };
+        if g.is_repeat || last.page_index < page {
+            continue;
+        }
+        let Some(child) = doc.get_node(id) else {
+            continue;
+        };
+        if child.style.position == taffy::Position::Absolute {
+            continue;
+        }
+        let raw = &child.unrounded_layout;
+        // Column flex margins do not collapse. Both adjacent margins
+        // contribute to the distance crossing an automatic sheet break.
+        let previous_id = prior_id.replace(id);
+        let after = std::mem::replace(&mut prior_after, raw.margin.bottom);
+        if last.page_index == first { continue; }
+        if g.is_split() {
+            page = last.page_index;
+            table_end = None;
+            start = if child.flags.is_inline_root() {
+                Some(
+                    raw.location.y
+                        + g.fragments[..g.fragments.len() - 1]
+                            .iter()
+                            .map(|f| f.height.to_f32())
+                            .sum::<f32>(),
+                )
+            } else if child.flags.is_table_root() {
+                table_end = Some(raw.location.y + raw.size.height);
+                // Repeated headers consume the first body's original inset.
+                // Only rows omitted before this page contribute to the cut.
+                let ids = child.layout_children.borrow();
+                let cells = ids.as_deref().unwrap_or_default();
+                let row = |id: &usize| {
+                    let g = parts.get(id)?;
+                    if g.is_repeat {
+                        return None;
+                    }
+                    let [f] = g.fragments.as_slice() else {
+                        return None;
+                    };
+                    Some((f.page_index, doc.get_node(*id)?.unrounded_layout.location.y))
+                };
+                let body = cells.iter().find_map(row);
+                let resumed = cells
+                    .iter()
+                    .rev()
+                    .filter_map(row)
+                    .take_while(|(n, _)| *n == page)
+                    .map(|(_, y)| y)
+                    .min_by(f32::total_cmp);
+                // Separate borders and their content share the physical
+                // row box. Recompute both edges at the continuation,
+                // using the original header extent and the cloned inset.
+                if child.collapsed_borders.is_none()
+                    && let Some((first_page, top)) = body
+                    && !cells.iter().any(|id| parts.get(id).is_some_and(|g| g.is_split()))
+                {
+                    let mut origin = None;
+                    for id in cells {
+                        let Some(g) = parts.get(id) else { continue };
+                        let [f] = g.fragments.as_slice() else { continue };
+                        let p = f.page_index;
+                        if g.is_repeat || p <= first_page { continue; }
+                        let Some(cell) = doc.get_node(*id) else { continue };
+                        let y = cell.unrounded_layout.location.y;
+                        let start = match origin {
+                            Some((n, v)) if n == p => v,
+                            _ => { origin = Some((p, y)); y }
+                        };
+                        place_column_item(doc, cell, parts, p, inset + top + (y - start), snapped_inset, 0, None);
+                    }
+                }
+                match (body, resumed) {
+                    (Some((_, first)), Some(current)) => Some(raw.location.y + (current - first)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            continue;
+        }
+        // Table conversion already carries the fractional border phase
+        // through a table abutting the resumed table.
+        if last.page_index == page
+            && child.flags.is_table_root()
+            && child.collapsed_borders.is_some()
+            && table_end.is_some_and(|end| end == raw.location.y)
+        {
+            table_end = Some(raw.location.y + raw.size.height);
+            continue;
+        }
+        table_end = None;
+        if last.page_index > page {
+            page = last.page_index;
+            let forced = styles.is_some_and(|styles| {
+                use crate::draw_primitives::{BreakAfter, BreakBefore};
+                styles.get(&id).is_some_and(|s| s.break_before == Some(BreakBefore::Page))
+                    || previous_id.and_then(|prev| styles.get(&prev))
+                        .is_some_and(|s| s.break_after == Some(BreakAfter::Page))
+            });
+            let gap = if forced { raw.margin.top } else { after + raw.margin.top };
+            // Consume only the part of a positive margin that fit.
+            let carry = start.map_or(0., |previous| {
+                (raw.location.y - previous - capacity).clamp(0., gap.max(0.))
+            });
+            start = Some(raw.location.y - carry);
+        }
+        if let Some(start) = start {
+            place_column_item(
+                doc,
+                child,
+                parts,
+                page,
+                inset + (raw.location.y - start),
+                snapped_inset,
+                0,
+                None,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_column_item(
+    doc: &BaseDocument,
+    node: &blitz_dom::Node,
+    parts: &mut PaginationGeometryTable,
+    page: u32,
+    y: f32,
+    inset: f32,
+    depth: usize,
+    sheet_phase: Option<f32>,
+) {
+    if depth >= crate::MAX_DOM_DEPTH || node.style.position == taffy::Position::Absolute {
+        return;
+    }
+    let Some(g) = parts.get_mut(&node.id) else {
+        return;
+    };
+    let split = g.is_split();
+    if g.is_repeat || (split && sheet_phase.is_none()) {
+        return;
+    }
+    let Some(f) = g.fragments.first_mut().filter(|f| f.page_index == page) else {
+        return;
+    };
+    let origin = y + sheet_phase.unwrap_or(0.);
+    f.y = (origin.round() - inset).as_px();
+    if !split {
+        g.local_y = y;
+        g.physical = sheet_phase.is_some();
+        f.height = ((origin + node.unrounded_layout.size.height).round() - origin.round()).as_px();
+    }
+    if node.flags.is_inline_root() {
+        return;
+    }
+    if let Some(ids) = node.layout_children.borrow().as_deref() {
+        for &id in ids {
+            if let Some(child) = doc.get_node(id) {
+                place_column_item(
+                    doc,
+                    child,
+                    parts,
+                    page,
+                    y + child.unrounded_layout.location.y,
+                    inset,
+                    depth + 1,
+                    sheet_phase,
+                );
+            }
+        }
+    }
+}
+/// A new sheet starts a new pixel grid. Preserve the measured inter-item
+/// distances within a serial flow and snap both edges against that sheet.
+/// Break decisions and the extents of split boxes remain with pagination.
+pub(crate) fn rebase_sheet_groups(
+    doc: &BaseDocument,
+    parts: &mut PaginationGeometryTable,
+    styles: &crate::column_css::ColumnStyleTable,
+    phases: &[f32],
+) {
+    // Only containers with a break can introduce a new local origin.
+    // Scan the existing fragment records once instead of looking up
+    // each DOM node (including text and skipped nodes) in the tree map.
+    let split: Vec<_> = parts.iter().filter_map(|(&id, g)| g.is_split().then_some(id)).collect();
+    for id in split {
+        let Some(parent) = doc.get_node(id) else { continue };
+        if parent.flags.is_table_root() {
+            follow_detached_table(doc, parts, parent, phases);
+            continue;
+        }
+        let children = parent.layout_children.borrow();
+        let ids = children.as_deref().unwrap_or(&parent.children);
+        let band = parent
+            .element_data()
+            .and_then(|el| crate::blitz_adapter::get_attr(el, "data-repeat-container"))
+            .and_then(|_| {
+                ids.iter()
+                    .filter_map(|&id| doc.get_node(id))
+                    .find(|n| n.final_layout.size.height > 0.)
+            })
+            .filter(|n| {
+                n.element_data().is_some_and(|el| {
+                    crate::blitz_adapter::get_attr(el, "data-repeat-element").is_some()
+                })
+            });
+        let named = styles
+            .get(&id)
+            .is_some_and(|s| matches!(s.page, Some(crate::column_css::PageName::Named(_))));
+        if band.is_none() && !named {
+            continue;
+        }
+        let mut anchor = None;
+        let mut resumed = None;
+        for &child in ids {
+            let Some(node) = doc.get_node(child) else {
+                continue;
+            };
+            let Some(g) = parts.get(&child) else { continue };
+            let Some(first) = g.fragments.first() else {
+                continue;
+            };
+            let page = first.page_index;
+            if g.is_repeat
+                || node.style.position == taffy::Position::Absolute
+                || band.is_some_and(|h| h.id == child)
+            {
+                continue;
+            }
+            // A resumed table's rows and repeated header own the next
+            // origin. Do not reconstruct it from the full table height.
+            let blocked = resumed == Some(page);
+            if g.is_split() {
+                resumed = g.fragments.last().map(|f| f.page_index);
+            }
+            if blocked || page == 0 || node.style.margin.top.is_auto() {
+                anchor = None;
+                continue;
+            }
+            let Some(&phase) = phases.get(page as usize) else {
+                continue;
+            };
+            let raw = node.unrounded_layout.location.y;
+            let base = match anchor {
+                Some((p, base)) if p == page => base,
+                _ => {
+                    let mut start = first.y.to_f32();
+                    if let Some(header) = band {
+                        if !parts
+                            .get(&header.id)
+                            .is_some_and(|h| h.fragments.iter().any(|f| f.page_index == page))
+                        {
+                            continue;
+                        }
+                        // The reservation already includes the rounded band.
+                        // Recover its fractional contribution exactly once.
+                        let h = header.unrounded_layout.size.height;
+                        start += h - h.round();
+                    }
+                    let base = raw - start;
+                    anchor = Some((page, base));
+                    base
+                }
+            };
+            place_column_item(doc, node, parts, page, raw - base, 0., 0, Some(phase));
+        }
+        // If the last in-flow child closes a repeated group, its last
+        // fragment supplies the parent's physical end. Carry that origin
+        // into ordinary following items in the same column. A new break
+        // or auto margin establishes an independent position.
+        let Some((page, base)) = anchor else {continue};
+        if band.is_none() || parts.get(&id).and_then(|g|g.fragments.last()).is_none_or(|f| f.page_index!=page) {
+            continue;
+        }
+        let Some(last) = ids.iter().rev().filter_map(|&i|doc.get_node(i))
+            .find(|n| n.style.position != taffy::Position::Absolute && n.unrounded_layout.size.height>0.) else {continue};
+        let Some(tail) = parts.get(&last.id).filter(|g|g.physical) else {continue};
+        let raw = &last.unrounded_layout;
+        if raw.location.y + raw.size.height != parent.unrounded_layout.size.height
+            || tail.local_y != raw.location.y - base {continue;}
+        let Some(container) = parent.layout_parent.get().and_then(|n|doc.get_node(n)) else {continue};
+        if container.style.display != taffy::Display::Block && (container.style.display != taffy::Display::Flex
+            || container.style.flex_direction != taffy::FlexDirection::Column
+            || container.style.flex_wrap != taffy::FlexWrap::NoWrap) {continue;}
+        let siblings = container.layout_children.borrow();
+        let list = siblings.as_deref().unwrap_or(&container.children);
+        let Some(index) = list.iter().position(|&n| n==id) else {continue};
+        let start = parent.unrounded_layout.location.y + base;
+        for &next in &list[index+1..] {
+            let Some(item) = doc.get_node(next) else {continue};
+            if item.style.position==taffy::Position::Absolute {continue;}
+            if item.style.margin.top.is_auto() || !parts.get(&next).is_some_and(|g|!g.is_repeat &&
+                matches!(g.fragments.as_slice(),[f] if f.page_index==page)) {break;}
+            place_column_item(doc,item,parts,page,item.unrounded_layout.location.y-start,0.,0,Some(phases[page as usize]));
+        }
+    }
+}
+// A detached thead reserves its original row-box height. The first
+// resumed body row has no shared top edge when its own top border is
+// absent. Resolve the table end from the surviving rows, including the
+// outer half-border, before placing the next sibling.
+fn follow_detached_table(
+    doc: &BaseDocument,
+    parts: &mut PaginationGeometryTable,
+    table: &blitz_dom::Node,
+    phases: &[f32],
+) {
+    use crate::blitz_adapter::get_attr;
+    if !table.element_data().is_some_and(|e|get_attr(e,"data-repeat-container").is_some()) {
+        return;
+    }
+    let Some(last) = parts.get(&table.id).and_then(|g|g.fragments.last()) else {return};
+    let page = last.page_index;
+    let Some(&phase) = phases.get(page as usize) else {return};
+    let Some(parent) = table.layout_parent.get().and_then(|n|doc.get_node(n)) else {return};
+    let siblings = parent.layout_children.borrow();
+    let list = siblings.as_deref().unwrap_or(&parent.children);
+    let Some(index) = list.iter().position(|&n|n==table.id) else {return};
+    let Some(next) = list[index+1..].iter().filter_map(|&n|doc.get_node(n))
+        .find(|n| n.style.position != taffy::Position::Absolute && n.unrounded_layout.size.height>0.) else {return};
+    if next.style.margin.top.is_auto() || parts.get(&next.id).and_then(|g|g.fragments.first()).is_none_or(|f|f.page_index!=page) {return;}
+    let children = table.layout_children.borrow();
+    let Some(ids) = children.as_deref() else {return};
+    let mut head_top=f32::INFINITY;
+    let mut head_end=0f32;
+    let mut first=None;
+    for &id in ids {
+        let Some(g)=parts.get(&id) else {continue};
+        let Some(n)=doc.get_node(id) else {continue};
+        let raw=&n.unrounded_layout;
+        if g.is_repeat {
+            head_top=head_top.min(raw.location.y);
+            head_end=head_end.max(raw.location.y+raw.size.height);
+        } else if matches!(g.fragments.as_slice(),[f] if f.page_index==page) {
+            first=Some(n);
+            break;
+        }
+    }
+    let Some(first)=first else {return};
+    let Some(edges)=first.collapsed_borders.as_ref() else {return};
+    if !head_top.is_finite() || first.primary_styles().is_none_or(|s|s.get_border().border_top_width.to_f32_px()!=0.) {return;}
+    let raw=&table.unrounded_layout;
+    let gap=next.unrounded_layout.location.y-(raw.location.y+raw.size.height);
+    let start=enclosing_repeat_band(doc,table.id)
+        .filter(|n|parts.get(&n.id).is_some_and(|g|g.is_repeat)).map_or(0., |n|n.unrounded_layout.size.height);
+    let y=start+(head_end-head_top)+(raw.size.height-first.unrounded_layout.location.y)-edges[0].0*0.5+gap;
+    if next.flags.is_table_root() {
+        place_column_item(doc,next,parts,page,y,0.,0,Some(phase));
+    } else if next.element_data().is_some_and(|e|get_attr(e,"data-repeat-container").is_some()) {
+        let kids=next.layout_children.borrow();
+        let Some(band)=kids.as_deref().unwrap_or(&next.children).iter().filter_map(|&i|doc.get_node(i))
+            .find(|n|n.unrounded_layout.size.height>0.) else {return};
+        if !band.element_data().is_some_and(|e|get_attr(e,"data-repeat-element").is_some()) {return;}
+        let Some(g)=parts.get_mut(&band.id).filter(|g|g.is_repeat) else {return};
+        let Some(f)=g.fragments.first_mut().filter(|f|f.page_index==page) else {return};
+        g.physical=true;
+        let local=y+band.unrounded_layout.location.y;
+        f.y=(local+phase).round().as_px();
+        f.height=((local+phase+band.unrounded_layout.size.height).round()-f.y.to_f32()).as_px();
+    }
 }

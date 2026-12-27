@@ -350,6 +350,21 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
         (before_style, after_style, before_node_id, after_node_id)
     };
 
+    fn generated_text(content: &Content) -> Option<std::borrow::Cow<'_, str>> {
+        let Content::Items(data) = content else {return None;};
+        let items = &data.items[..data.alt_start];
+        let ContentItem::String(first) = items.first()? else {return None;};
+        let mut text = std::borrow::Cow::Borrowed(&**first);
+        for part in &items[1..] {
+            let ContentItem::String(value) = part else {
+                // Preserve the old single-literal fallback for mixed types.
+                return Some(std::borrow::Cow::Borrowed(&**first));
+            };
+            text.to_mut().push_str(value);
+        }
+        Some(text)
+    }
+
     // Sync pseudo element
     // TODO: Make incremental
     for (idx, pe_style, pe_node_id) in [
@@ -374,17 +389,9 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
             doc.nodes[new_node_id].layout_parent.set(Some(node_id));
 
             let content = &pe_style.as_ref().get_counters().content;
-            if let Content::Items(item_data) = content {
-                let items = &item_data.items[0..item_data.alt_start];
-                match &items[0] {
-                    ContentItem::String(owned_str) => {
-                        let text_node_id = doc.create_text_node(owned_str);
-                        doc.nodes[new_node_id].children.push(text_node_id);
-                    }
-                    _ => {
-                        // TODO: other types of content
-                    }
-                }
+            if let Some(value) = generated_text(content) {
+                let text_node_id = doc.create_text_node(&value);
+                doc.nodes[new_node_id].children.push(text_node_id);
             }
 
             let mut element_data = StyloElementData::default();
@@ -400,7 +407,22 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
 
         // Else: Update psuedo element
         if let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) {
-            // TODO: Update content
+            // A repagination can update the value of a generated counter
+            // without changing whether the pseudo-element exists.
+            if let Some(value) = generated_text(&pe_style.as_ref().get_counters().content)
+                && let [text_id] = doc.nodes[pe_node_id].children.as_slice()
+            {
+                let text_id = *text_id;
+                if let NodeData::Text(text) = &mut doc.nodes[text_id].data
+                    && text.content.as_str() != value.as_ref()
+                {
+                    text.content.clear();
+                    text.content.push_str(&value);
+                    doc.nodes[text_id].insert_damage(ALL_DAMAGE);
+                    doc.nodes[pe_node_id].insert_damage(ALL_DAMAGE);
+                    doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                }
+            }
 
             let mut node_styles = doc.nodes[pe_node_id].stylo_element_data.borrow_mut();
             let node_styles = &mut node_styles.as_mut().unwrap();
@@ -1097,6 +1119,34 @@ pub(crate) fn build_inline_layout_into(
     }
 
     text_layout.text = builder.build_into(&mut text_layout.layout);
+    // An isolated generated run keeps its counter and literal boundaries
+    // even when the shaping engine can use a single font throughout.
+    // A generated-only inline may sit inside a wrapper with collapsible
+    // whitespace on either side. The formatting root then has no pseudo.
+    let generated = root_node.before.or(root_node.after).or_else(|| {
+        let mut children = root_node.children.iter().map(|&id| &nodes[id])
+            .filter(|n| n.text_data().is_none_or(|t| !t.content.trim().is_empty()));
+        let owner = children.next()?;
+        let id = owner.before.or(owner.after)?;
+        (children.next().is_none() && owner.children.is_empty()).then_some(id)
+    });
+    if let Some(id) = generated
+        && let Some(style) = nodes[id].primary_styles()
+        && let Content::Items(data) = &style.get_counters().content
+        && data.alt_start > 1
+    {
+        let mut start = 0;
+        let mut ends = Vec::new();
+        for part in &data.items[..data.alt_start] {
+            let ContentItem::String(value) = part else {break;};
+            if !text_layout.text[start..].starts_with(&**value) {break;}
+            start += value.len();
+            ends.push(start);
+        }
+        if start == text_layout.text.len() && ends.len() == data.alt_start {
+            text_layout.layout.snap_generated_advances(&ends,scale);
+        }
+    }
     text_layout.layout.use_css_line_formation();
     for (offset, width) in edges {
         if text_layout.layout.inline_boxes().iter().any(|b| b.index == offset)
@@ -1140,7 +1190,11 @@ pub(crate) fn build_inline_layout_into(
             })
         });
     if baseline_boxes || (text_layout.layout.inline_boxes().is_empty()
-        && text_layout.layout.has_uniform_fallback()) {
+        && (text_layout.layout.has_uniform_fallback() ||
+            (text_layout.layout.styles().len() == 1
+                && root_node.parent.is_some_and(|id| nodes[id].style.display == taffy::Display::Flex
+                && nodes[id].style.align_items == Some(taffy::AlignItems::Baseline))
+                && !matches!(parley_style.line_height, parley::LineHeight::MetricsRelative(_))))) {
         // Measure the containing block's font strut independently of its text.
         // Image-only lines otherwise have no shaped run from which to get it.
         // Reuse only the probe's natural metrics. Resolve each root's leading below.
@@ -1150,6 +1204,15 @@ pub(crate) fn build_inline_layout_into(
                 (*factor == scale && *style == parley_style).then_some((*baseline, *height))
             });
         let measured = cached.or_else(|| {
+            if scale == 1. && !baseline_boxes
+                && !matches!(parley_style.line_height, parley::LineHeight::MetricsRelative(_))
+                && let Some(metrics) = layout_ctx.primary_strut(font_ctx, &parley_style, root_line_height)
+            {
+                if let Some(p) = plain.as_deref_mut() {
+                    p.strut = Some((parley_style.clone(), scale, metrics.0, metrics.1));
+                }
+                return Some(metrics);
+            }
             let mut strut = parley::Layout::new();
             let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
             builder.push_text("x");

@@ -274,7 +274,7 @@ impl ElementData {
     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
         self.style_attribute = self.attr(local_name!("style")).map(|style_str| {
             ServoArc::new(guard.wrap(parse_style_attribute(
-                style_str,
+                &crate::document::synthesis_style_css(style_str),
                 url_extra_data,
                 None,
                 QuirksMode::NoQuirks,
@@ -407,6 +407,9 @@ impl RasterImageData {
 
 #[derive(Debug, Clone)]
 pub enum ImageData {
+    /// Metadata for a print asset. Its encoded bytes belong to the PDF engine.
+    #[cfg(feature = "headless-pdf")]
+    Intrinsic { width: u32, height: u32 },
     Raster(RasterImageData),
     #[cfg(feature = "svg")]
     Svg(Box<usvg::Tree>),
@@ -492,6 +495,8 @@ impl std::fmt::Debug for SpecialElementData {
         match self {
             SpecialElementData::Stylesheet(_) => f.write_str("NodeSpecificData::Stylesheet"),
             SpecialElementData::Image(data) => match **data {
+                #[cfg(feature = "headless-pdf")]
+                ImageData::Intrinsic { .. } => f.write_str("NodeSpecificData::Image(Intrinsic)"),
                 ImageData::Raster(_) => f.write_str("NodeSpecificData::Image(Raster)"),
                 #[cfg(feature = "svg")]
                 ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),

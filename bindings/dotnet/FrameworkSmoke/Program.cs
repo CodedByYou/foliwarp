@@ -25,8 +25,11 @@ internal static class Program
             if (Encoding.ASCII.GetString(expected, 0, 5) != "%PDF-") throw new InvalidDataException();
             if (args.Length > 1 && !File.ReadAllBytes(args[1]).SequenceEqual(expected))
                 throw new InvalidDataException("CLI and managed render differ.");
+            var paged = renderer.RenderPagedJs(html);
+            if (Encoding.ASCII.GetString(paged, 0, 5) != "%PDF-") throw new InvalidDataException();
             Parallel.For(0, 32, i =>
             {
+                if (!renderer.RenderPagedJs(html).SequenceEqual(paged)) throw new InvalidDataException();
                 if (!renderer.Render(html).SequenceEqual(expected)) throw new InvalidDataException();
             });
             Expect<ArgumentNullException>(() => renderer.Render(null));

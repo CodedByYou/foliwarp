@@ -70,6 +70,12 @@ impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
             return Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)));
         }
 
+        // An identifier selects a named page. Never let an unsupported
+        // prelude silently become a default rule on unrelated sheets.
+        if let Ok(name) = input.try_parse(|p| p.expect_ident_cloned()) {
+            input.expect_exhausted()?;
+            return Ok(Some(name.to_string()));
+        }
         // Optional page selector like `:first`
         let page_selector = input
             .try_parse(|input| -> Result<String, ParseError<'i, ()>> {
@@ -79,6 +85,7 @@ impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
             })
             .ok();
 
+        input.expect_exhausted()?;
         Ok(page_selector)
     }
 
@@ -91,7 +98,15 @@ impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
         let mut boxes = Vec::new();
         let mut size = None;
         let mut margin = PartialMargin::default();
-        parse_page_block(input, &page_selector, &mut boxes, &mut size, &mut margin);
+        let mut important = PartialMargin::default();
+        parse_page_block(input, &page_selector, &mut boxes, &mut size, &mut margin, &mut important);
+        if !important.is_empty() {
+            self.page_settings.push(PageSettingsRule {
+                page_selector: Some(format!(":pagedjs|{}", page_selector.as_deref().unwrap_or(""))),
+                size: None,
+                margin: important,
+            });
+        }
 
         // Record the full @page rule span for removal.
         let start_offset = start.position().byte_index();
@@ -116,6 +131,7 @@ impl<'i, 'a> AtRuleParser<'i> for GcpmSheetParser<'a> {
 }
 
 struct QualifiedPrelude {
+    continuation: bool,
     selector: ParsedSelector,
     pseudo: Option<PseudoElement>,
 }
@@ -150,6 +166,17 @@ impl<'i, 'a> QualifiedRuleParser<'i> for GcpmSheetParser<'a> {
             }
         };
 
+        let continuation = matches!(&selector, ParsedSelector::Class(name) if name == "pagedjs_page")
+            && input.try_parse(|p| -> Result<(),ParseError<'i,()>> {
+                p.expect_colon()?;
+                p.expect_function_matching("not")?;
+                p.parse_nested_block(|p| {
+                    p.expect_colon()?;
+                    p.expect_ident_matching("first-child")?;
+                    Ok(())
+                })
+            }).is_ok();
+
         // Try to detect ::before / ::after pseudo-element
         let pseudo = input
             .try_parse(|input| {
@@ -174,7 +201,7 @@ impl<'i, 'a> QualifiedRuleParser<'i> for GcpmSheetParser<'a> {
                 _ => return Ok(None),
             }
         }
-        Ok(Some(QualifiedPrelude { selector, pseudo }))
+        Ok(Some(QualifiedPrelude { selector, pseudo, continuation }))
     }
 
     fn parse_block<'t>(
@@ -191,6 +218,18 @@ impl<'i, 'a> QualifiedRuleParser<'i> for GcpmSheetParser<'a> {
             return Ok(TopLevelItem::StyleRule);
         };
 
+        if qp.continuation {
+            let mut margin = PartialMargin::default();
+            let mut important = PartialMargin::default();
+            parse_page_block(input, &None, &mut Vec::new(), &mut None, &mut margin, &mut important);
+            if !important.is_empty() {
+                self.page_settings.push(PageSettingsRule {
+                    page_selector: Some(":pagedjs|:not(:first)".into()),
+                    size: None, margin: important,
+                });
+            }
+            return Ok(TopLevelItem::StyleRule);
+        }
         let selector = qp.selector;
         let pseudo = qp.pseudo;
 
@@ -428,6 +467,29 @@ fn parse_page_margin_longhand_value(input: &mut Parser<'_, '_>) -> Option<f32> {
 }
 
 // ---------------------------------------------------------------------------
+// Paged.js resolves these variables against the page box, independently
+// of the CSS margin shorthand. Accept only absolute lengths and sums.
+fn paged_length<'i>(input: &mut Parser<'i, '_>) -> Option<(f32,bool)> {
+    let value = if input.try_parse(|p| p.expect_function_matching("calc")).is_ok() {
+        input.parse_nested_block(|p| {
+            let mut value = parse_length_pt_token(p)?;
+            while !p.is_exhausted() {
+                let sign = match p.next()? {
+                    Token::Delim('+') => 1.,
+                    Token::Delim('-') => -1.,
+                    _ => return Err(p.new_error(BasicParseErrorKind::QualifiedRuleInvalid)),
+                };
+                value += sign * parse_length_pt_token(p)?;
+            }
+            Ok(value)
+        }).ok()?
+    } else {
+        input.try_parse(parse_length_pt_token).ok()?
+    };
+    let important = input.try_parse(cssparser::parse_important).is_ok();
+    (value.is_finite() && value >= 0. && input.is_exhausted()).then_some((value,important))
+}
+
 // 2. @page block parser (PageRuleParser) — uses RuleBodyParser
 // ---------------------------------------------------------------------------
 
@@ -437,12 +499,14 @@ fn parse_page_block(
     boxes: &mut Vec<MarginBoxRule>,
     size: &mut Option<PageSizeDecl>,
     margin: &mut PartialMargin,
+    important: &mut PartialMargin,
 ) {
     let mut parser = PageRuleParser {
         page_selector,
         boxes,
         size,
         margin,
+        important,
     };
     let iter = RuleBodyParser::new(input, &mut parser);
     for item in iter {
@@ -455,6 +519,7 @@ struct PageRuleParser<'a> {
     boxes: &'a mut Vec<MarginBoxRule>,
     size: &'a mut Option<PageSizeDecl>,
     margin: &'a mut PartialMargin,
+    important: &'a mut PartialMargin,
 }
 
 impl<'i, 'a> AtRuleParser<'i> for PageRuleParser<'a> {
@@ -510,7 +575,18 @@ impl<'i, 'a> DeclarationParser<'i> for PageRuleParser<'a> {
         input: &mut Parser<'i, 't>,
         _start: &cssparser::ParserState,
     ) -> Result<(), ParseError<'i, ()>> {
-        if name.eq_ignore_ascii_case("size") {
+        if let Some(side) = name.strip_prefix("--pagedjs-margin-") {
+            if let Some((v, _)) = paged_length(input) {
+                let target = &mut *self.important;
+                match side {
+                    "top" => target.top = Some(v),
+                    "right" => target.right = Some(v),
+                    "bottom" => target.bottom = Some(v),
+                    "left" => target.left = Some(v),
+                    _ => {}
+                }
+            }
+        } else if name.eq_ignore_ascii_case("size") {
             if let Some(v) = parse_page_size_value(input) {
                 *self.size = Some(v);
             }
@@ -1612,6 +1688,15 @@ impl<'i, 'a> QualifiedRuleParser<'i> for ImportHrefScanner<'a> {
 /// `url(...)`, comments, and escapes are handled spec-correctly, unlike a
 /// hand-rolled string scan).
 pub(crate) fn extract_top_level_import_hrefs(css: &str) -> Vec<String> {
+    // An import at-keyword starts with @ followed immediately by i, I
+    // or a CSS escape. Reject only impossible inputs here. Leave strings,
+    // comments, escaped keywords and rule ordering to the parser below.
+    // This avoids tokenizing an entire embedded font to disprove an import.
+    if !css.match_indices('@').any(|(i, _)| {
+        matches!(css.as_bytes().get(i + 1), Some(b'i' | b'I' | b'\\'))
+    }) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut scanner = ImportHrefScanner {
         out: &mut out,

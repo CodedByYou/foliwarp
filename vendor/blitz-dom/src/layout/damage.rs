@@ -269,6 +269,12 @@ impl BaseDocument {
         let grid = parent.filter(|p| p.style.display == taffy::Display::Grid);
         let ordinary_parent = grid.is_none() && flex.is_none();
         let grid_child = grid.is_some();
+        let grid_axes = grid.and_then(|p| {
+            let css = p.primary_styles()?;
+            Some((css.writing_mode.is_vertical(), !css.writing_mode.is_vertical_lr(),
+                css.clone_direction() == style::computed_values::direction::T::Rtl,
+                css.get_position().justify_items.computed.0))
+        });
         let stretch_grid = grid.is_some_and(|p| p.style.justify_items == Some(taffy::AlignItems::Stretch));
         let centered_block = parent.is_some_and(|p| p.style.display == taffy::Display::Block
             && p.style.justify_items == Some(taffy::AlignItems::Center));
@@ -299,6 +305,11 @@ impl BaseDocument {
 
             // if damage.intersects(RestyleDamage::RELAYOUT | CONSTRUCT_BOX) {
             node.style.set(stylo_taffy::to_taffy_style(style));
+            #[cfg(feature = "headless-pdf")]
+            if matches!(node.element_data().and_then(|el| el.image_data()),
+                Some(crate::node::ImageData::Intrinsic { .. })) {
+                node.style.item_is_replaced = true;
+            }
             use style::values::computed::Size as CssSize;
             // Apply paired presentational dimensions before block stretch.
             // An unspecified CSS axis still uses its own HTML hint.
@@ -346,6 +357,61 @@ impl BaseDocument {
                 }
             }
             let grid = node.style.display == taffy::Display::Grid;
+            // Taffy lays out physical columns and rows. Exchange the logical
+            // grid axes once, leaving physical CSS sizes and padding alone.
+            if grid && style.writing_mode.is_vertical() {
+                use std::mem::swap;
+                use taffy::GridAutoFlow::*;
+                let s = &mut *node.style;
+                swap(&mut s.grid_template_rows,&mut s.grid_template_columns);
+                swap(&mut s.grid_template_row_names,&mut s.grid_template_column_names);
+                swap(&mut s.grid_auto_rows,&mut s.grid_auto_columns);
+                swap(&mut s.gap.width,&mut s.gap.height);
+                swap(&mut s.justify_items,&mut s.align_items);
+                swap(&mut s.justify_content,&mut s.align_content);
+                for area in &mut s.grid_template_areas {
+                    swap(&mut area.row_start,&mut area.column_start);
+                    swap(&mut area.row_end,&mut area.column_end);
+                }
+                s.grid_auto_flow = match s.grid_auto_flow {
+                    Row => Column, Column => Row, RowDense => ColumnDense, ColumnDense => RowDense,
+                };
+            }
+            if let Some((vertical,rl,rtl,default_justify)) = grid_axes {
+                use style::values::specified::align::AlignFlags as F;
+                use taffy::AlignItems::{Start,End,Stretch};
+                let s = &mut *node.style;
+                let flags = style.get_position().justify_self.0.0.value();
+                let flags = if flags == F::AUTO {default_justify.value()} else {flags};
+                let self_rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
+                let reverse = match flags {
+                    F::LEFT | F::RIGHT => false,
+                    F::SELF_START | F::SELF_END => self_rtl,
+                    _ => rtl,
+                };
+                let flip = |v| match v {
+                    Some(Start | AlignItems::FlexStart) => Some(End),
+                    Some(End | AlignItems::FlexEnd) => Some(Start),
+                    _ => v,
+                };
+                if reverse && s.position != taffy::Position::Absolute {
+                    let justify = s.justify_self.or_else(|| stylo_taffy::convert::item_alignment(flags));
+                    s.justify_self = match justify {
+                        None | Some(Stretch) if !(if vertical {s.size.height} else {s.size.width}).is_auto() => Some(End),
+                        _ => flip(justify),
+                    };
+                }
+                if vertical {
+                    std::mem::swap(&mut s.grid_row, &mut s.grid_column);
+                    std::mem::swap(&mut s.align_self, &mut s.justify_self);
+                    if rl {
+                        s.justify_self = match s.justify_self {
+                            None | Some(Stretch) if !s.size.width.is_auto() => Some(End),
+                            v => flip(v),
+                        };
+                    }
+                }
+            }
             let width = style.clone_width();
             // An intrinsic physical width is not eligible for cross-axis stretch.
             if flex_column && style.writing_mode.is_vertical()

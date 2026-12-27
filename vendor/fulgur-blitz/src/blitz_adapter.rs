@@ -148,6 +148,20 @@ pub fn parse_and_layout(
     font_data: &[Arc<Vec<u8>>],
     system_fonts: bool,
 ) -> HtmlDocument {
+    layout_margin_document(html, viewport_width, viewport_height, font_data, system_fonts, None, false, (0.,0.), None)
+}
+
+pub(crate) fn layout_margin_document(
+    html: &str,
+    viewport_width: crate::units::Px,
+    viewport_height: crate::units::Px,
+    font_data: &[Arc<Vec<u8>>],
+    system_fonts: bool,
+    assets: Option<&crate::asset::AssetBundle>,
+    fractional_width: bool,
+    phase: (f32,f32),
+    sheet: Option<&str>,
+) -> HtmlDocument {
     let mut doc = parse_inner(
         html,
         viewport_width.to_f32(),
@@ -157,6 +171,22 @@ pub fn parse_and_layout(
         None,
         None,
     );
+    if let Some(css) = sheet.filter(|s|!s.is_empty())
+        && let Some(style) = find_element_by_tag(&doc, "style") {
+        let mut dom = doc.mutate();
+        let source = dom.create_text_node(css);
+        dom.append_children(style, &[source]);
+    }
+    #[cfg(feature = "chrome-print")]
+    if let Some(assets) = assets.filter(|a| !a.images.is_empty()) {
+        doc.set_print_image_sizes(|src| {
+            use crate::image::ImageRender;
+            let bytes = assets.get_image(src)?;
+            ImageRender::decode_dimensions(bytes, ImageRender::detect_format(bytes)?)
+        });
+    }
+    doc.print_offset=phase;
+    if fractional_width {doc.set_print_inline_size((viewport_width.to_f32()*64.).floor()/64.);}
     resolve(&mut doc);
     relayout_position_fixed(&mut doc, viewport_width.to_f32(), viewport_height.to_f32());
     doc
@@ -827,7 +857,7 @@ pub(crate) fn relayout_position_fixed_present(doc: &mut HtmlDocument, viewport_w
 
 // Only memoize pure syntax. Resource loading, node matching, computed
 // styles and page state must run again in the requesting document.
-// Each parser retains up to eight small sources per rendering thread.
+// Each parser retains up to 32 small sources per rendering thread.
 #[derive(Default)]
 struct PrintSyntax<T, const LIMIT: usize = 16384> {
     entries: std::collections::VecDeque<(Box<str>, T)>,
@@ -846,7 +876,7 @@ impl<T: Clone, const LIMIT: usize> PrintSyntax<T, LIMIT> {
         }
         let result = parse(css);
         // Keep the same source-byte budget even for combined stylesheets.
-        while self.entries.len() >= 8
+        while self.entries.len() >= 32
             || css.len() + self.entries.iter().map(|e| e.0.len()).sum::<usize>() > 128 * 1024
         {
             self.entries.pop_back();
@@ -1010,7 +1040,7 @@ fn walk_for_style_import_presence(doc: &HtmlDocument, node_id: usize, depth: usi
         && el.name.local.as_ref() == "style"
     {
         let css = style_text(doc, &node.children);
-        return css.contains('@') && !crate::gcpm::parser::extract_top_level_import_hrefs(&css).is_empty();
+        return !crate::gcpm::parser::extract_top_level_import_hrefs(&css).is_empty();
     }
     node.children
         .iter()
@@ -2306,7 +2336,7 @@ pub fn has_column_span_all(node: &blitz_dom::Node) -> bool {
     )
 }
 
-fn make_qual_name(local: &str) -> blitz_dom::QualName {
+pub(crate) fn make_qual_name(local: &str) -> blitz_dom::QualName {
     blitz_dom::QualName::new(
         None,
         blitz_dom::ns!(html),
@@ -2835,6 +2865,58 @@ fn selector_matches(selector: &ParsedSelector, elem: &blitz_dom::node::ElementDa
     }
 }
 
+/// Establish a definite page area for an unsplit, single flow root.
+/// Native pagination still owns all multi-fragment documents. CSS sizing
+/// and auto margins inside the final page are handled by Stylo and Taffy.
+pub(crate) fn single_sheet_context(doc: &mut HtmlDocument, height: f32, sheet_css: &str) {
+    let Some(body) = find_element_by_tag(doc, "body") else {return};
+    let flow = {
+        let Some(node) = doc.get_node(body) else {return};
+        if node.final_layout.size.height > height {return;}
+        let mut children = node.children.iter().copied().filter(|&id|
+            doc.get_node(id).is_some_and(|n| !is_whitespace_only_text_node(n)
+                && !matches!(n.data, blitz_dom::NodeData::Comment)));
+        let Some(id) = children.next() else {return};
+        if children.next().is_some() || doc.get_node(id).is_none_or(|n|
+            n.element_data().is_none() || n.final_layout.size.height > height) {return;}
+        id
+    };
+    {
+        let mut dom = doc.mutate();
+        let mut parent = None;
+        for class in ["pagedjs_pages","pagedjs_page pagedjs_first_page pagedjs_right_page",
+            "pagedjs_sheet","pagedjs_pagebox","pagedjs_area","pagedjs_page_content",""] {
+            let attrs = if class.is_empty() {vec![]} else {vec![blitz_dom::Attribute {name: make_qual_name("class"), value:class.into()}]};
+            let id = dom.create_element(make_qual_name("div"),attrs);
+            if let Some(p) = parent {dom.append_children(p,&[id]);}
+            else {dom.replace_node_with(flow,&[id]);}
+            parent=Some(id);
+        }
+        dom.append_children(parent.unwrap(),&[flow]);
+    }
+    let mut css = String::from(":where(html,body,.pagedjs_pages,.pagedjs_page,.pagedjs_sheet,.pagedjs_pagebox,.pagedjs_area,.pagedjs_page_content,.pagedjs_page_content>div){height:100%}");
+    // Servo Stylo disables :has(). For descendant rules in a generated
+    // one-sheet tree, the only page is the ancestor of every flow element.
+    // Lower that relationship with the same specificity, without rewriting
+    // arbitrary :has() expressions in author CSS.
+    for (before, body) in sheet_css.split('}').filter_map(|r| r.split_once('{')) {
+        let Some(suffix) = before.trim().strip_prefix(".pagedjs_pages:has(") else {continue};
+        let Some((query, descendant)) = suffix.split_once(')') else {continue};
+        if query.trim().strip_prefix('>').is_some_and(|q| q.trim() == ".pagedjs_page:only-child")
+            && descendant.starts_with(char::is_whitespace) && !descendant.contains(',')
+            && !body.contains('{')
+        {
+            css.push_str(".pagedjs_pages > .pagedjs_page:only-child");
+            css.push_str(descendant);
+            css.push('{');
+            css.push_str(body);
+            css.push('}');
+        }
+    }
+    InjectCssPass {css}.apply(doc,&PassContext {font_data:&[]});
+    resolve(doc);
+}
+
 /// Extracts running elements from the DOM and stores their serialized HTML.
 pub struct RunningElementPass {
     mappings: Vec<RunningMapping>,
@@ -3150,6 +3232,10 @@ impl StringSetPass {
 /// Walks the DOM applying counter-reset/increment/set operations and resolves
 /// `content: counter()` in ::before/::after pseudo-elements by generating override CSS.
 pub struct CounterPass {
+    /// Paged.js binds page counters to body pseudo-elements after pagination.
+    pub(crate) bind_body_pages: bool,
+    pub(crate) page_counters: Option<PageCounters>,
+    pub(crate) page_nodes: RefCell<Vec<usize>>,
     counter_mappings: Vec<CounterMapping>,
     content_mappings: Vec<ContentCounterMapping>,
     state: RefCell<CounterState>,
@@ -3186,6 +3272,12 @@ pub struct CounterPass {
     anchor_map: Option<crate::gcpm::target_ref::AnchorMap>,
 }
 
+#[derive(Default)]
+pub(crate) struct PageCounters {
+    pub total: u32,
+    pub by_node: std::collections::HashMap<usize,(u32,u32)>,
+}
+
 impl CounterPass {
     pub fn new(
         counter_mappings: Vec<CounterMapping>,
@@ -3194,6 +3286,7 @@ impl CounterPass {
         Self {
             counter_mappings,
             content_mappings,
+            bind_body_pages: false, page_counters: None, page_nodes: RefCell::new(Vec::new()),
             state: RefCell::new(CounterState::new()),
             generated_css: RefCell::new(String::new()),
             counter_id: RefCell::new(0),
@@ -3426,13 +3519,13 @@ impl CounterPass {
                     break;
                 }
                 let mapping = &self.content_mappings[*idx];
-                let resolved = self.resolve_content(&mapping.content, element);
+                let resolved = self.resolve_content(&mapping.content, element, node_id, mapping.pseudo);
                 let _ = write!(
                     css,
                     "{}[data-fulgur-cid=\"{}\"]::before{{content:\"{}\"}}",
                     specificity_prefix,
                     cid,
-                    crate::gcpm::parser::css_escape_string(&resolved)
+                    resolved
                 );
             }
         }
@@ -3457,13 +3550,13 @@ impl CounterPass {
                     break;
                 }
                 let mapping = &self.content_mappings[*idx];
-                let resolved = self.resolve_content(&mapping.content, element);
+                let resolved = self.resolve_content(&mapping.content, element, node_id, mapping.pseudo);
                 let _ = write!(
                     css,
                     "{}[data-fulgur-cid=\"{}\"]::after{{content:\"{}\"}}",
                     specificity_prefix,
                     cid,
-                    crate::gcpm::parser::css_escape_string(&resolved)
+                    resolved
                 );
             }
         }
@@ -3482,21 +3575,37 @@ impl CounterPass {
         &self,
         items: &[ContentItem],
         element: Option<&blitz_dom::node::ElementData>,
+        node_id: usize,
+        pseudo: PseudoElement,
     ) -> String {
         let state = self.state.borrow();
+        // Keep generated inline item boundaries across the CSS round trip.
+        // Escape each value independently, including any untrusted attribute.
+        let mut css = String::new();
         let mut out = String::new();
         for item in items {
             // Per-call materialization cap: a content list may hold an
             // unbounded number of (individually capped) `counters()` items, so
             // bound their sum before the per-element generated-CSS budget is
             // consulted (fulgur-rtts / GHSA-395p-pj7r-jm42).
-            if out.len() >= crate::MAX_RESOLVED_CONTENT_BYTES {
+            if css.len() >= crate::MAX_RESOLVED_CONTENT_BYTES {
                 break;
             }
+            out.clear();
             match item {
                 ContentItem::String(s) => out.push_str(s),
                 ContentItem::Counter { name, style } => {
-                    let value = state.get(name);
+                    let value = if self.bind_body_pages && (name == "page" || name == "pages") && state.chain(name).is_empty() {
+                        if let Some(pages) = &self.page_counters {
+                            if name == "pages" { pages.total as i32 }
+                            else { pages.by_node.get(&node_id).map_or(1, |&(start,end)|
+                                if pseudo==PseudoElement::Before {start as i32} else {end as i32}) }
+                        } else {
+                            let mut nodes = self.page_nodes.borrow_mut();
+                            if nodes.last()!=Some(&node_id) {nodes.push(node_id);}
+                            1
+                        }
+                    } else { state.get(name) };
                     out.push_str(&format_counter(value, *style));
                 }
                 ContentItem::Counters {
@@ -3579,8 +3688,12 @@ impl CounterPass {
                 }
                 _ => {}
             }
+            if !out.is_empty() {
+                if !css.is_empty() { css.push_str("\" \""); }
+                css.push_str(&crate::gcpm::parser::css_escape_string(&out));
+            }
         }
-        out
+        css
     }
 }
 
@@ -3969,33 +4082,45 @@ fn css_escape_ident(s: &str) -> String {
 /// hostile document cannot amplify a small input into an OOM (see
 /// [`crate::gcpm::StaticContentMapping`]).
 pub(crate) fn build_static_content_css(mappings: &[StaticContentMapping]) -> String {
-    use std::fmt::Write;
     let mut css = String::new();
     for m in mappings {
-        let selector = match &m.parsed {
-            // Selector components here come from the trusted author CSS via
-            // `gcpm::parser` (`Token::Ident` in cssparser), not from
-            // arbitrary HTML. Tag names are lowercased to match HTML's
-            // case-insensitive convention; id/class are still escaped
-            // because a hostile author can craft a bare token containing
-            // metacharacters via CSS escapes — defense in depth on the
-            // trusted side, and required by `element_specificity_prefix`
-            // for the untrusted case (fulgur-ka6c).
-            ParsedSelector::Tag(name) => name.to_ascii_lowercase(),
-            ParsedSelector::Class(name) => format!(".{}", css_escape_ident(name)),
-            ParsedSelector::Id(name) => format!("#{}", css_escape_ident(name)),
-        };
-        let pseudo = match m.pseudo {
-            PseudoElement::Before => "::before",
-            PseudoElement::After => "::after",
-        };
-        let _ = write!(
-            css,
-            "{selector}{pseudo}{{content:\"{}\"}}",
-            crate::gcpm::parser::css_escape_string(&m.text)
-        );
+        append_generated_content(&mut css, &m.parsed, m.pseudo, std::iter::once(m.text.as_str()));
     }
     css
+}
+
+pub(crate) fn append_generated_content<'a>(
+    css: &mut String,
+    parsed: &ParsedSelector,
+    element: PseudoElement,
+    parts: impl Iterator<Item = &'a str>,
+) {
+    use std::fmt::Write;
+    let selector = match parsed {
+        // Selector components here come from the trusted author CSS via
+        // `gcpm::parser` (`Token::Ident` in cssparser), not from
+        // arbitrary HTML. Tag names are lowercased to match HTML's
+        // case-insensitive convention; id/class are still escaped
+        // because a hostile author can craft a bare token containing
+        // metacharacters via CSS escapes — defense in depth on the
+        // trusted side, and required by `element_specificity_prefix`
+        // for the untrusted case (fulgur-ka6c).
+        ParsedSelector::Tag(name) => name.to_ascii_lowercase(),
+        ParsedSelector::Class(name) => format!(".{}", css_escape_ident(name)),
+        ParsedSelector::Id(name) => format!("#{}", css_escape_ident(name)),
+    };
+    let pseudo = match element {
+        PseudoElement::Before => "::before",
+        PseudoElement::After => "::after",
+    };
+    let _ = write!(css, "{selector}{pseudo}{{content:");
+    for (i, part) in parts.enumerate() {
+        if i > 0 {
+            css.push(' ');
+        }
+        let _ = write!(css, "\"{}\"", crate::gcpm::parser::css_escape_string(part));
+    }
+    css.push('}');
 }
 
 /// Reconstruct a CSS selector prefix from an element's own identity —
@@ -4140,26 +4265,20 @@ pub(crate) fn compute_transform(
     Some((m, Point2::new(origin_x, origin_y)))
 }
 
-/// Resolve a `translate`/`transform-origin` length-percentage component
-/// against `basis_pt` (the pt-basis dims `record_transform` feeds — see
-/// the "PR 8i note" in `convert::record_transform`). Percentages resolve
-/// self-consistently against the pt basis and land in pt units
-/// unconverted; pure absolute lengths are genuine CSS px per Stylo's
-/// `resolve()` contract and need the real px->pt fold. `calc(px + %)`
-/// mixes both inside one `resolve()` call — treated as the percentage
-/// path (documented limitation, not fixed here; see fulgur-9vw5 design).
+/// Resolve the absolute and percentage terms of a transform in the
+/// same CSS coordinate space before converting the result to PDF points.
 fn resolve_length_component(
     lp: &style::values::computed::LengthPercentage,
     basis_pt: f32,
 ) -> crate::units::Pt {
     use crate::units::F32Units;
     use style::values::computed::Length;
-    let resolved = lp.resolve(Length::new(basis_pt)).px();
     if lp.has_percentage() {
-        resolved.as_pt()
-    } else {
-        resolved.as_px().in_pt()
+        if let Some(pct) = lp.to_percentage() {
+            return (basis_pt * pct.0).as_pt();
+        }
     }
+    lp.resolve(Length::new(basis_pt / 0.75)).px().as_px().in_pt()
 }
 
 fn op_to_matrix(
@@ -9849,4 +9968,308 @@ mod extract_html_title_tests {
         );
         assert_eq!(super::extract_html_title(&doc), None);
     }
+}
+/// Resolve a terminal block-start auto margin in its last-page formatting
+/// context. Measure only the ancestor chain, with the existing atomic item's
+/// border-box height. The rest of the flow and its break positions are fixed.
+// The measurement shell has a single flow child. For a generated
+// sibling followed by that child, :has(A + B) B reduces to A + B.
+// Limit the rewrite to simple selectors in the generated shell.
+fn sheet_sibling_css(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some((prefix, tail)) = rest.split_once(":has(") {
+        out.push_str(prefix);
+        if let Some((expr, suffix)) = tail.split_once(')')
+            && let Some((a, b)) = expr.split_once('+')
+            && let Some((subject, _)) = suffix.split_once('{')
+            && subject.trim() == b.trim()
+            && [a, b].iter().all(|s| !s.trim().is_empty() && s.trim().bytes().all(|c|
+                c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'#')))
+        {
+            out.push_str(a.trim());
+            out.push_str(" + ");
+            rest = suffix.trim_start();
+        } else {
+            out.push_str(":has(");
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn finish_last_column(
+    doc: &HtmlDocument,
+    table: &mut crate::pagination_layout::PaginationGeometryTable,
+    page: u32, width: f32, height: f32, phases: &[f32], css: &str, fonts: &[Arc<Vec<u8>>], system_fonts: bool,
+) {
+    use crate::units::F32Units;
+    if !css.contains(".pagedjs_page:last-child") { return; }
+    let phase = phases.get(page as usize).copied().unwrap_or_default();
+    let Some(mut id) = find_element_by_tag(doc,"body") else {return};
+    let mut chain = Vec::new();
+    for _ in 0..crate::MAX_DOM_DEPTH {
+        let Some(parent) = doc.get_node(id) else {return};
+        let Some(child) = parent.children.iter().rev().filter_map(|&i|doc.get_node(i))
+            .find(|n| n.final_layout.size.height > 0. && n.element_data().is_some()) else {return};
+        chain.push(child);
+        id = child.id;
+        if child.style.margin.top.is_auto() {break;}
+    }
+    let Some(item) = chain.last() else {return};
+    if !item.style.margin.top.is_auto() || item.style.margin.bottom.is_auto() {return;}
+    let Some(g) = table.get(&id) else {return};
+    let [piece] = g.fragments.as_slice() else {return};
+    if piece.page_index != page || piece.height.to_f32() <= 0. {return;}
+    let h = item.unrounded_layout.size.height;
+    let top = piece.y.to_f32();
+    let band = table.iter().find_map(|(&nid,g)| {
+        if !g.is_repeat || !g.fragments.iter().any(|f| f.page_index==page && f.y.to_f32()==0.) {
+            return None;
+        }
+        let node = doc.get_node(nid)?;
+        let el = node.element_data()?;
+        get_attr(el,"data-repeat-element")?;
+        (!matches!(el.name.local.as_ref(),"thead"|"tfoot")).then_some((nid,el))
+    });
+    let lowered;
+    let css = if band.is_some() && css.contains(":has(") {
+        lowered = sheet_sibling_css(css);
+        lowered.as_str()
+    } else {css};
+    let markup = format!(r#"<!doctype html><html><head><style>{css}
+      :where(html,body,.pagedjs_pages,.pagedjs_page,.pagedjs_sheet,.pagedjs_pagebox,.pagedjs_area,.pagedjs_page_content,.pagedjs_page_content>div){{height:100%}}
+      [data-fw-measure]{{box-sizing:border-box!important;height:{h}px!important;flex-shrink:0!important}}
+      </style></head><body style="margin:0"><div class="pagedjs_pages" style="height:{height}px"><div class="pagedjs_page"></div><div class="pagedjs_page"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-end"></div></div></div></div></div></div></div></body></html>"#);
+    let mut probe = parse_inner(&markup,width,height as u32,fonts,system_fonts,None,None);
+    let Some(mut cursor) = probe.get_element_by_id("fw-end") else {return};
+    let mut copies = Vec::new();
+    {
+        let mut dom = probe.mutate();
+        // A wrapper clone loses its original ancestors. Measure plain
+        // flex titles in the existing sheet probe, out of normal flow.
+        // Their original height still reserves space for the break.
+        if let Some((source, el)) = band {
+            let Some(original) = doc.get_node(source) else {return};
+            let measure = original.style.display == taffy::Display::Flex
+                && original.children.iter().filter_map(|&i| doc.get_node(i)).all(|c|
+                    c.text_data().is_some_and(|t|t.content.trim().is_empty()) || c.element_data().is_some() && c.flags.is_inline_root()
+                    && c.children.iter().all(|&n| doc.get_node(n).is_some_and(|v|v.text_data().is_some())));
+            let mut attrs: Vec<_> = el.attrs().iter().filter(|a|
+                matches!(a.name.local.as_ref(),"id"|"class"|"dir"|"lang"|"data-repeat-element")).cloned().collect();
+            let style = if measure {"position:absolute;left:0;right:0;box-sizing:border-box"} else {"display:none!important"};
+            attrs.push(blitz_dom::Attribute{name:make_qual_name("style"),value:style.into()});
+            attrs.push(blitz_dom::Attribute{name:make_qual_name("data-repeat-clone"),value:"true".into()});
+            let title = dom.create_element(el.name.clone(),attrs);
+            dom.append_children(cursor,&[title]);
+            if measure {
+                copies.push((source,title));
+                for &i in &original.children {
+                    let Some(child) = doc.get_node(i) else {continue};
+                    let Some(el) = child.element_data() else {continue};
+                    let copy = dom.create_element(el.name.clone(),el.attrs().to_vec());
+                    dom.append_children(title,&[copy]);
+                    for &id in &child.children {
+                        if let Some(text) = doc.get_node(id).and_then(|c| c.text_data()) {
+                            let value = dom.create_text_node(&text.content);
+                            dom.append_children(copy,&[value]);
+                        }
+                    }
+                    copies.push((i,copy));
+                }
+            }
+        }
+        for node in chain {
+            let Some(el) = node.element_data() else {return};
+            let mut attrs: Vec<_> = el.attrs().iter().filter(|a|
+                matches!(a.name.local.as_ref(),"id"|"dir"|"style"|"class")).cloned().collect();
+            if node.id == id {
+                attrs.push(blitz_dom::Attribute{name:make_qual_name("data-fw-measure"),value:String::new()});
+            }
+            let child = dom.create_element(el.name.clone(),attrs);
+            dom.append_children(cursor,&[child]);
+            cursor = child;
+        }
+    }
+    resolve(&mut probe);
+    for &(source, copy) in &copies {
+        let Some(measurement) = probe.get_node(copy) else {continue};
+        let Some(g) = table.get_mut(&source) else {continue};
+        if !g.is_repeat {continue;}
+        let root = source == copies[0].0;
+        let raw = &measurement.unrounded_layout;
+        let local = if root {0.} else {raw.location.y};
+        let baseline = |n: &blitz_dom::Node| n.element_data()?.inline_layout_data.as_ref()?.layout.lines().next().map(|line|line.metrics().baseline);
+        let delta = baseline(measurement).zip(doc.get_node(source).and_then(baseline)).map_or(0.,|(new,old)|new-old);
+        if root { g.physical = true; }
+        for f in g.fragments.iter_mut().skip(1) {
+            let Some(&phase)=phases.get(f.page_index as usize) else {continue};
+            let top=(local+phase).round();
+            f.y = (top+delta).as_px();
+            f.height = ((local+phase+raw.size.height).round() - top).as_px();
+        }
+    }
+    let Some(measured) = probe.get_node(cursor) else {return};
+    let Some(parent) = measured.parent.and_then(|p|probe.get_node(p)) else {return};
+    if parent.style.display != taffy::Display::Flex || parent.style.flex_direction != taffy::FlexDirection::Column
+        || !measured.style.margin.top.is_auto() {return;}
+    let mut target = 0.;
+    let mut node = Some(measured);
+    while let Some(n) = node {
+        target += n.unrounded_layout.location.y;
+        node = n.parent.and_then(|p|probe.get_node(p));
+    }
+    // Test the far edge before snapping the near one. Keep each
+    // descendant's logical top for its own baseline and border phase.
+    if (target + h + phase).round() > (height + phase).round() {return;}
+    let logical = target;
+    let target = (target + phase).round();
+    if target <= top {return;}
+    let mut stack = vec![(id,logical)];
+    while let Some((next,y)) = stack.pop() {
+        if let Some(record) = table.get_mut(&next) {
+            for f in record.fragments.iter_mut().filter(|f|f.page_index == page) {
+                record.local_y = y;
+                f.y = (y + phase).round().as_px();
+            }
+        }
+        if let Some(n) = doc.get_node(next) {
+            for &child in n.layout_children.borrow().as_deref().unwrap_or(&n.children) {
+                if let Some(c) = doc.get_node(child) {
+                    stack.push((child, y + c.unrounded_layout.location.y));
+                }
+            }
+        }
+    }
+}
+
+/// A full-height cover before a forced break gets its percentage basis
+/// from the first sheet, independent of the stitched continuation height.
+/// Re-layout only an intact cover. Other fragments keep their own flows.
+pub(crate) fn resolve_first_sheet(
+    doc: &mut HtmlDocument,
+    geometry: &mut crate::pagination_layout::PaginationGeometryTable,
+    styles: &crate::column_css::ColumnStyleTable,
+    width: f32,
+    height: f32,
+    css: &str,
+    fonts: &[Arc<Vec<u8>>],
+    system_fonts: bool,
+) -> Option<()> {
+    use crate::draw_primitives::BreakBefore;
+    use crate::units::F32Units;
+    let body = doc.get_node(find_element_by_tag(doc, "body")?)?;
+    let root = body
+        .children
+        .iter()
+        .filter_map(|&n| doc.get_node(n))
+        .find(|n| n.element_data().is_some() && n.final_layout.size.height > 0.)?;
+    let full = |n: &blitz_dom::Node| {
+        n.style.size.height.tag() == taffy::CompactLength::PERCENT_TAG
+            && n.style.size.height.value() == 1.
+    };
+    if !full(root) || styles.get(&root.id)?.clone_decoration != Some(true) {
+        return None;
+    }
+    let root_id = root.id;
+    let children = root.layout_children.borrow();
+    let mut flow = children
+        .as_deref()?
+        .iter()
+        .filter_map(|&n| doc.get_node(n))
+        .filter(|n| {
+            n.final_layout.size.height > 0. && n.style.position != taffy::Position::Absolute
+        });
+    let cover = flow.next()?;
+    let next = flow.next()?;
+    if !full(cover)
+        || !matches!(styles.get(&next.id)?.break_before, Some(BreakBefore::Page))
+        || cover.final_layout.margin.top != 0.
+        || cover.final_layout.margin.bottom != 0.
+        || geometry.get(&next.id)?.fragments.first()?.page_index != 1
+    {
+        return None;
+    }
+    let id = cover.id;
+    let [fragment] = geometry.get(&id)?.fragments.as_slice() else {
+        return None;
+    };
+    if fragment.page_index != 0 {
+        return None;
+    }
+    let x = fragment.x.to_f32();
+    let w = cover.unrounded_layout.size.width;
+    let el = root.element_data()?;
+    let attrs = el
+        .attrs()
+        .iter()
+        .filter(|a| matches!(a.name.local.as_ref(), "class" | "id" | "style" | "dir"))
+        .cloned()
+        .collect();
+    let shell = format!(
+        r#"<!doctype html><html><head><style>{css}</style></head><body style="margin:0"><div class="pagedjs_pages"><div class="pagedjs_page pagedjs_first_page"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-cover" style="height:{height}px"></div></div></div></div></div></div><div class="pagedjs_page"></div></div></body></html>"#
+    );
+    let mut probe = parse_inner(
+        &shell,
+        width,
+        height.ceil() as u32,
+        fonts,
+        system_fonts,
+        None,
+        None,
+    );
+    let parent = probe.get_element_by_id("fw-cover")?;
+    let frame = {
+        let mut dom = probe.mutate();
+        let frame = dom.create_element(el.name.clone(), attrs);
+        dom.append_children(parent, &[frame]);
+        frame
+    };
+    resolve(&mut probe);
+    let frame = probe.get_node(frame)?.unrounded_layout;
+    let y = frame.padding.top + frame.border.top;
+    let area = frame.size.height - y - frame.padding.bottom - frame.border.bottom;
+    if !area.is_finite()
+        || area < cover.unrounded_layout.size.height
+        || frame.size.height > height + 0.015625
+    {
+        return None;
+    }
+    let loc = cover.unrounded_layout.location;
+    drop(children);
+    let space = taffy::Size {
+        width: taffy::AvailableSpace::Definite(w),
+        height: taffy::AvailableSpace::Definite(area),
+    };
+    let base: &mut blitz_dom::BaseDocument = doc;
+    let width_style = base.get_node(id)?.style.size.width;
+    base.get_node_mut(id)?.style.size.width = taffy::style_helpers::length(w);
+    taffy::compute_root_layout(base, id.into(), space);
+    base.get_node_mut(id)?.style.size.width = width_style;
+    let phase = base.print_offset;
+    taffy::round_layout_at(base, id.into(), phase.0, phase.1 + y);
+    let cover = base.get_node_mut(id)?;
+    cover.unrounded_layout.location = loc;
+    cover.unrounded_layout.location.y = y;
+    cover.final_layout.location.y = y.round();
+    let h = cover.final_layout.size.height;
+    let frag = geometry.get_mut(&id)?.fragments.first_mut()?;
+    frag.height = h.as_px();
+    frag.y = y.round().as_px();
+    let mut parts = crate::pagination_layout::PaginationGeometryTable::new();
+    crate::pagination_layout::record_subtree_at_origin(
+        &mut parts,
+        base,
+        id,
+        0,
+        y.round(),
+        x,
+        0,
+        Some(y),
+        Some(0.),
+    );
+    geometry.extend(parts);
+    geometry.get_mut(&root_id)?.fragments.first_mut()?.height = frame.size.height.round().as_px();
+    Some(())
 }

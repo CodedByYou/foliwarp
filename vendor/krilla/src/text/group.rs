@@ -113,10 +113,13 @@ where
 
             let range = g.text_range().clone();
             let text = &text[range.clone()];
-            let codepoints = pdf_font.get_codepoints(pdf_glyph);
+            let same = pdf_font.get_codepoints(pdf_glyph).map(|s| s == text);
+            if same.is_none() && register_numeric_alias(pdf_font, pdf_glyph, g, text) {
+                return (range, true);
+            }
             // Check if the glyph has already been assigned codepoints that don't match the
             // one we are seeing right now.
-            let incompatible_codepoint = codepoints.is_some_and(|c| c != text);
+            let incompatible_codepoint = same == Some(false);
 
             // Only set the codepoint if there isn't a previous, different mapping.
             //
@@ -134,7 +137,7 @@ where
             // that don't support `ActualText`.
             if !incompatible_codepoint
                 && (previous_range != Some(range.clone()) || forbid_invalid_codepoints)
-                && codepoints != Some(text)
+                && same.is_none()
             {
                 pdf_font.set_codepoints(pdf_glyph, text.to_string(), g.location());
             }
@@ -436,6 +439,28 @@ pub fn use_text_spanner(
     do_text_span
 }
 
+// Some numeral systems share digit outlines. As in Skia, the original
+// cmap wins, not the first spelling encountered in the document. A different
+// spelling will get its own ActualText span without resetting the text pen.
+fn register_numeric_alias(
+    font: &mut dyn crate::text::PdfFont,
+    id: crate::text::PDFGlyph,
+    glyph: &impl Glyph,
+    text: &str,
+) -> bool {
+    if !cfg!(feature = "chrome-print") || text.is_ascii() {
+        return false;
+    }
+    let Some(c) = text.chars().next() else { return false };
+    if c.len_utf8() != text.len() || !c.is_numeric() { return false; }
+    let Some(first) = font.font().encoded_scalar(glyph.glyph_id()).and_then(char::from_u32) else { return false };
+    if first != c && first.is_numeric() {
+        font.set_codepoints(id, first.to_string(), glyph.location());
+        return true;
+    }
+    false
+}
+
 fn check_text_span_prop(
     glyph: &impl Glyph,
     text: &str,
@@ -451,13 +476,17 @@ fn check_text_span_prop(
 
     let range = glyph.text_range().clone();
     let text = &text[range.clone()];
-    let codepoints = pdf_font.get_codepoints(pdf_glyph);
+    let same = pdf_font.get_codepoints(pdf_glyph).map(|s| s == text);
+    if same.is_none() && register_numeric_alias(pdf_font, pdf_glyph, glyph, text) {
+        *do_text_span = true;
+        return;
+    }
 
-    if codepoints.is_some_and(|t| t != text) {
+    if same == Some(false) {
         // If there already exists an entry, then the codepoints are invalid, and we will have to
         // use a text span.
         *do_text_span = true;
-    } else if codepoints.is_none() {
+    } else if same.is_none() {
         pdf_font.set_codepoints(pdf_glyph, text.to_string(), glyph.location());
     }
 }

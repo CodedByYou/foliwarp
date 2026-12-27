@@ -69,6 +69,12 @@ pub struct Layout<B: Brush> {
     pub(crate) data: LayoutData<B>,
 }
 
+pub(crate) fn print_ascent(metrics: &skrifa::metrics::Metrics, mac_web_ascent: bool) -> f32 {
+    metrics.ascent + if mac_web_ascent {
+        ((metrics.ascent.round() - metrics.descent.round()) * 0.15).round()
+    } else { 0. }
+}
+
 #[cfg(test)]
 mod baseline_strut_regression {
     use crate::{FontContext, InlineBox, Layout, LayoutContext, TextStyle};
@@ -117,9 +123,38 @@ impl<B: Brush> Layout<B> {
         style.brush = brush;
     }
 
+    /// A mixed direction line contributes a separate width for each
+    /// directional item. Only use this measurement for an unwrapped line.
+    pub fn directional_max_width(&self, width: f32) -> f32 {
+        let d = &self.data;
+        if d.runs.len() < 2 || !self.is_rtl() { return width; }
+        let mut total = 0.;
+        let mut advance = 0.;
+        let mut level = d.runs[0].bidi_level;
+        let mut whole = 0.;
+        for r in &d.runs {
+            if r.bidi_level != level {
+                total += (advance * 64.0_f32).ceil() / 64.;
+                advance = 0.;
+                level = r.bidi_level;
+            }
+            for c in &d.clusters[r.cluster_range.clone()] {
+                whole += c.advance;
+                advance += c.advance;
+            }
+        }
+        if whole == width { total + (advance * 64.).ceil() / 64. } else { width }
+    }
+
     pub fn has_uniform_fallback(&self) -> bool {
-        self.data.fonts.len() > 1 && self.data.styles.len() == 1
-            && matches!(self.data.styles[0].line_height, LayoutLineHeight::Absolute(_))
+        self.data.fonts.len() > 1 && self.data.styles.first().is_some_and(|first| {
+            matches!(first.line_height, LayoutLineHeight::Absolute(_))
+                && (self.data.styles.len() == 1 || (
+                    self.data.styles.iter().all(|s| s.line_height == first.line_height)
+                    && self.data.runs.iter().all(|r| r.font_size == self.data.runs[0].font_size)
+                    && self.data.runs.iter().any(|r| r.synthesis.skew().is_some())
+                ))
+        })
     }
 
     /// CSS forced breaks close a line without requiring a trailing caret row.
@@ -308,6 +343,44 @@ impl<B: Brush> Layout<B> {
                 }
             }
             start = end;
+        }
+    }
+
+    /// Resolve contiguous generated text as separate CSS inline items.
+    pub fn snap_generated_advances(&mut self, ends: &[usize], scale: f32) {
+        let d = &mut self.data;
+        let [run] = d.runs.as_mut_slice() else {return;};
+        if run.bidi_level != 0 || !d.inline_boxes.is_empty() || scale <= 0. {return;}
+        // Preserve a paint boundary even if the preceding item's advance
+        // needs no correction. A PDF reader may quantize its nominal widths.
+        let separate = ends.len() > 1 && d.styles.len() == 1;
+        if separate { d.styles.push(d.styles[0].clone()); }
+        let mut style = 0;
+        let mut ends = ends.iter().filter(|&&end| end > 0);
+        let mut end = ends.next();
+        let mut width = 0.;
+        for c in &mut d.clusters[run.cluster_range.clone()] {
+            if separate {
+                c.style_index = style;
+                if c.glyph_len != 0xff {
+                    let base = run.glyph_start + c.glyph_offset as usize;
+                    for g in &mut d.glyphs[base..base + c.glyph_len as usize] { g.style_index = style; }
+                }
+            }
+            width += c.advance;
+            if Some(&c.text_range(run).end) != end {continue;}
+            let delta = (width * 64. / scale).ceil() * scale / 64. - width;
+            if delta > 0. && c.glyph_len != 0 {
+                if c.glyph_len != 0xff {
+                    d.glyphs[run.glyph_start + c.glyph_offset as usize + c.glyph_len as usize - 1].advance += delta;
+                }
+                c.advance += delta;
+                run.advance += delta;
+            }
+            style ^= 1;
+            let old_end = end;
+            end = ends.find(|&next| Some(next) != old_end);
+            width = 0.;
         }
     }
 

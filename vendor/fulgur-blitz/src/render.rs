@@ -58,6 +58,7 @@ pub fn render_v2(
     drawables: &Drawables,
     gcpm: &GcpmContext,
     running_store: &RunningElementStore,
+    assets: Option<&crate::asset::AssetBundle>,
     font_data: &[Arc<Vec<u8>>],
     system_fonts: bool,
     string_set_by_node: &HashMap<usize, Vec<(String, String)>>,
@@ -129,12 +130,12 @@ pub fn render_v2(
             // page-absolute (matches v1's `collect_ids` semantics).
             let page_num = page_idx + 1;
             let (_resolved_size, resolved_margin, _resolved_landscape) =
-                crate::gcpm::page_settings::resolve_page_settings(
+                crate::gcpm::page_settings::resolve_named(
                     &gcpm.page_settings,
                     page_num,
-                    page_count,
                     config,
                     drawables.root_dir_rtl,
+                    running_store.sheet_names.get(&page_idx).map(String::as_str),
                 );
             let resolved_margin = crate::gcpm::page_settings::paint_origin(
                 _resolved_size, _resolved_landscape, resolved_margin,
@@ -185,6 +186,8 @@ pub fn render_v2(
         page_count,
         implicit_href_by_page,
     );
+
+    margin_box_renderer.assets = assets;
 
     // Page-independent skip sets. These reference only `drawables.*`
     // (transforms / block_styles / tables) and never change across
@@ -244,27 +247,38 @@ pub fn render_v2(
         }
     }
 
+    if running_store.paged_js && !drawables.positioned_cells.is_empty() {
+        // The generated continuation is a relative container. Its
+        // positioned children paint after the in-flow backgrounds.
+        for (page, bucket) in per_page_node_ids.iter_mut().enumerate().skip(1) {
+            bucket.sort_by_key(|&(id,g)| {
+                if g.is_repeat && (g.physical || drawables.positioned_cells.contains(&id)) && (g.fragments[0].page_index as usize)<page {2}
+                else if !g.is_repeat && drawables.positioned_cells.contains(&id) {1} else {0}
+            });
+        }
+    }
     for (page_idx, page_node_ids) in per_page_node_ids.iter().enumerate() {
         let page_num = page_idx + 1;
         // Pass the full `gcpm.page_settings` (including selector
         // rules: `:first`, `:left`, `:right`) so per-page overrides
         // fire identically to the v1 GCPM path.
         let (resolved_size, resolved_margin, resolved_landscape) =
-            crate::gcpm::page_settings::resolve_page_settings(
+            crate::gcpm::page_settings::resolve_named(
                 &gcpm.page_settings,
                 page_num,
-                page_count,
                 config,
                 drawables.root_dir_rtl,
+                running_store.sheet_names.get(&page_idx).map(String::as_str),
             );
         let page_size = if resolved_landscape {
             resolved_size.landscape()
         } else {
             resolved_size
         };
+        let layout_margins = resolved_margin;
         // Use the measured Chrome 159 portrait A4 sheet for the lab profile.
         // Keep CSS content dimensions independent from PDF media quantization.
-        let chrome_a4 = crate::gcpm::page_settings::chrome_a4(page_size);
+        let chrome_a4 = crate::gcpm::page_settings::chrome_a4(page_size) || running_store.paged_js;
         let resolved_margin = crate::gcpm::page_settings::paint_origin(
             resolved_size, resolved_landscape, resolved_margin,
         );
@@ -273,11 +287,25 @@ pub fn render_v2(
             // Rounding to hundredths first makes the composer rescale every
             // background page, moving half-pixel edges across the raster grid.
             let pt_per_pixel = 72.0_f32 / 300.0;
-            let page_edge = |pt: f32| (pt.round() / pt_per_pixel).round() * pt_per_pixel;
+            let page_edge = |pt: f32| {
+                if running_store.paged_js {
+                    // Explicit paper dimensions supplied to the browser PDF API
+                    // are ceiled in points before the print device conversion.
+                    (pt.ceil() * (300.0_f32 / 72.0)).round() * pt_per_pixel
+                } else {
+                    (pt.round() / pt_per_pixel).round() * pt_per_pixel
+                }
+            };
             (page_edge(page_size.width), page_edge(page_size.height))
         } else {
             (page_size.width, page_size.height)
         };
+        let margin_area = if running_store.paged_js {resolved_margin} else {layout_margins};
+        let mut resolved_margin = resolved_margin;
+        if running_store.paged_js {
+            resolved_margin.left = (resolved_margin.left / 0.75).round() * 0.75;
+            resolved_margin.top = (resolved_margin.top / 0.75).round() * 0.75;
+        }
         let settings = krilla::page::PageSettings::from_wh(width, height)
             .ok_or_else(|| Error::PdfGeneration("Invalid page dimensions".into()))?;
         let content_area = resolved_content_area(page_size, resolved_margin);
@@ -326,7 +354,7 @@ pub fn render_v2(
                 if residual.abs() >= height.next_up() - height { ty += residual; }
                 // Preserve Chrome's two-stage device transform for print paint.
                 // Keep page-local layout, hit testing and annotations unchanged.
-                if !clipped
+                if running_store.paged_js && scale == 1. || !clipped
                     && resolved_margin.left == 0. && resolved_margin.top == 0.
                     && resolved_margin.right == 0. && resolved_margin.bottom == 0.
                 {
@@ -346,6 +374,41 @@ pub fn render_v2(
                     paint, 0., 0., paint, tx, ty,
                 ));
             }
+            // In generated sheets the margin strips precede the page
+            // area. Shared edges can cover a device pixel in both layers.
+            let mut paint_margin = |surface: &mut krilla::surface::Surface<'_>| {
+                let mut margin_canvas = crate::draw_primitives::Canvas {
+                    surface,
+                    bookmark_collector: None,
+                    link_collector: Some(&mut margin_link_collector),
+                    tag_collector: None,
+                    link_run_node_id: None,
+                    in_marked_content: false,
+                };
+                let page_content_width = content_area.width.to_f32();
+                let any_margin_box_painted = margin_box_renderer.render_page(
+                    &mut margin_canvas,
+                    page_idx,
+                    page_num,
+                    page_count,
+                    page_size,
+                    margin_area,
+                    page_content_width,
+                    anchor_map,
+                );
+                any_margin_box_painted
+            };
+            // Page-content text uses the stitched document coordinate
+            // system. Margin boxes are painted in the sheet's own system.
+            let native_area = chrome_a4 && !running_store.paged_js && scale == 1.
+                && (resolved_margin.left != 0. || resolved_margin.top != 0.);
+            if native_area {
+                surface.set_page_text_origin(Some((resolved_margin.left/0.75,
+                    resolved_margin.top/0.75 - page_idx as f32 * drawables.print_stride_px)));
+            }
+            let margin_underlay = if running_store.paged_js && scale == 1. {
+                Some(paint_margin(&mut surface))
+            } else { None };
             if scale != 1. {
                 body_link_collector.push_transform(body_transform(scale, resolved_margin));
             }
@@ -507,26 +570,11 @@ pub fn render_v2(
                 surface.pop();
                 if clipped { surface.pop(); }
             }
-            let mut margin_canvas = crate::draw_primitives::Canvas {
-                surface: &mut surface,
-                bookmark_collector: None,
-                link_collector: Some(&mut margin_link_collector),
-                tag_collector: None,
-                link_run_node_id: None,
-                in_marked_content: false,
+            if native_area {surface.set_page_text_origin(None);}
+            page_has_margin_box_paint = match margin_underlay {
+                Some(painted) => painted,
+                None => paint_margin(&mut surface),
             };
-            let page_content_width = content_area.width.to_f32();
-            let any_margin_box_painted = margin_box_renderer.render_page(
-                &mut margin_canvas,
-                page_idx,
-                page_num,
-                page_count,
-                page_size,
-                resolved_margin,
-                page_content_width,
-                anchor_map,
-            );
-            page_has_margin_box_paint = any_margin_box_painted;
             if chrome_a4 && scale == 1. { surface.pop(); }
         }
         // Body occurrences are clipped to the content area rect ONLY
@@ -1408,6 +1456,24 @@ fn dispatch_with_frame(
     margin_top_pt: f32,
     page_index: u32,
 ) {
+    // Use separate paint data for the split source and its unsplit clones.
+    let mut initial;
+    let paragraph = if geom.is_repeat && geom.fragments[0].page_index == page_index
+        && let Some(&advance) = drawables.split_initials.get(&node_id)
+        && let Some(original) = drawables.paragraphs.get(&node_id)
+    {
+        initial = original.clone();
+        if let Some(crate::paragraph::LineItem::Text(run)) = initial.lines.first_mut().and_then(|l|l.items.first_mut())
+            && let Some(first) = run.glyphs.first_mut()
+        {
+            first.x_advance = advance;
+        }
+        Some(&initial)
+    } else { drawables.paragraphs.get(&node_id) };
+    let (x_pt,frame) = if geom.is_repeat && geom.fragments[0].page_index < page_index
+        && let Some((offset,copy))=drawables.detached_headers.get(&node_id) {
+        (x_pt+offset,Some(copy))
+    } else {(x_pt,frame)};
     // Only the painted frame fills unused room below the last line.
     // The paragraph slicer still sees the original consumed extents.
     let mut painted;
@@ -1501,7 +1567,11 @@ fn dispatch_with_frame(
             return;
         }
         let mut sliced;
-        let block = if is_split && drawables.split_cells.contains(&node_id) {
+        let block = if geom.is_repeat && geom.physical {
+            sliced = block.clone();
+            if let Some(size) = sliced.layout_size.as_mut() { size.height=frag.height.in_pt(); }
+            &sliced
+        } else if is_split && drawables.split_cells.contains(&node_id) {
             sliced = block.clone();
             // Removing a sliced start border must not remove its inset
             // twice. The line slicer rebases by the whole first piece,
@@ -1523,11 +1593,7 @@ fn dispatch_with_frame(
         // it carries both `block_styles` and `paragraphs` entries — we
         // still need the block's bg / border / shadow but the lines
         // come from the slice override painted afterward).
-        let para_for_block = if has_paragraph_slices {
-            None
-        } else {
-            drawables.paragraphs.get(&node_id)
-        };
+        let para_for_block = if has_paragraph_slices { None } else { paragraph };
         let img_for_block = drawables.images.get(&node_id);
         let svg_for_block = drawables.svgs.get(&node_id);
         if para_for_block.is_some() || img_for_block.is_some() || svg_for_block.is_some() {
@@ -1580,7 +1646,7 @@ fn dispatch_with_frame(
             return;
         }
         if paint_frame {
-            draw_block_v2(canvas, block, x_pt, y_pt, frag, is_split);
+            draw_block_v2(canvas, block, x_pt, y_pt, frag, is_split || (geom.is_repeat && geom.physical));
         }
     }
     if let Some(img) = drawables.images.get(&node_id) {
@@ -1603,7 +1669,7 @@ fn dispatch_with_frame(
         );
         return;
     }
-    if let Some(para) = drawables.paragraphs.get(&node_id) {
+    if let Some(para) = paragraph {
         let run_tag_node_id = run_tag_target(drawables, node_id);
         let use_run_tagging =
             canvas.tag_collector.is_some() && para_has_link_runs(para) && run_tag_node_id.is_some();
@@ -2214,6 +2280,7 @@ fn paint_overflow_ink(canvas: &mut crate::draw_primitives::Canvas<'_, '_>,
                 baseline - glyph.y_offset * size - b.y_min > 0.)
             {
                 items.push(LineItem::Text(crate::paragraph::ShapedGlyphRun {
+                    synthetic_italic: run.synthetic_italic,
                     x_offset: pen.as_pt(), glyphs: vec![glyph.clone()], font_data: run.font_data.clone(),
                     font_index: run.font_index, font_size: run.font_size, color: run.color,
                     decoration: run.decoration, text: run.text.clone(), link: None,
@@ -4325,7 +4392,7 @@ fn parse_datetime(s: &str) -> Option<krilla::metadata::DateTime> {
 /// (`Drawables`, `PaginationGeometryTable`).
 type MeasureCache = HashMap<(String, u32, u32), crate::units::Pt>;
 type RenderCache = HashMap<
-    (String, u32, u32),
+    (String, u32, u32, u32, u32),
     (
         crate::drawables::Drawables,
         crate::pagination_layout::PaginationGeometryTable,
@@ -4348,6 +4415,7 @@ pub(crate) struct MarginBoxRenderer<'a> {
     pub running_store: &'a RunningElementStore,
     pub font_data: &'a [Arc<Vec<u8>>],
     pub system_fonts: bool,
+    assets: Option<&'a crate::asset::AssetBundle>,
     pub margin_css: String,
     pub string_set_states: Vec<BTreeMap<String, crate::pagination_layout::StringSetPageState>>,
     pub running_states: Vec<BTreeMap<String, crate::pagination_layout::PageRunningState>>,
@@ -4401,6 +4469,7 @@ impl<'a> MarginBoxRenderer<'a> {
             running_store,
             font_data,
             system_fonts,
+            assets: None,
             margin_css: strip_display_none(&gcpm.cleaned_css),
             string_set_states,
             running_states,
@@ -4473,7 +4542,7 @@ impl<'a> MarginBoxRenderer<'a> {
                     ":first" => page_num == 1,
                     ":left" => page_num.is_multiple_of(2),
                     ":right" => !page_num.is_multiple_of(2),
-                    _ => true,
+                    name => self.running_store.sheet_names.get(&page_idx).is_some_and(|s|s==name),
                 },
             };
             if !matches {
@@ -4482,7 +4551,10 @@ impl<'a> MarginBoxRenderer<'a> {
             let should_replace = effective_boxes
                 .get(&margin_box.position)
                 .map(|existing| {
-                    existing.page_selector.is_none() && margin_box.page_selector.is_some()
+                    let rank = |sel: Option<&str>| match sel {
+                        None => 0, Some(":first") => 2, Some(s) if s.starts_with(':') => 1, Some(_) => 3,
+                    };
+                    rank(margin_box.page_selector.as_deref()) >= rank(existing.page_selector.as_deref())
                 })
                 .unwrap_or(true);
             if should_replace {
@@ -4497,6 +4569,16 @@ impl<'a> MarginBoxRenderer<'a> {
             .implicit_href_by_page
             .get(&page_idx)
             .map(String::as_str);
+        // The page-margin declarations belong to the strip itself. Only the
+        // generated text is centered inside it, after the strip is sized.
+        let is_native_center = |pos: MarginBoxPosition| {
+            !self.running_store.paged_js
+                && matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter)
+                && effective_boxes.keys().filter(|other| other.edge() == pos.edge()).count() == 1
+                && !effective_boxes[&pos].content.iter().any(|item| {
+                    matches!(item, crate::gcpm::ContentItem::Element { .. })
+                })
+        };
         let mut resolved_htmls: BTreeMap<MarginBoxPosition, String> = BTreeMap::new();
         for (&pos, rule) in &effective_boxes {
             let content_html = resolve_content_to_html_with_anchor(
@@ -4510,8 +4592,9 @@ impl<'a> MarginBoxRenderer<'a> {
                 anchor_map,
                 implicit_href,
             );
-            if !content_html.is_empty() {
-                let html = if rule.declarations.is_empty() {
+            if !content_html.is_empty() || (self.running_store.paged_js && self.margin_css.contains("pagedjs_margin-")
+                && matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter)) {
+                let html = if rule.declarations.is_empty() || is_native_center(pos) {
                     content_html
                 } else {
                     format!(
@@ -4524,9 +4607,47 @@ impl<'a> MarginBoxRenderer<'a> {
             }
         }
 
+        // Page references within a running subtree are evaluated in the
+        // destination margin box. Only the resolved values enter its cache key.
+        let paged_strips = self.running_store.paged_js && self.margin_css.contains("pagedjs_margin-");
+        let mut strips = Vec::new();
+        for (&position, html) in &mut resolved_htmls {
+            let Some(rule) = effective_boxes.get(&position) else { continue };
+            if rule.content.iter().any(|item| matches!(item, crate::gcpm::ContentItem::Element { .. })) {
+                let css = self.gcpm.running_counter_css(page_num, total_pages, html);
+                if !css.is_empty() { html.insert_str(0, &format!("<style>{css}</style>")); }
+            }
+            if !paged_strips || effective_boxes.keys().filter(|other| other.edge() == position.edge()).count() != 1 {continue;}
+            let (side, height) = match position {
+                MarginBoxPosition::TopCenter => ("top", resolved_margin.top),
+                MarginBoxPosition::BottomCenter => ("bottom", resolved_margin.bottom),
+                _ => continue,
+            };
+            strips.push(position);
+            if rule.content.iter().any(|item|matches!(item,crate::gcpm::ContentItem::Counter{..})) {
+                *html=format!("<div>{html}</div>");
+            }
+            // The center is its own grid track. Subtract the physical
+            // insets before truncation, as in the body layout.
+            let track = (((page_size.width-resolved_margin.left-resolved_margin.right)/0.75)*64.).floor()/64.;
+            *html = format!(r#"<style>:where(.pagedjs_margin){{align-items:center;text-align:center}} .pagedjs_page .pagedjs_margin-{side}-center > .pagedjs_margin-content > :where(*:not(style)){{display:block}}</style><div class="pagedjs_pagebox pagedjs_page"><div class="pagedjs_margin-{side}" style="padding-left:{}px;padding-right:{}px"><div class="pagedjs_margin pagedjs_margin-{side}-center hasContent" style="display:flex;width:{track}px;height:{}px"><div class="pagedjs_margin-content" style="width:100%">{html}</div></div></div></div>"#,resolved_margin.left/0.75,resolved_margin.right/0.75,height/0.75);
+        }
+
+        // Feed computed sizes directly to edge distribution. A second
+        // cache lookup would clone and hash every running subtree again.
+        let mut edge_defined: BTreeMap<Edge, BTreeMap<MarginBoxPosition, crate::units::Pt>> =
+            BTreeMap::new();
         // Stage 1a: measure max-content width for top / bottom boxes.
         for (&pos, html) in &resolved_htmls {
             if !pos.edge().is_some_and(|e| e.is_horizontal()) {
+                continue;
+            }
+            if matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter)
+                && resolved_htmls.keys().filter(|other| other.edge() == pos.edge()).count() == 1
+                && (!self.running_store.paged_js || strips.contains(&pos) || effective_boxes[&pos].content.iter().any(|item| matches!(item, crate::gcpm::ContentItem::Element { .. })))
+            {
+                // A sole centered header or footer uses the horizontal strip.
+                edge_defined.entry(pos.edge().unwrap()).or_default().insert(pos, content_width.as_pt());
                 continue;
             }
             // Cache key includes `content_width` because `@page :first` /
@@ -4543,7 +4664,7 @@ impl<'a> MarginBoxRenderer<'a> {
                 width_key(page_size.height),
                 width_key(content_width),
             );
-            self.measure_cache.entry(measure_key).or_insert_with(|| {
+            let size = *self.measure_cache.entry(measure_key).or_insert_with(|| {
                 let measure_html = format!(
                     "<html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div style=\"display:inline-block\">{}</div></body></html>",
                     self.margin_css, html
@@ -4557,6 +4678,7 @@ impl<'a> MarginBoxRenderer<'a> {
                 );
                 get_body_child_dimension(&measure_doc, true)
             });
+            edge_defined.entry(pos.edge().unwrap()).or_default().insert(pos, size);
         }
 
         // Stage 1b: measure max-content height for left / right boxes.
@@ -4578,7 +4700,7 @@ impl<'a> MarginBoxRenderer<'a> {
                 width_key(fixed_width),
                 width_key(page_size.height),
             );
-            self.height_cache.entry(hc_key).or_insert_with(|| {
+            let size = *self.height_cache.entry(hc_key).or_insert_with(|| {
                 let measure_html = format!(
                     "<html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div>{}</div></body></html>",
                     self.margin_css, html
@@ -4592,42 +4714,9 @@ impl<'a> MarginBoxRenderer<'a> {
                 );
                 get_body_child_dimension(&measure_doc, false)
             });
+            edge_defined.entry(pos.edge().unwrap()).or_default().insert(pos, size);
         }
 
-        // Stage 2: distribute each edge's boxes against the page rect.
-        let mut edge_defined: BTreeMap<Edge, BTreeMap<MarginBoxPosition, crate::units::Pt>> =
-            BTreeMap::new();
-        for (&pos, html) in &resolved_htmls {
-            let edge = match pos.edge() {
-                Some(e) => e,
-                None => continue,
-            };
-            let size = if edge.is_horizontal() {
-                self.measure_cache
-                    .get(&(
-                        html.clone(),
-                        width_key(page_size.height),
-                        width_key(content_width),
-                    ))
-                    .copied()
-            } else {
-                let fixed_width = if edge == Edge::Left {
-                    resolved_margin.left
-                } else {
-                    resolved_margin.right
-                };
-                self.height_cache
-                    .get(&(
-                        html.clone(),
-                        width_key(fixed_width),
-                        width_key(page_size.height),
-                    ))
-                    .copied()
-            };
-            if let Some(s) = size {
-                edge_defined.entry(edge).or_default().insert(pos, s);
-            }
-        }
         let mut all_rects: HashMap<MarginBoxPosition, MarginBoxRect> = HashMap::new();
         for (edge, defined) in &edge_defined {
             all_rects.extend(compute_edge_layout(
@@ -4638,29 +4727,79 @@ impl<'a> MarginBoxRenderer<'a> {
             ));
         }
 
-        // Stage 3: render at the confirmed rect.
-        for (&pos, html) in &resolved_htmls {
-            let rect = all_rects
+        // Transfer the resolved markup into the key once per box.
+        let has_content = !resolved_htmls.is_empty();
+        for (pos, html) in resolved_htmls {
+            let mut rect = all_rects
                 .get(&pos)
                 .copied()
                 .unwrap_or_else(|| pos.bounding_rect(page_size, resolved_margin));
 
+            if strips.contains(&pos) {
+                rect.x = crate::units::Pt::ZERO;
+                rect.width = page_size.width.as_pt();
+            }
+            let mut phase = (0.,0.);
+            let mut html = html;
+            let native_center = is_native_center(pos);
+            if native_center {
+                // Blink intersects the CSS margins with the space around
+                // the snapped page border box before placing margin text.
+                let edge = |length:f32, start:f32, end:f32| {
+                    let size = (length/0.75*64.).round()/64.;
+                    let a = (start/0.75*64.).floor()/64.;
+                    let b = (end/0.75*64.).floor()/64.;
+                    let first = a.min(a.round()).max(0.);
+                    let last = (a.round() + (size-a-b).ceil()).max(size-b).min(size);
+                    (first,last,size)
+                };
+                let (x,right,_) = edge(page_size.width,resolved_margin.left,resolved_margin.right);
+                let (top,bottom,size) = edge(page_size.height,resolved_margin.top,resolved_margin.bottom);
+                let (y,h) = if pos==MarginBoxPosition::TopCenter {(0.,top)} else {(bottom,size-bottom)};
+                rect.x = (x.round()*0.75).as_pt();
+                rect.y = (y.round()*0.75).as_pt();
+                rect.width = ((right-x)*0.75).as_pt();
+                rect.height = (h*0.75).as_pt();
+                phase=(x.fract(),y.fract());
+                let declarations = escape_attr(&effective_boxes[&pos].declarations);
+                html = format!(r#"<div style="height:{h}px;display:flex;align-items:center;text-align:center;{declarations}"><div style="width:100%">{html}</div></div>"#);
+            }
+            if self.running_store.paged_js {
+                let css=|pt:crate::units::Pt| (pt.to_f32()/0.75*64.).floor()/64.;
+                // The bottom strip follows two independent CSS grid
+                // tracks. Quantize each track before adding their heights.
+                let x = css(rect.x);
+                let y = if strips.contains(&pos) && pos == MarginBoxPosition::BottomCenter {
+                    css(resolved_margin.top.as_pt())
+                        + css((page_size.height-resolved_margin.top-resolved_margin.bottom).as_pt())
+                } else { css(rect.y) };
+                phase=(x.fract(),y.fract());
+                rect.x=(x.round()*0.75).as_pt();
+                rect.y=(y.round()*0.75).as_pt();
+            }
             let cache_key = (
-                html.clone(),
+                html, width_key(phase.0), width_key(phase.1),
                 width_key(rect.width.to_f32()),
                 width_key(rect.height.to_f32()),
             );
-            if !self.render_cache.contains_key(&cache_key) {
+            use std::collections::hash_map::Entry;
+            let (drawables, geometry) = match self.render_cache.entry(cache_key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                let html = &entry.key().0;
+                // The author sheet is already CSS. Keep the style node
+                // in source order without serializing it into every strip.
                 let render_html = format!(
-                    "<html><head><style>{}</style></head><body style=\"margin:0;padding:0;\">{}</body></html>",
-                    self.margin_css, html
+                    r#"<html><head><style></style></head><body style="margin:0;padding:0;">{html}</body></html>"#
                 );
-                let mut render_doc = crate::blitz_adapter::parse_and_layout(
+                let mut render_doc = crate::blitz_adapter::layout_margin_document(
                     &render_html,
                     rect.width.in_px(),
                     rect.height.in_px(),
                     self.font_data,
                     self.system_fonts,
+                    self.assets,
+                    self.running_store.paged_js || native_center,phase,Some(&self.margin_css),
                 );
                 let empty_column_styles = crate::column_css::ColumnStyleTable::new();
                 let geometry = crate::pagination_layout::run_pass_with_break_styles(
@@ -4668,10 +4807,13 @@ impl<'a> MarginBoxRenderer<'a> {
                     rect.height.in_px(),
                     &empty_column_styles,
                 );
-                let dummy_store = RunningElementStore::new();
+                let mut dummy_store = RunningElementStore::new();
+                dummy_store.generated_margin = native_center || (self.running_store.paged_js
+                    && effective_boxes[&pos].content.iter().any(|item| matches!(item, crate::gcpm::ContentItem::Counter {..})));
+                if phase.1 != 0. {dummy_store.baseline_phase.push(phase.1-phase.1.round());}
                 let mut dummy_ctx = crate::convert::ConvertContext {
                     running_store: &dummy_store,
-                    assets: None,
+                    assets: self.assets,
                     font_cache: HashMap::new(),
                     string_set_by_node: HashMap::new(),
                     counter_ops_by_node: HashMap::new(),
@@ -4684,11 +4826,10 @@ impl<'a> MarginBoxRenderer<'a> {
                 };
                 let drawables = crate::convert::dom_to_drawables(&render_doc, &mut dummy_ctx);
                 let geometry = dummy_ctx.pagination_geometry;
-                self.render_cache
-                    .insert(cache_key.clone(), (drawables, geometry));
-            }
-
-            if let Some((drawables, geometry)) = self.render_cache.get(&cache_key) {
+                entry.insert((drawables, geometry))
+                }
+            };
+            {
                 if let Some(root_id) = drawables.root_id {
                     if let Some(root_block) = drawables.block_styles.get(&root_id) {
                         paint_root_block_v2(
@@ -4733,7 +4874,7 @@ impl<'a> MarginBoxRenderer<'a> {
         // margin strip — nothing covers them, so dropping the click
         // target would leave visible body-drawn page furniture
         // unclickable.
-        !resolved_htmls.is_empty()
+        has_content
     }
 }
 
@@ -5254,6 +5395,7 @@ mod tests {
         link: Option<std::sync::Arc<crate::paragraph::LinkSpan>>,
     ) -> crate::paragraph::ShapedGlyphRun {
         crate::paragraph::ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: std::sync::Arc::new(vec![]),
             font_index: 0,
             font_size: 12.0_f32.as_pt(),
@@ -5981,7 +6123,7 @@ mod tests {
         let frag = make_frag_with_height(99.0);
         let geom = crate::pagination_layout::PaginationGeometry {
             fragments: vec![frag.clone()],
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: false,
         };
         let (w, h) = table_box_size(&entry, &geom, &frag);
@@ -6002,7 +6144,7 @@ mod tests {
         continuation.page_index = 1;
         let geom = crate::pagination_layout::PaginationGeometry {
             fragments: vec![frag.clone(), continuation],
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: false,
         };
         let (_, h) = table_box_size(&entry, &geom, &frag);
@@ -6016,7 +6158,7 @@ mod tests {
         let frag = make_frag_with_height(40.0);
         let geom = crate::pagination_layout::PaginationGeometry {
             fragments: vec![frag.clone()],
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: false,
         };
         let (w, h) = table_box_size(&entry, &geom, &frag);
@@ -6040,7 +6182,7 @@ mod tests {
         continuation.page_index = 1;
         let geom = crate::pagination_layout::PaginationGeometry {
             fragments: vec![frag.clone(), continuation],
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: false,
         };
         let (_, h) = table_box_size(&entry, &geom, &frag);
@@ -6058,7 +6200,7 @@ mod tests {
         let frag = make_frag_with_height(0.0);
         let geom = crate::pagination_layout::PaginationGeometry {
             fragments: vec![frag.clone()],
-            local_y: f32::NAN, resume_units: 0,
+            local_y: f32::NAN, physical: false, resume_units: 0,
             is_repeat: false,
         };
         let (w, h) = table_box_size(&entry, &geom, &frag);

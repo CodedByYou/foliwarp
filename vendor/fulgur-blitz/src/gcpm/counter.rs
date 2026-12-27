@@ -195,7 +195,10 @@ pub fn resolve_content_to_html_with_anchor(
         .any(|i| matches!(i, ContentItem::Leader { .. }));
 
     if !has_leader {
-        // Flat mode: backward-compatible plain concatenation.
+        // Generated counters are separate text runs in a plain margin
+        // box. Keep the flat HTML contract for mixed running subtrees.
+        let split_counters = store.paged_js || (items.len()>1 && items.iter().all(|item|
+            matches!(item, ContentItem::String(_) | ContentItem::Counter {..})));
         let mut out = String::new();
         for item in items {
             // Per-call materialization cap (see fulgur-rtts).
@@ -204,12 +207,11 @@ pub fn resolve_content_to_html_with_anchor(
             }
             match item {
                 ContentItem::String(s) => push_escaped_html_text(&mut out, s),
-                ContentItem::Counter { name, style } => out.push_str(&resolve_margin_box_counter(
-                    name,
-                    *style,
-                    page_num,
-                    total_pages,
-                )),
+                ContentItem::Counter { name, style } => {
+                    if split_counters { out.push_str("<span>"); }
+                    out.push_str(&resolve_margin_box_counter(name,*style,page_num,total_pages));
+                    if split_counters { out.push_str("</span>"); }
+                },
                 ContentItem::Element { name, policy } => {
                     if let Some(html) =
                         resolve_element_policy(name, *policy, page_idx, running_states, store)

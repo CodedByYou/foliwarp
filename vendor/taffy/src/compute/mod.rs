@@ -205,7 +205,13 @@ where
 /// In order to prevent innacuracies caused by rounding already-rounded values, we read from `unrounded_layout`
 /// and write to `final_layout`.
 pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
-    return round_layout_inner(tree, node_id, 0.0, 0.0);
+    round_layout_at(tree, node_id, 0.0, 0.0);
+}
+
+/// Snap a subtree relative to a fractional origin on its physical sheet.
+/// Offsets remain local to the rounded origin, as for nested layout boxes.
+pub fn round_layout_at(tree: &mut impl RoundTree, node_id: NodeId, x: f32, y: f32) {
+    return round_layout_inner(tree, node_id, x, y);
 
     /// Recursive function to apply rounding to all descendents
     fn round_layout_inner(tree: &mut impl RoundTree, node_id: NodeId, cumulative_x: f32, cumulative_y: f32) {

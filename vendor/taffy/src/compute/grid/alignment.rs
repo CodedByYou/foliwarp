@@ -63,6 +63,7 @@ pub(super) fn align_and_position_item(
     grid_area: Rect<f32>,
     container_alignment_styles: InBothAbsAxis<Option<AlignItems>>,
     baseline_shim: f32,
+    rtl: bool,
 ) -> (Size<f32>, f32, f32, Option<f32>) {
     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
 
@@ -104,9 +105,13 @@ pub(super) fn align_and_position_item(
         .maybe_add(box_sizing_adjustment)
         .or(padding_border_size.map(Some))
         .maybe_max(padding_border_size);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
+    let mut maximum = style.max_size().maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis));
+    if position == Position::Absolute && tree.use_logical_layout_units()
+        && style.max_size().width.tag() == crate::CompactLength::PERCENT_TAG
+    {
+        maximum.width = maximum.width.map(|w| (w * 64.).trunc() / 64.);
+    }
+    let max_size = maximum
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
 
@@ -242,6 +247,14 @@ pub(super) fn align_and_position_item(
         margin.horizontal_components(),
         0.0,
     );
+    // Center in logical coordinates. With an odd number of LayoutUnits
+    // the remainder belongs at inline-end, which is left in RTL.
+    let x = if rtl && tree.use_logical_layout_units() && position != Position::Absolute
+        && justify_self.unwrap_or(alignment_styles.horizontal) == AlignSelf::Center
+        && x >= grid_area.left && x + width <= grid_area.right
+    {
+        grid_area.right - width - ((grid_area.right - width - x) * 64.).trunc() / 64.
+    } else { x };
     let (y, y_margin) = align_item_within_area(
         Line { start: grid_area.top, end: grid_area.bottom },
         align_self.unwrap_or(alignment_styles.vertical),

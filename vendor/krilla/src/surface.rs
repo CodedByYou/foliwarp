@@ -391,9 +391,19 @@ impl<'a> Surface<'a> {
         self.bd.get_mut().continue_pen = true;
     }
 
+    /// Set the synthetic slope for subsequent text, without shearing the baseline.
+    pub fn set_synthetic_italic(&mut self, enabled: bool) {
+        self.bd.get_mut().synthetic_italic = enabled;
+    }
+
     /// Fractional offset between the page and its rounded viewport.
     pub fn set_print_inline_origin(&mut self, x: f32) {
         self.bd.get_mut().print_inline_origin = x;
+    }
+
+    /// Preserve the print area's stitched origin for untransformed body text.
+    pub fn set_page_text_origin(&mut self, origin:Option<(f32,f32)>) {
+        self.bd.get_mut().page_text_origin = origin;
     }
 
     /// Set the unsnapped bounds of the print viewport in CSS pixels.

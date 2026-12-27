@@ -373,13 +373,15 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 12. Distribute any remaining free space.
     debug_log!("distribute_remaining_free_space");
-    distribute_remaining_free_space(&mut flex_lines, &constants);
+    distribute_remaining_free_space(&mut flex_lines, &constants,
+        constants.is_row && tree.use_layout_units() && tree.inline_rtl(node));
 
     // 9.6. Cross-Axis Alignment
 
     // 13. Resolve cross-axis auto margins (also includes 14).
     debug_log!("resolve_cross_axis_auto_margins");
-    resolve_cross_axis_auto_margins(&mut flex_lines, &constants);
+    resolve_cross_axis_auto_margins(&mut flex_lines, &constants,
+        !constants.is_row && tree.use_logical_layout_units() && tree.inline_rtl(node));
 
     // 15. Determine the flex container’s used cross size.
     debug_log!("determine_container_cross_size");
@@ -573,6 +575,13 @@ fn generate_anonymous_flex_items(
                 size: child_style
                     .size()
                     .maybe_resolve(constants.node_inner_size, |val, basis| tree.calc(val, basis))
+                    .map_width(|w| {
+                        if !constants.is_row && child_style.size().width.tag() == crate::CompactLength::PERCENT_TAG
+                            && (tree.use_layout_units() || (child_style.margin().left.is_auto() && child_style.margin().right.is_auto()))
+                        {
+                            w.map(|v| (v * 64.).trunc() / 64.)
+                        } else { w }
+                    })
                     .map_height(|h| if basis_is_content { None } else { h })
                     .maybe_apply_aspect_ratio(aspect_ratio)
                     .maybe_add(box_sizing_adjustment),
@@ -1787,7 +1796,7 @@ fn determine_used_cross_size(
 ///
 ///   2. Align the items along the main-axis per `justify-content`.
 #[inline]
-fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &AlgoConstants) {
+fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &AlgoConstants, rtl_main: bool) {
     for line in flex_lines {
         let total_main_axis_gap = sum_axis_gaps(constants.gap.main(constants.dir), line.items.len());
         let used_space: f32 = total_main_axis_gap
@@ -1841,6 +1850,11 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
                     let share = free_space / (num_items - 1) as f32;
                     let accumulated = |n: usize| (n as f32 * share * 64.0).round() / 64.0;
                     gap + accumulated(i) - accumulated(i - 1)
+                } else if i == 0 && rtl_main && justify_content_mode == JustifyContent::Center
+                    && (free_space * 64.).fract() == 0.
+                {
+                    // Divide in the logical direction before converting the offset to physical x.
+                    free_space - (free_space * 32.).trunc() / 64.
                 } else {
                     compute_alignment_offset(free_space, num_items, gap, justify_content_mode, layout_reverse, i == 0)
                 };
@@ -1868,7 +1882,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
 ///   - Otherwise, if the block-start or inline-start margin (whichever is in the cross axis) is auto, set it to zero.
 ///     Set the opposite margin so that the outer cross size of the item equals the cross size of its flex line.
 #[inline]
-fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &AlgoConstants) {
+fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &AlgoConstants, rtl_cross: bool) {
     for line in flex_lines {
         let line_cross_size = line.cross_size;
         let max_baseline: f32 = line.items.iter_mut().map(|child| child.baseline).fold(0.0, |acc, x| acc.max(x));
@@ -1902,6 +1916,9 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
             } else {
                 // 14. Align all flex items along the cross-axis.
                 child.offset_cross = align_flex_items_along_cross_axis(child, free_space, max_baseline, constants);
+                if rtl_cross && child.align_self == AlignSelf::Center && (free_space * 64.).fract() == 0. {
+                    child.offset_cross = free_space - (child.offset_cross * 64.).trunc() / 64.;
+                }
             }
         }
     }

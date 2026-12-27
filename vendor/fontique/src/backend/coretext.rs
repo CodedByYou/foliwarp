@@ -64,6 +64,23 @@ impl SystemFonts {
         self.family_map.get(&id).cloned()
     }
 
+    // Common-script symbols need a fallback for the actual scalar.
+    // A script sample cannot distinguish text from colour presentation.
+    pub(crate) fn symbol_family(names: &FamilyNameMap, ch: char, text: bool) -> Option<FamilyId> {
+        let mut bytes = [0u8; 7];
+        let len = ch.encode_utf8(&mut bytes).len();
+        let len = if text {
+            '\u{fe0e}'.encode_utf8(&mut bytes[len..]);
+            len + 3
+        } else {
+            len
+        };
+        let sample = core::str::from_utf8(&bytes[..len]).ok()?;
+        let font = create_fallback_font_for_text(sample, None, false)?;
+        let name = unsafe { font.family_name() };
+        names.get(&name.to_string()).map(|family| family.id())
+    }
+
     pub(crate) fn fallback(&mut self, key: impl Into<FallbackKey>) -> Option<FamilyId> {
         let key = key.into();
         let sample = key.script().sample()?;

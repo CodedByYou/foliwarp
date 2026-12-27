@@ -356,9 +356,9 @@ impl<B: Brush> LayoutData<B> {
 
     /// Push an inline box to the list of items
     pub(crate) fn push_inline_box(&mut self, index: usize) {
-        // Give the box the same bidi level as the preceding text run
-        // (or else default to 0 if there is not yet a text run)
-        let bidi_level = self.runs.last().map(|r| r.bidi_level).unwrap_or(0);
+        // A leading atomic inline belongs to the paragraph embedding,
+        // even when no text run has been pushed yet.
+        let bidi_level = self.runs.last().map_or(self.base_level, |r| r.bidi_level);
 
         self.items.push(LayoutItem {
             kind: LayoutItemKind::InlineBox,
@@ -372,6 +372,7 @@ impl<B: Brush> LayoutData<B> {
         font: FontData,
         font_size: f32,
         synthesis: fontique::Synthesis,
+        mac_web_ascent: bool,
         glyph_buffer: &harfrust::GlyphBuffer,
         bidi_level: u8,
         word_spacing: f32,
@@ -424,7 +425,8 @@ impl<B: Brush> LayoutData<B> {
                 };
 
             RunMetrics {
-                ascent: metrics.ascent,
+                // Blink FontMetrics::AscentDescentWithHacks on macOS.
+                ascent: super::print_ascent(&metrics, mac_web_ascent),
                 descent: -metrics.descent,
                 leading: metrics.leading,
                 underline_offset,
@@ -537,11 +539,14 @@ impl<B: Brush> LayoutData<B> {
     }
 
     pub(crate) fn measure_content_widths(&self, segment: impl Fn(f32, f32) -> f32) -> ContentWidths {
-        fn whitespace_advance(cluster: Option<&ClusterData>) -> f32 {
+        // NBSP is an advancing character in a CSS intrinsic contribution.
+        // Removing it collapses an anonymous flex item to zero width.
+        let whitespace_advance = |cluster: Option<&ClusterData>| -> f32 {
             cluster
-                .filter(|cluster| cluster.info.whitespace().is_space_or_nbsp())
+                .filter(|cluster| matches!(cluster.info.whitespace(), Whitespace::Space)
+                    || (!self.css_line_formation && cluster.info.whitespace() == Whitespace::NoBreakSpace))
                 .map_or(0.0, |cluster| cluster.advance)
-        }
+        };
 
         let mut min_width = 0.0_f32;
         let mut max_width = 0.0_f32;

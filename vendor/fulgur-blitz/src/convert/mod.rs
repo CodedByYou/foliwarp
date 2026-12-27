@@ -150,7 +150,13 @@ impl ConvertContext<'_> {
                     let data = font.data.data();
                     self.assets.and_then(|a| a.fonts.iter()
                         .find(|b| std::ptr::eq(b.as_slice(), data)).cloned())
-                        .unwrap_or_else(|| Arc::new(data.to_vec()))
+                        .unwrap_or_else(|| {
+                            #[cfg(target_os = "macos")]
+                            if let Some(bytes) = parley::fontique::SourceCache::system_bytes(&font.data) {
+                                return bytes;
+                            }
+                            crate::paragraph::fallback_bytes(data, font.index)
+                        })
                 }),
         )
     }
@@ -999,6 +1005,7 @@ fn shape_paragraph_glyph_runs(
                     let run_text = std::sync::Arc::clone(text);
                     let run_x_offset = glyph_run.offset().as_px().in_pt();
                     items.push(LineItem::Text(ShapedGlyphRun {
+                        synthetic_italic: false,
                         font_data: font_arc,
                         font_index,
                         font_size,

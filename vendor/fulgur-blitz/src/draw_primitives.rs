@@ -274,6 +274,7 @@ pub enum BreakBefore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakAfter {
     Auto,
+    Avoid,
     Page,
 }
 
@@ -737,8 +738,12 @@ pub struct BlockStyle {
     /// Does the centre of the rule snap past its outer edge?
     pub edge_phase: [bool; 4],
     pub join_open_only: bool,
+    /// Traverse physical collapsed edges in grid order.
+    pub grid_paint_order: bool,
     /// The closing horizontal rule alone covers the fragment's last pixel.
     pub trim_fragment_end: bool,
+    /// Table-owned vertical edges yield the closing joint to a cell border.
+    pub trim_inline_ends: [bool; 2],
     /// Uniform collapsed rules split at physical grid intersections.
     pub rule_segments: Option<Box<[[f32; 4]]>>,
     /// Source-less image decoration, independent of CSS borders.
@@ -1491,6 +1496,54 @@ fn draw_border_line(
         return;
     }
 
+    // A straight dashed edge is an open path. Fit whole dashes at
+    // both ends, choosing the gap closest to the preferred CSS ratio.
+    // Emit one filled path so PDF stroke adjustment cannot move the ink.
+    if style == BorderStyleValue::Dashed && (x1 == x2 || y1 == y2) {
+        let horizontal = y1 == y2;
+        let length = if horizontal { (x2 - x1).abs() } else { (y2 - y1).abs() };
+        if length == 0. { return; }
+        let (mut dash, gap) = if width < 3. * 0.75 {
+            (3. * width, 2. * width)
+        } else { (2. * width, width) };
+        let count = if length <= 2. * dash {
+            dash = length;
+            1
+        } else if length <= 2. * dash + gap {
+            dash *= length / (2. * dash + gap);
+            2
+        } else {
+            let n = ((length + gap) / (dash + gap)).floor();
+            let low = (length - n * dash) / (n - 1.);
+            let high = (length - (n + 1.) * dash) / n;
+            if high <= 0. || (low - gap).abs() < (high - gap).abs() { n as usize } else { n as usize + 1 }
+        };
+        // Keep path allocations bounded for extreme CSS lengths.
+        if count <= 4096 {
+            let stride = (length - dash) / (count - 1).max(1) as f32;
+            let mut path = krilla::geom::PathBuilder::new();
+            for i in 0..count {
+                let pos = i as f32 * stride;
+                let (x,y,w,h) = if horizontal {
+                    (x1.min(x2) + pos, y1 - width / 2., dash, width)
+                } else {
+                    (x1 - width / 2., y1.min(y2) + pos, width, dash)
+                };
+                if let Some(rect) = krilla::geom::Rect::from_xywh(x,y,w,h) { path.push_rect(rect); }
+            }
+            if let Some(path) = path.finish() {
+                canvas.surface.set_stroke(None);
+                canvas.surface.set_fill(Some(krilla::paint::Fill {
+                    paint: krilla::color::rgb::Color::new(base_color[0],base_color[1],base_color[2]).into(),
+                    opacity, ..Default::default()
+                }));
+                canvas.surface.draw_path(&path);
+                canvas.surface.set_fill(None);
+            }
+            return;
+        }
+    }
+
     match style {
         // CSS Backgrounds L3: border-width < 3 の double は solid として描画。
         BorderStyleValue::Double if width >= 3.0 => {
@@ -1693,7 +1746,7 @@ pub(crate) fn collapsed_rect(style:&BlockStyle,side:usize,x:f32,y:f32,w:f32,h:f3
         2 => (x+l, bottom, w+r-l+0.75, 0.75),
         _ => (x+l, y+t, 0.75, bottom-(y+t)+0.75),
     };
-    if side % 2 == 1 && repeated_end.map_or(style.trim_fragment_end, |end|end.fract()<0.5) {
+    if side % 2 == 1 && repeated_end.map_or(style.trim_fragment_end || style.trim_inline_ends[side/2], |end|end.fract()<0.5) {
         h0 -= 0.75;
     }
     let [left,right,top] = style.join_trim;
@@ -1740,7 +1793,8 @@ pub(crate) fn draw_fragment_border(
     }
     if let Some(edges) = style.collapsed_borders {
         let lines = [(x,y,x+w,y),(x+w,y,x+w,y+h),(x+w,y+h,x,y+h),(x,y+h,x,y)];
-        for side in 0..4 {
+        let order = if style.grid_paint_order { [3,0,1,2] } else { [0,1,2,3] };
+        for side in order {
             let (width,paint) = edges[side];
             if !paint && !(side == 2 && repeated_end.is_some()) {continue;}
             let (x1,y1,x2,y2) = lines[side];

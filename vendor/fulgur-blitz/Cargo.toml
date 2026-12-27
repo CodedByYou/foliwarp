@@ -56,3 +56,8 @@ serde = { version = "1", features = ["derive"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The upstream x64 MSVC binary distribution starts at the JPEG + PDF
+# feature set. Use its matching Rust bindings for Windows builds.
+[target.'cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))'.dependencies]
+skia-safe = { version = "=0.159.0", default-features = false, features = ["binary-cache", "jpeg", "pdf"] }

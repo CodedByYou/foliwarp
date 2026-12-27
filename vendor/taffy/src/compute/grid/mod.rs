@@ -571,7 +571,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let inline_grid = tree.exports_grid_baseline(node);
     // Placement indexes remain logical, even for implicit tracks. Convert
     // both endpoints together before resolving margins, insets and size.
-    let rtl = tree.grid_rtl(node);
+    let rtl = tree.inline_rtl(node);
     let physical = |start: Option<usize>, end: Option<usize>| {
         let left = border.left;
         let right = container_border_box.width - border.right - scrollbar_gutter.x;
@@ -601,6 +601,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             grid_area,
             container_alignment_styles,
             item.baseline_shim,
+            rtl,
         );
         // An aspect-constrained item can be taller than its first line.
         // Its measured baseline takes precedence over the bottom edge.
@@ -670,12 +671,19 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 left,
                 right,
             };
+            // The default static position is at logical inline-start.
+            // The area is already physical, so in RTL align from the right.
+            // Explicit self alignment and physical insets still win.
+            let mut abs_alignment = container_alignment_styles;
+            if rtl && matches!(justify_items, None | Some(AlignItems::Stretch)) {
+                abs_alignment.horizontal = Some(AlignItems::End);
+            }
             drop(child_style);
 
             // TODO: Baseline alignment support for absolutely positioned items (should check if is actually specified)
             #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
             let (content_size_contribution, _, _, _) =
-                align_and_position_item(tree, child, order, grid_area, container_alignment_styles, 0.0);
+                align_and_position_item(tree, child, order, grid_area, abs_alignment, 0.0, rtl);
             #[cfg(feature = "content_size")]
             {
                 item_content_size_contribution = item_content_size_contribution.f32_max(content_size_contribution);

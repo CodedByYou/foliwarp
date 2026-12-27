@@ -18,6 +18,8 @@ pub(super) fn convert(
     };
     let (width, height) = size_in_pt(node.final_layout.size);
 
+    let height = if let Some(frag) = ctx.pagination_geometry.get(&node_id).and_then(|g|g.moved_box())
+        { frag.height.in_pt() } else { height };
     let layout_children_guard = node.layout_children.borrow();
     let children: &[usize] = layout_children_guard.as_deref().unwrap_or(&node.children);
 

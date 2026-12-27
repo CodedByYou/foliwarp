@@ -44,7 +44,61 @@ pub struct SourceCache {
     shared: Option<Arc<Mutex<Shared>>>,
 }
 
+// The macOS system font directory is read-only. Hand a live PDF face's
+// immutable storage back to the shaper instead of remapping it on each
+// document. Never keep an extra strong reference, or alias a user path.
+#[cfg(all(feature = "std", target_os = "macos"))]
+struct SystemFile {
+    path: Arc<Path>,
+    mapping: WeakBlob<u8>,
+    bytes: std::sync::Weak<alloc::vec::Vec<u8>>,
+}
+#[cfg(all(feature = "std", target_os = "macos"))]
+std::thread_local! {
+    static FILES: std::cell::RefCell<alloc::vec::Vec<SystemFile>> = const { std::cell::RefCell::new(alloc::vec::Vec::new()) };
+}
+
 impl SourceCache {
+    #[cfg(all(feature = "std", target_os = "macos"))]
+    fn mapped_source(path: &Arc<Path>) -> Option<Blob<u8>> {
+        let system = Path::new("/System/Library/Fonts");
+        if path.parent() != Some(system) && path.parent() != Some(Path::new("/System/Library/Fonts/Supplemental")) {
+            return load_blob(path);
+        }
+        FILES.with_borrow_mut(|files| {
+            if let Some(i) = files.iter().position(|file| file.path == *path) {
+                if let Some(bytes) = files[i].bytes.upgrade() {
+                    let blob = Blob::new(bytes);
+                    files[i].mapping = blob.downgrade();
+                    return Some(blob);
+                }
+                files.swap_remove(i);
+            }
+            let blob = load_blob(path)?;
+            if blob.len() <= 1024 * 1024 {
+                if files.len() >= 8 { files.remove(0); }
+                files.push(SystemFile { path: path.clone(), mapping: blob.downgrade(), bytes: std::sync::Weak::new() });
+            }
+            Some(blob)
+        })
+    }
+
+    /// Recover immutable system bytes for a PDF face, preserving file identity.
+    #[cfg(all(feature = "std", target_os = "macos"))]
+    pub fn system_bytes(blob: &Blob<u8>) -> Option<Arc<alloc::vec::Vec<u8>>> {
+        FILES.with_borrow_mut(|files| {
+            let file = files.iter_mut().find(|f| f.mapping.id() == blob.id())?;
+            let mapping = file.mapping.upgrade()?;
+            if !std::ptr::eq(mapping.data(), blob.data()) { return None; }
+            if let Some(owned) = file.bytes.upgrade() {
+                return std::ptr::eq(owned.as_slice(), blob.data()).then_some(owned);
+            }
+            let owned = Arc::new(blob.data().to_vec());
+            file.bytes = Arc::downgrade(&owned);
+            Some(owned)
+        })
+    }
+
     /// Creates an empty cache with the given [options].
     ///
     /// [options]: SourceCacheOptions
@@ -108,7 +162,11 @@ impl SourceCache {
                             }
                         } else {
                             // Otherwise, load it ourselves.
-                            if let Some(blob) = load_blob(path) {
+                            #[cfg(target_os = "macos")]
+                            let loaded = Self::mapped_source(path);
+                            #[cfg(not(target_os = "macos"))]
+                            let loaded = load_blob(path);
+                            if let Some(blob) = loaded {
                                 vacant.insert(Entry::Loaded(EntryData {
                                     font_data: blob.clone(),
                                     serial: self.serial,

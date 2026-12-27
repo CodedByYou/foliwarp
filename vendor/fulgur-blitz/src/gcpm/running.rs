@@ -24,6 +24,12 @@ struct RunningInstance {
 /// the lifetime of the pass. This is what allows `instance_id` to be a stable
 /// index into `instances`.
 pub struct RunningElementStore {
+    pub(crate) paged_js: bool,
+    pub(crate) generated_margin: bool,
+    pub(crate) baseline_phase: Vec<f32>,
+    pub(crate) named_heights: BTreeMap<String,f32>,
+    pub(crate) sheet_names: BTreeMap<usize,String>,
+    pub(crate) continuation_height: Option<f32>,
     instances: Vec<RunningInstance>,
     node_to_instance: BTreeMap<usize, usize>,
 }
@@ -32,6 +38,12 @@ impl RunningElementStore {
     pub fn new() -> Self {
         Self {
             instances: Vec::new(),
+            named_heights: BTreeMap::new(),
+            sheet_names: BTreeMap::new(),
+            paged_js: false,
+            generated_margin: false,
+            baseline_phase: Vec::new(),
+            continuation_height: None,
             node_to_instance: BTreeMap::new(),
         }
     }
@@ -46,6 +58,10 @@ impl RunningElementStore {
         self.instances.push(RunningInstance { name, html });
         self.node_to_instance.insert(node_id, id);
         id
+    }
+
+    pub(crate) fn node_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.node_to_instance.keys().copied()
     }
 
     /// Look up the instance_id assigned to a DOM node, if any.

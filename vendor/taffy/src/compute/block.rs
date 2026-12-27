@@ -26,6 +26,7 @@ struct BlockItem {
     /// Items that are tables don't have stretch sizing applied to them
     is_table: bool,
     fixed_table_width: bool,
+    replaced: bool,
 
     /// The base size of this item
     size: Size<Option<f32>>,
@@ -369,10 +370,17 @@ fn generate_item_list(
                 node_id: child_node_id,
                 order: order as u32,
                 is_table: child_style.is_table(),
+                replaced: child_style.is_compressible_replaced(),
                 fixed_table_width: child_style.is_table() && child_style.size().width.tag() == crate::CompactLength::LENGTH_TAG,
-                size: child_style
-                    .size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
+                size: {
+                    let mut size = child_style.size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+                    if child_style.size().width.tag() == crate::CompactLength::PERCENT_TAG
+                        && child_style.margin().left.is_auto() && child_style.margin().right.is_auto()
+                    {
+                        size.width = size.width.map(|v| (v * 64.).trunc() / 64.);
+                    }
+                    size
+                }
                     .maybe_apply_aspect_ratio(aspect_ratio)
                     .maybe_add(box_sizing_adjustment),
                 min_size: child_style
@@ -483,8 +491,11 @@ fn perform_final_layout_on_in_flow_children(
             } else {
                 item.size
                     .map_width(|width| {
-                        // TODO: Allow stretch-sizing to be conditional, as there are exceptions.
-                        // e.g. Table children of blocks do not stretch fit
+                        // A replaced block with auto width uses its natural size
+                        // or its definite height and ratio, not the containing width.
+                        if item.replaced && width.is_none() {
+                            return None;
+                        }
                         Some(
                             width
                                 .unwrap_or(container_inner_width - item_non_auto_x_margin_sum)
@@ -692,6 +703,9 @@ fn perform_absolute_layout_on_absolute_children(
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
         let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
+        if tree.use_layout_units() && child_style.max_size().width.tag()==crate::CompactLength::PERCENT_TAG && aspect_ratio.is_none() && known_dimensions.width==max_size.width {
+            known_dimensions.width=known_dimensions.width.map(|w|(w*64.).floor()/64.);
+        }
 
         drop(child_style);
 

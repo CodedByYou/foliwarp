@@ -92,6 +92,9 @@ fn convert_table(
             }
         }
     }
+    let generated_grid = ctx.running_store.paged_js && node.element_data()
+        .is_some_and(|e|crate::blitz_adapter::get_attr(e,"data-repeat-container").is_some());
+    let mut resumed = Vec::new();
     let mut page_padding = 0.0;
     let mut repeated_end = None;
     let mut page_bottoms = std::collections::BTreeMap::<u32, f32>::new();
@@ -138,6 +141,27 @@ fn convert_table(
         if body_top.is_finite() { repeated_end = Some(padding + body_top); }
         let repeats_header = ids.iter().any(|other| ctx.pagination_geometry.get(other)
             .is_some_and(|row| row.is_repeat));
+        // A cloned header is a separate box in a generated sheet.
+        // The first resumed row no longer shares its top border with it.
+        let detached = generated_grid && repeats_header;
+        let mut band_offset = 0.;
+        if detached {
+            // Cloned rows are outside the table grid. The collapsed
+            // outer half-edge is not part of the cloned header height.
+            let inset = ids.iter().filter(|id| ctx.pagination_geometry.get(id)
+                .is_some_and(|g|g.is_repeat))
+                .filter_map(|&id| doc.get_node(id))
+                .map(|c| c.unrounded_layout.location.y)
+                .reduce(f32::min).unwrap_or(0.);
+            let outer = crate::pagination_layout::enclosing_repeat_band(doc,node.id)
+                .filter(|n| ctx.pagination_geometry.get(&n.id).is_some_and(|g|g.is_repeat))
+                .map_or(0., |n| n.unrounded_layout.size.height);
+            band_offset = outer - inset;
+            // A detached header closes its own grid. Its origin includes
+            // any preceding repeated group and the fractional page inset.
+            let phase = doc.print_offset.1 - doc.print_offset.1.round();
+            repeated_end = repeated_end.map(|end| end + outer + phase);
+        }
         for &id in ids {
             let Some(cell) = doc.get_node(id) else { continue };
             let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
@@ -149,7 +173,20 @@ fn convert_table(
                 || (f.y.to_f32() == 0. && cell.collapsed_borders.is_none() && padding == 0.
                     && node.final_layout.border.top == 0. && node.final_layout.padding.top == 0.)
             { continue; }
-            let local = padding + body_top + (cell.unrounded_layout.location.y - first_row[&f.page_index]);
+            let mut local = padding + body_top + (cell.unrounded_layout.location.y - first_row[&f.page_index]);
+            if detached && let Some(edges) = cell.collapsed_borders.as_ref() {
+                if last.page_index==f.page_index && !clipping {
+                    out.positioned_cells.insert(id);
+                }
+                // When the header is detached, its final row cannot win
+                // the resumed body's first collapsed border.
+                if cell.unrounded_layout.location.y == first_row[&f.page_index]
+                    && cell.primary_styles().is_some_and(|s|s.get_border().border_top_width.to_f32_px()==0.) {
+                    resumed.push(id);
+                }
+                local += band_offset;
+                local -= edges[0].0 * 0.5;
+            }
             let offset = local - f.y.to_f32();
             if offset.abs() < 3.0 {
                 // The resumed row starts at the shared edge's center, with
@@ -270,6 +307,14 @@ fn convert_table(
             }
         }
     }
+    if !segmented {
+        for id in resumed {
+            if let Some(block) = out.block_styles.get_mut(&id)
+                && let Some(edges) = block.style.collapsed_borders.as_mut() {
+                edges[0].1=false;
+            }
+        }
+    }
     // Repeated headers have a new subpixel origin on continuation pages.
     if !page_bottoms.is_empty() {
         for &id in ids {
@@ -277,6 +322,7 @@ fn convert_table(
             if !geom.is_repeat || geom.fragments.len() < 2 { continue; }
             let Some(cell) = doc.get_node(id) else { continue };
             let Some(block) = out.block_styles.get_mut(&id) else { continue };
+            if generated_grid && !clipping {out.positioned_cells.insert(id);}
             // An independently repeated header fragment closes its bottom
             // edge even where the following body row owns the same rule.
             if !segmented && let Some(end) = repeated_end
@@ -304,6 +350,48 @@ fn convert_table(
                 block.style.repeat_baseline_delta =
                     ((repeated + 0.5).floor() - (original + 0.5).floor()) * 0.75;
             }
+            if generated_grid && !segmented && !clipping
+                && let Some((_,end)) = block.style.repeat_close_after
+                && let Some(css) = cell.primary_styles()
+                && let Some(edges) = block.style.collapsed_borders {
+                // The absolutely positioned clone starts at the grid's
+                // inner edge. Resolve the new outside half-borders against
+                // the header itself instead of borrowing the table's.
+                let b=css.get_border();
+                let left=b.border_left_width.to_f32_px();
+                let right=b.border_right_width.to_f32_px();
+                let start = raw.location.x == node.unrounded_layout.border.left || raw.location.x==edges[3].0.to_f32()/1.5;
+                let finish = (raw.location.x + raw.size.width + edges[1].0.to_f32()/1.5-node.unrounded_layout.size.width).abs()<1./64.;
+                if (start && edges[3].0.to_f32()>0.) || (finish && edges[1].0.to_f32()>0.) {
+                    let mut copy=block.clone();
+                    let x=if start {left*0.5} else {0.};
+                    let r=if finish {right*0.5} else {0.};
+                    let u=doc.print_offset.0 + raw.location.x;
+                    let dx=(u+x).round()-u.round();
+                    let dr=(u+raw.size.width-r).round()-(u+raw.size.width).round();
+                    if let Some(size) = copy.layout_size.as_mut() {
+                        size.width=(snap.size.width+dr-dx).as_px().in_pt();
+                        size.height=(end.round()-geom.fragments[1].y.to_f32()).as_px().in_pt();
+                    }
+                    let style=&mut copy.style;
+                    if left>0. && right>0. && start && finish {
+                        // An independent closed frame owns both corner joints.
+                        style.repeat_close_after=None;
+                        style.edge_delta[2]=(end.floor()-end.round())*0.75;
+                        if let Some(e)=style.collapsed_borders.as_mut(){e[2].1=true;}
+                    }
+                    if start {
+                        style.padding[3]=(style.padding[3].to_f32()+(left-raw.border.left-dx)*0.75).as_pt();
+                        style.edge_delta[3]-=dx*0.75;
+                    }
+                    if finish {style.edge_delta[1]-=dr*0.75;}
+                    if let Some(e)=style.collapsed_borders.as_mut(){
+                        if start && left==0. {e[3].1=false;}
+                        if finish && right==0. {e[1].1=false;}
+                    }
+                    out.detached_headers.insert(id,(dx*0.75,copy));
+                }
+            }
         }
     }
     // The next row owns a shared horizontal edge in continuous layout.
@@ -327,6 +415,51 @@ fn convert_table(
                 block.style.trim_fragment_end = edges[2].0.to_f32() == 0.75
                     && !block.style.edge_phase[2];
                 edges[2].1 = true;
+            }
+        }
+    }
+    if generated_grid && !segmented && !clipping {
+        let mut head_end = 0.;
+        let mut spans = Vec::new();
+        let mut previous_end = None::<(f32, f32, bool)>;
+        for &id in ids {
+            let Some(cell)=doc.get_node(id) else {continue};
+            let Some(block)=out.block_styles.get_mut(&id) else {continue};
+            let style=&mut block.style;
+            let Some(edges)=style.collapsed_borders else {continue};
+            if !edges.iter().all(|e|matches!(e.0.to_f32(),0.|0.75)) {continue;}
+            let raw=&cell.unrounded_layout;
+            if cell.parent.and_then(|i|doc.get_node(i)).and_then(|r|r.parent)
+                .and_then(|i|doc.get_node(i)).is_some_and(|n|is_table_section(n,"thead")) {
+                head_end = f32::max(head_end,raw.location.y+raw.size.height);
+                if cell.attr("colspan".into()).is_some_and(|v|v.parse::<usize>().is_ok_and(|n|n>1)) {
+                    spans.push(raw.location.x..raw.location.x+raw.size.width);
+                }
+            }
+            let after_header = head_end>0. && raw.location.y==head_end;
+            style.grid_paint_order=!after_header;
+            if edges[0].0.to_f32()==0. && style.edge_phase[0] {style.edge_delta[0]+=0.75;}
+            if edges[3].0.to_f32()==0.75 && cell.unrounded_layout.location.x>0.5
+                && !(after_header && spans.iter().any(|r|r.start<raw.location.x && raw.location.x<r.end)) {
+                style.join_trim[0]=true;
+            }
+            style.join_trim[2]=raw.location.y > 0.5 && edges[0].0.to_f32()>0.;
+            // A vertical cell border ties its own closing border at the joint.
+            // A closing border from the cell outranks a table-owned side.
+            if edges[2].0.to_f32() > 0. && let Some(css) = cell.primary_styles() {
+                let border = css.get_border();
+                // At a shared joint a preceding cell's closing border wins
+                // a tie with a side supplied only by the following cell.
+                let start = raw.location.x;
+                let bottom = raw.location.y + raw.size.height;
+                let has_end = border.border_right_width.to_f32_px() > 0.;
+                let earlier_closure = previous_end.is_some_and(|(x, y, side)|
+                    !side && y == bottom && (x - start).abs() < 1. / 64.);
+                style.trim_inline_ends = [
+                    !has_end,
+                    border.border_left_width.to_f32_px() == 0. || earlier_closure,
+                ];
+                previous_end = Some((start + raw.size.width, bottom, has_end));
             }
         }
     }
@@ -562,8 +695,13 @@ fn segment_rules(doc: &BaseDocument, node: &Node, ids: &[usize], ctx: &ConvertCo
         } else {
             if geom.fragments.len()!=1 || frag.page_index!=root.page_index {return None;}
             let y = frag.y.to_f32()-root.y.to_f32();
+            // Use the same snapped cell extent as collect_table_cells.
+            // Mixing a stitched height with local deltas invents a gap
+            // between adjacent rows and disables shared border painting.
+            let h = geom.moved_box().map_or(size.height, |f| f.height.to_f32());
+            let bottom = y + h + db / 0.75;
             if *ys[t].get_or_insert(y+dt/0.75)!=y+dt/0.75
-                || *ys[b].get_or_insert(y+size.height+db/0.75)!=y+size.height+db/0.75 {return None;}
+                || *ys[b].get_or_insert(bottom) != bottom {return None;}
         }
         budget = budget.checked_sub(r-l+b-t)?;
         for i in l..r {
@@ -760,11 +898,13 @@ fn collect_table_cells(
         // Actual cell — recurse via convert_node so its block / paragraph
         // entries land in the standard maps.
         convert_node(doc, child_id, ctx, depth + 1, out);
-        // A stretched row may grow on the next page even when the cell
-        // itself fits in one piece. Paint its allocated border box.
+        // A stretched row may grow on the next page. A rebased row
+        // can also shrink when its two edges snap on a new sheet.
+        // Empty cells use layout_size directly when painting borders.
         if let Some(g) = ctx.pagination_geometry.get(&child_id)
             && let [frag] = g.fragments.as_slice()
-            && frag.page_index > 0 && frag.height.to_f32() > child_node.final_layout.size.height
+            && frag.page_index > 0
+            && (frag.height.to_f32() > child_node.final_layout.size.height || g.moved_box().is_some())
             && let Some(size) = out.block_styles.get_mut(&child_id).and_then(|e|e.layout_size.as_mut())
         {
             size.height = frag.height.in_pt();
@@ -813,12 +953,26 @@ fn collect_table_cells(
             dy = out.cell_y.get(&child_id).copied().unwrap_or(dy);
             let size = child_node.unrounded_layout.size;
             let snap = child_node.final_layout.size;
-            let raw = [dy, dx + size.width - snap.width, dy + size.height - snap.height, dx];
+            let mut height = snap.height;
+            if let Some(g) = ctx.pagination_geometry.get(&child_id)
+                && let Some(f) = g.moved_box()
+            {
+                dy = g.local_y - f.y.to_f32();
+                height = f.height.to_f32();
+                if let Some(s) = entry.layout_size.as_mut() { s.height = f.height.in_pt(); }
+            }
+            // Collapsed edges are floored in physical sheet coordinates.
+            dx += doc.print_offset.0 - doc.print_offset.0.round();
+            dy += doc.print_offset.1 - doc.print_offset.1.round();
+            let raw = [dy, dx + size.width - snap.width, dy + size.height - height, dx];
             for (i, value) in raw.into_iter().enumerate() {
                 let origin = if i % 2 == 1 { out.print_origin_x } else { 0.0 };
                 let outer = (value - origin).floor() + origin;
                 entry.style.edge_delta[i] = outer * 0.75;
                 entry.style.edge_phase[i] = value - outer >= 0.5;
+                if ctx.running_store.paged_js && i%2==1 && entry.style.collapsed_borders.is_some_and(|edges|edges[i].0.to_f32()==0.) {
+                    entry.style.edge_delta[i] = ((value + 0.5).floor() - if i==1 {1.} else {0.})*0.75;
+                }
             }
         }
     }

@@ -74,6 +74,12 @@ default-features = false
 [dependencies.color]
 version = "0.3"
 
+[dependencies.base64]
+version = "0.22"
+
+[dependencies.data-url]
+version = "0.3"
+
 [dependencies.cssparser]
 version = "0.35"
 

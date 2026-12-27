@@ -78,6 +78,9 @@ pub(crate) fn print_edge(pt: f32) -> String {
 
 #[derive(Default)]
 struct PrintPen {
+    cid: bool,
+    fractional_cid: bool,
+    next_origin: Option<(f32, f32)>,
     fixed_advances: bool,
     fixed: i64,
     previous: Option<(f32,f32)>,
@@ -112,6 +115,7 @@ pub(crate) struct ContentBuilder {
     sheet_flip: Option<String>,
     grid: Option<Box<PrintGrid>>,
     pub(crate) print_inline_origin: f32,
+    pub(crate) page_text_origin: Option<(f32,f32)>,
     print_viewport: Option<Box<str>>,
     viewport_extent: (f32,f32),
     inner_clip: Vec<bool>,
@@ -119,6 +123,7 @@ pub(crate) struct ContentBuilder {
     // objects. Retain its original line matrix and exact 16.16 advances.
     previous_pen: Option<(PaintUnits, f32, f32, f32, i64)>,
     pub(crate) continue_pen: bool,
+    pub(crate) synthetic_italic: bool,
     pub(crate) print_scale: Option<(f32, String)>,
     graphics_states: GraphicsStates,
     bbox: Option<Rect>,
@@ -156,11 +161,13 @@ impl ContentBuilder {
             print_scale: None,
             grid: None,
             print_inline_origin: 0.,
+            page_text_origin: None,
             print_viewport: None,
             viewport_extent: (0.,0.),
             inner_clip: Vec::new(),
             previous_pen: None,
             continue_pen: false,
+            synthetic_italic: false,
             uses_mask: false,
             bbox_important,
             graphics_states: GraphicsStates::new(),
@@ -245,7 +252,10 @@ impl ContentBuilder {
         }
         let unit = a * 0.75;
         let recover = |value: f32| {
-            let css = (value / unit * 64.).round() / 64.;
+            // A percentage translation can bisect a LayoutUnit (e.g.
+            // centering a box with an odd fixed-point height).
+            let precision = if grid.translated.is_some() { 128. } else { 64. };
+            let css = (value / unit * precision).round() / precision;
             let roundoff = 4. * f32::EPSILON * value.abs().max(1.);
             ((css * unit - value).abs() <= roundoff && roundoff < unit / 128.).then_some(css)
         };
@@ -339,7 +349,14 @@ impl ContentBuilder {
                 PathSegment::CubicTo(a,b,c) => {
                     let mut op = self.content.op("c");
                     for v in [a.x,a.y,b.x,b.y,c.x,c.y] {
-                        op.operand(Decimal(&operand(v)));
+                        // Common nonnegative CSS curve operands use the
+                        // same print decimal precision as the glyph writer.
+                        // Avoid a temporary String and f64 -> shortest roundtrip.
+                        if (1.0 / 65536.0..=16_777_216.).contains(&v) || v == 0. {
+                            op.operand(GlyphNumber(v));
+                        } else {
+                            op.operand(Decimal(&operand(v)));
+                        }
                     }
                 }
                 PathSegment::Close => { self.content.close_path(); }
@@ -769,7 +786,30 @@ impl ContentBuilder {
             self.emit_root();
             // Emit the outside and the exclusion contours from the
             // top-right corner in the device clip winding order.
-            for rect in path.points().chunks_exact(4) {
+            // An exclusion meeting the physical page edge is a notch
+            // in the outer contour. Clipping two overlapping contours
+            // independently changes antialiasing beside the descender.
+            // The decoration builder sorts and merges cuts left to right.
+            let contours = match path.points() {
+                [a, b, c, d, lo, hi, base, _, rest @ ..]
+                    if a.x < 0. && lo.x <= 0. && hi.x > 0. && hi.x < b.x
+                        && lo.y > a.y && base.y < d.y =>
+                {
+                    self.content.move_to(b.x, b.y);
+                    self.content.line_to(0., a.y);
+                    self.content.line_to(0., lo.y);
+                    self.content.line_to(hi.x, hi.y);
+                    self.content.line_to(base.x, base.y);
+                    self.content.line_to(0., base.y);
+                    self.content.line_to(0., d.y);
+                    self.content.line_to(c.x, c.y);
+                    self.content.line_to(b.x, b.y);
+                    self.content.close_path();
+                    rest
+                }
+                points => points,
+            };
+            for rect in contours.chunks_exact(4) {
                 let [a,b,c,d] = rect else { unreachable!() };
                 self.content.move_to(b.x,b.y);
                 for p in [a,d,c,b] { self.content.line_to(p.x,p.y); }
@@ -979,6 +1019,10 @@ impl ContentBuilder {
         }
         if pen.as_ref().is_some_and(|p|p.previous.is_some()) {
             // Td below is relative to the preceding glyph's line matrix.
+        } else if self.synthetic_italic {
+            // Blink uses a quarter-em shear. PDF text space flips the y axis.
+            self.content.op("Tm").operand(1).operand(0).operand(0.25f32).operand(-1)
+                .operand(GlyphNumber(*cur_x)).operand(GlyphNumber(cur_y));
         } else if units != PaintUnits::Stitched && self.print_scale.is_some() && (*cur_x / 0.75).fract() != 0.0 {
             // Round the original CSS operand before converting to points.
             // The product is a decimal, so avoid another f32 round trip.
@@ -1014,6 +1058,84 @@ impl ContentBuilder {
         }
 
         if let Some(state) = pen {
+            if (state.cid || state.fractional_cid) && !pdf_font.cid_widths().is_empty() {
+                // The text line matrix survives a change in marked content.
+                // Only move it when nominal widths no longer reach the next
+                // shaped position, including a mark above/below the baseline.
+                // Keep the 16.16 shaping pen independent of PDF /W rounding.
+                let mut spaces = smallvec::SmallVec::<[usize; 4]>::new();
+                let flush = |content: &mut Content, bytes: &[u8], spaces: &mut smallvec::SmallVec<[usize; 4]>| {
+                    // ReversedChars disallows interior spaces in a string.
+                    // Keep the show operation atomic while splitting its strings.
+                    if spaces.first().is_some_and(|&end| end < bytes.len()) {
+                        let mut show = content.show_positioned();
+                        let mut items = show.items();
+                        let mut start = 0;
+                        for &end in spaces.iter() {
+                            items.show(Str(&bytes[start..end]));
+                            start = end;
+                        }
+                        if start < bytes.len() { items.show(Str(&bytes[start..])); }
+                    } else {
+                        content.show(Str(bytes));
+                    }
+                    spaces.clear();
+                };
+                let face = pdf_font.font();
+                let scale = size / face.units_per_em();
+                let mut automatic = 0_f32;
+                let mut previous_isolated = false;
+                let mut last = None;
+                self.scratch.clear();
+                for g in glyphs {
+                    let id = pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap();
+                    let crate::text::PDFGlyph::Cid(cid) = id else { unreachable!() };
+                    let range = g.text_range();
+                    let isolated = face.encoded_scalar(g.glyph_id()).is_some_and(|cp| {
+                        let mut chars = text[range.clone()].chars();
+                        chars.next().map(|c| c as u32) != Some(cp) || chars.next().is_some()
+                    });
+                    let origin = state.fixed as f32 / 65536. + g.x_offset(size);
+                    let reposition = if state.fractional_cid {
+                        state.previous.is_none_or(|(start,y)| origin-start!=automatic || y!=cur_y)
+                    } else {state.next_origin != Some((origin,cur_y))};
+                    if !self.scratch.is_empty() && (reposition || ((previous_isolated || isolated) && last != Some(range.clone()))) {
+                        flush(&mut self.content, &self.scratch, &mut spaces);
+                        self.scratch.clear();
+                    }
+                    if reposition {
+                        let (x,y) = state.previous.unwrap_or((0.,cur_y));
+                        if x != origin || y != cur_y || state.previous.is_some() {
+                            self.content.op("Td").operand(GlyphNumber(origin - x)).operand(GlyphNumber(y - cur_y));
+                        }
+                        state.previous = Some((origin,cur_y));
+                        automatic = 0.;
+                    }
+                    if state.fractional_cid { automatic += pdf_font.cid_widths()[cid as usize] * scale; }
+                    else { state.next_origin = Some((origin + pdf_font.cid_widths()[cid as usize] * scale,cur_y)); }
+                    let advance = g.x_advance(size);
+                    // Non-binary ems need separate quantization of the
+                    // nominal font callback and the pair positioning delta.
+                    state.fixed += if state.fractional_cid {
+                        let base = pdf_font.cid_widths()[cid as usize];
+                        let delta = g.x_advance(1.) * face.units_per_em() - base;
+                        if base.fract()==0. && (delta-delta.round()).abs()<0.001 && advance>0. {
+                            (base * scale * 65536.).trunc() as i64 + (delta.round() * scale * 65536.).round() as i64
+                        } else {
+                            (advance*65536.).trunc() as i64
+                        }
+                    } else {(advance*65536.).round() as i64};
+                    *cur_x += advance;
+                    previous_isolated = isolated;
+                    id.encode_into(&mut self.scratch);
+                    if self.scratch.len() > 2 && text.get(range.clone()) == Some(" ") {
+                        spaces.push(self.scratch.len());
+                    }
+                    last = Some(range);
+                }
+                if !self.scratch.is_empty() { flush(&mut self.content, &self.scratch, &mut spaces); }
+                return;
+            }
             // Keep a single text-show operator only while PDF's default
             // advance agrees exactly with the next visual position.
             let widths = pdf_font.outline_widths();
@@ -1329,6 +1451,11 @@ impl ContentBuilder {
             (self.print_scale.is_none() && grid.scroll.is_none()
                 && (u + left) * 0.75 == x && (v + top) * 0.75 == ys)
                 .then_some((left + dx, top + (dy - grid.start), u, v))
+        }).or_else(|| {
+            let (left,top)=self.page_text_origin?;
+            let (u,v)=(x/0.75-left,ys/0.75-top);
+            (device_units && solid_fill && (u+left)*0.75==x && (v+top)*0.75==ys)
+                .then_some((left,top,u,v))
         });
         let sideways = if origin.is_none() && solid_fill && !positioned && self.print_scale.is_none() {
             self.sideways_text(&font, font_size, x, ys)
@@ -1398,6 +1525,10 @@ impl ContentBuilder {
                     && glyphs.iter().any(|g| (g.x_advance(font_size)*65536.).fract() != 0.);
                 let mut pen = (inherited.is_some() || explicit_cid || (positioned && matches!(units, PaintUnits::Css | PaintUnits::Stitched | PaintUnits::Translated(..))))
                     .then(|| PrintPen {
+                        // Existing integral-PDF-width fonts keep explicit Td
+                        // positions. Fractional /W entries need Skia grouping
+                        // to avoid viewer-dependent rounding between CIDs.
+                        fractional_cid: explicit_cid && 1000. % font.units_per_em() != 0.,
                         fixed_advances: positioned && crate::text::variable_outline(&font),
                         ..PrintPen::default()
                     });
@@ -1434,13 +1565,23 @@ impl ContentBuilder {
                         &mut font_container.borrow_mut(),
                     );
 
+                if do_text_span && cfg!(feature = "chrome-print") && !positioned && pen.is_none()
+                    // A local translation does not interrupt a CID pen.
+                    && (matches!(units, PaintUnits::Stitched | PaintUnits::Device)
+                        || (matches!(units, PaintUnits::Translated(..))
+                            && translated.is_some()))
+                    && (font_size * 65536. / font.units_per_em()).fract() == 0. {
+                    pen = Some(PrintPen { cid: true, ..PrintPen::default() });
+                }
                 if do_text_span {
                     // Separate into distinct glyph runs that either are encoded using actual text, or are
                     // not.
                     let spanned = GlyphSpanner::new(
                         glyphs,
                         text,
-                        reversed,
+                        // For CID runs the writer splits strings inside a TJ
+                        // array, preserving the pen through reversed spaces.
+                        reversed && !pen.as_ref().is_some_and(|p| p.cid),
                         sc.serialize_settings()
                             .validator()
                             .requires_codepoint_mappings(),
@@ -1483,7 +1624,7 @@ impl ContentBuilder {
                     )
                 }
 
-                if let Some(p) = pen {
+                if let Some(p) = pen.filter(|p| !p.cid) {
                     sb.previous_pen = Some((units, span_start, ys, font_size, p.fixed));
                 }
                 sb.content.end_text();

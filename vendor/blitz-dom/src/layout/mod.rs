@@ -76,6 +76,14 @@ impl TraversePartialTree for BaseDocument {
 impl TraverseTree for BaseDocument {}
 
 impl LayoutPartialTree for BaseDocument {
+    fn inline_rtl(&self, node: NodeId) -> bool {
+        self.node_from_id(node).primary_styles().is_some_and(|s|
+            if s.writing_mode.is_vertical() { !s.writing_mode.is_vertical_lr() }
+            else { s.clone_direction() == style::computed_values::direction::T::Rtl })
+    }
+
+    fn use_layout_units(&self) -> bool { self.print_inline_size.is_some() }
+    fn use_logical_layout_units(&self) -> bool { true }
     fn percentage_table(&self, id: NodeId) -> bool {
         let n = self.node_from_id(id);
         n.flags.is_table_root() && n.style.size.width.into_raw().uses_percentage()
@@ -122,7 +130,7 @@ impl LayoutPartialTree for BaseDocument {
             inputs.known_dimensions.width = None;
             inputs.available_space.width = AvailableSpace::MinContent;
         }
-        if (node.style.aspect_ratio.is_some() || node.style.display == Display::Flex) && node.style.size.width.is_auto()
+        if (node.style.aspect_ratio.is_some() || matches!(node.style.display,Display::Flex|Display::Grid)) && node.style.size.width.is_auto()
             && let Some(css) = node.primary_styles()
         {
             use style::values::computed::Size as CssSize;
@@ -163,6 +171,18 @@ impl LayoutPartialTree for BaseDocument {
                                 })))
                     }))
                 || node.style.grid_auto_rows.iter().any(|track| track.max.is_auto() || track.max.uses_percentage())
+                // The block's indefinite-height placeholder propagates through
+                // a column flex container into its content-based flex bases.
+                // Explicit auto maxima need the same growth as auto rows.
+                || (node.layout_parent.get().is_some_and(|p| {
+                    let parent = &self.nodes[p].style;
+                    parent.display == Display::Flex && matches!(parent.flex_direction, taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse)
+                        && parent.size.height.is_auto()
+                }) && node.style.aspect_ratio.is_none()
+                    && node.style.grid_template_rows.iter().any(|track| match track {
+                        taffy::GridTemplateComponent::Single(t) => t.max.is_auto(),
+                        taffy::GridTemplateComponent::Repeat(r) => r.tracks.iter().any(|t| t.max.is_auto()),
+                    }))
                 || (node.style.aspect_ratio.is_none() && node.style.grid_template_rows.iter().any(|track| match track {
                     taffy::GridTemplateComponent::Single(t) => t.max.is_fr(),
                     taffy::GridTemplateComponent::Repeat(r) => r.tracks.iter().any(|t| t.max.is_fr()),
@@ -416,6 +436,11 @@ impl LayoutPartialTree for BaseDocument {
                         // Get image's native sizespecial_data
                         let inherent_size = match &element_data.special_data {
                             SpecialElementData::Image(image_data) => match &**image_data {
+                                #[cfg(feature = "headless-pdf")]
+                                ImageData::Intrinsic { width, height } => taffy::Size {
+                                    width: *width as f32,
+                                    height: *height as f32,
+                                },
                                 ImageData::Raster(image) => taffy::Size {
                                     width: image.width as f32,
                                     height: image.height as f32,
@@ -702,13 +727,14 @@ impl BaseDocument {
         }
         if ids.len() < 2 { return false; }
         let leading = self.nodes[ids[0]].flags.intersects(floating);
-        if !leading && !self.nodes[ids[ids.len()-1]].flags.intersects(floating) { return false; }
+        let ends_on_line = self.nodes[*ids.last().unwrap()].is_anonymous() && leading;
+        if !ends_on_line && !leading && !self.nodes[ids[ids.len()-1]].flags.intersects(floating) { return false; }
         if leading && let &[first, text] = ids && self.nodes[text].is_anonymous() && self.nodes[text].flags.is_inline_root() {
             drop(list);
             return self.wrap_float(id,first,text,inputs,result);
         }
         if !parent.primary_styles().is_some_and(|s| !s.writing_mode.is_vertical()
-                && (s.clone_display().inside() == DisplayInside::FlowRoot
+                && (ends_on_line || s.clone_display().inside() == DisplayInside::FlowRoot
                     || parent.element_data().is_some_and(|e| e.name.local == local_name!("body"))))
             || !parent.style.size.height.is_auto() || parent.style.aspect_ratio.is_some()
             || !parent.style.min_size.height.is_auto() || !parent.style.max_size.height.is_auto()
@@ -746,6 +772,32 @@ impl BaseDocument {
             let n = &self.nodes[child];
             let l = n.unrounded_layout;
             let m = l.margin;
+            // For a BR-only anonymous line the strut starts beside the floats.
+            // Clearance extends the line's trailing edge, not its start.
+            if n.is_anonymous() && n.flags.is_inline_root() {
+                let mut clear = None;
+                for &id in &n.children {
+                    let child = &self.nodes[id];
+                    match &child.data {
+                        NodeData::Comment => (),
+                        NodeData::Text(t) if t.content.chars().all(|c| c.is_ascii_whitespace()) => (),
+                        NodeData::Element(e) if e.name.local == local_name!("br") && clear.is_none() => {
+                            clear = child.primary_styles().map(|s| s.get_box().clone_clear());
+                        },
+                        _ => return false,
+                    }
+                }
+                let bottom = match clear {
+                    Some(Clear::Both) => bottoms[0].max(bottoms[1]),
+                    Some(Clear::Left) => bottoms[0],
+                    Some(Clear::Right) => bottoms[1],
+                    _ => return false,
+                };
+                placements.push((child,start,band));
+                band = (band + l.size.height).max(bottom);
+                flow_end = band;
+                continue;
+            }
             if !n.flags.intersects(NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT)
                 || n.style.position == Position::Absolute || n.style.size.width.is_auto()
                 || n.style.margin.left.is_auto() || n.style.margin.right.is_auto()
@@ -792,7 +844,7 @@ impl BaseDocument {
             self.nodes[child].unrounded_layout.location = taffy::Point {x,y};
         }
         if first == 0 { result.first_baselines.y = None; }
-        result.content_size.height = bottoms[0].max(bottoms[1]);
+        result.content_size.height = bottoms[0].max(bottoms[1]).max(flow_end);
         // An ordinary body lets floats protrude. Only a new formatting
         // context encloses the float bottoms in its auto block size.
         let encloses = self.nodes[id].primary_styles().is_some_and(|style|
@@ -878,6 +930,9 @@ impl taffy::LayoutBlockContainer for BaseDocument {
 
 impl taffy::LayoutFlexboxContainer for BaseDocument {
     fn intrinsic_row_shares(&self, node: NodeId) -> bool {
+        // The sheet area is a LayoutUnit width. Split negative space
+        // from the remaining balance in reverse order (Blink LineFlexer).
+        if self.print_inline_size.is_some() { return true; }
         let n = self.node_from_id(node);
         n.style.size.width.is_auto() && n.primary_styles().is_some_and(|s| !s.writing_mode.is_vertical()
             && matches!(s.clone_width(), style::values::computed::Size::MinContent | style::values::computed::Size::MaxContent))
@@ -917,12 +972,6 @@ impl taffy::LayoutFlexboxContainer for BaseDocument {
 }
 
 impl taffy::LayoutGridContainer for BaseDocument {
-    fn grid_rtl(&self, node: NodeId) -> bool {
-        self.node_from_id(node).primary_styles().is_some_and(|s|
-            !s.writing_mode.is_vertical()
-            && s.clone_direction() == style::computed_values::direction::T::Rtl)
-    }
-
     fn grid_last_baseline(&self, node: NodeId) -> bool {
         self.node_from_id(node).primary_styles().is_some_and(|s|
             s.get_position().align_self.0.0 == style::values::specified::align::AlignFlags::LAST_BASELINE)

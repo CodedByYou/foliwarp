@@ -13,12 +13,23 @@ pub const MAX_HTML_BYTES: usize = 15 * 1024 * 1024;
 ///
 /// This helper registers double-quoted inline image sources before layout.
 /// To reuse initialized font assets across calls, pass a clone of the bundle.
-pub fn render(html: &str, mut assets: AssetBundle) -> Result<Vec<u8>, Box<dyn Error>> {
+pub fn render(html: &str, assets: AssetBundle) -> Result<Vec<u8>, Box<dyn Error>> {
+    render_with_options(html, assets, RenderOptions::default())
+}
+
+/// Per-document extensions. Native print CSS is always available.
+#[derive(Default, Copy, Clone, Debug)]
+pub struct RenderOptions {
+    /// Honor supported Paged.js markup conventions without executing scripts.
+    pub paged_js: bool,
+}
+
+pub fn render_with_options(html: &str, mut assets: AssetBundle, options: RenderOptions) -> Result<Vec<u8>, Box<dyn Error>> {
     if html.is_empty() || html.len() > MAX_HTML_BYTES {
         return Err("expected between one byte and 15 MiB of HTML".into());
     }
     let source = register_images(html, &mut assets)?;
-    Ok(Engine::builder().assets(assets).build().render(&source)?)
+    Ok(Engine::builder().assets(assets).paged_js(options.paged_js).build().render(&source)?)
 }
 
 fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {

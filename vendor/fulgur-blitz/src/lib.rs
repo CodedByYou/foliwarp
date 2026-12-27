@@ -383,3 +383,4 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF"));
     }
 }
+mod paged_selectors;

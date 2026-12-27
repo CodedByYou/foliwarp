@@ -629,7 +629,14 @@ impl TableTreeWrapper<'_> {
             AvailableSpace::MinContent => min,
             AvailableSpace::MaxContent => max,
         };
-        let target = down(definite.map_or(available, |w| w - extra)).max(min);
+        // Resolve the table constraint before distributing the available
+        // width among its columns. A narrower wrapper cannot retroactively
+        // shrink tracks. GRIDMIN still takes precedence over max-width.
+        let mut target = definite.map_or(available, |w| w - extra);
+        if let Some(limit) = style.max_size.width.maybe_resolve(inputs.parent_size.width, resolve_calc_value) {
+            target = target.min(limit - extra);
+        }
+        let target = down(target).max(min);
         distribute(&mut cols, target, true);
         if self.ctx.rtl {
             cols.reverse();
@@ -655,6 +662,7 @@ impl TableTreeWrapper<'_> {
             groups.push((item.row as usize - 1, height));
         }
         if style.size.height.tag() == taffy::CompactLength::LENGTH_TAG
+            || (self.doc.print_inline_size.is_some() && inputs.known_dimensions.height.is_some())
             || groups.iter().any(|&(_, h)| h > 0.)
             || self.ctx.items.iter().any(|c| {
                 matches!(c.style.grid_row.end,taffy::GridPlacement::Span(s) if s>1)

@@ -192,6 +192,7 @@ pub struct LinkSpan {
 /// `draw_glyphs` and read via `as_str` in `render` — no mutation callers.
 #[derive(Clone, Debug)]
 pub struct ShapedGlyphRun {
+    pub synthetic_italic: bool,
     pub font_data: Arc<Vec<u8>>,
     pub font_index: u32,
     pub font_size: crate::units::Pt,
@@ -988,26 +989,46 @@ fn link_span_ptr(link: Option<&Arc<LinkSpan>>) -> Option<usize> {
     link.map(|l| Arc::as_ptr(l) as usize)
 }
 
-// The worker has a fixed font bundle. Reuse parsed faces on this thread.
-// Arcs stay alive while cached and byte equality guards distinct bundles.
+// The cache owns the same immutable bytes as the parsed face. Replacing
+// them with every equivalent allocation keeps two full copies alive.
+struct PrintFace {
+    source: Arc<Vec<u8>>,
+    index: u32,
+    font: krilla::text::Font,
+    alias: std::sync::Weak<Vec<u8>>,
+}
+
+thread_local! {
+    static FACES: std::cell::RefCell<Vec<PrintFace>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A system fallback is usually a new mapping of the same file. Compare
+/// the bytes before copying. A path or family name is not a content key.
+pub(crate) fn fallback_bytes(data: &[u8], index: u32) -> Arc<Vec<u8>> {
+    FACES.with_borrow(|faces| {
+        faces.iter().find(|f| f.index == index && f.source.as_slice() == data)
+            .map(|f| f.source.clone()).unwrap_or_else(|| Arc::new(data.to_vec()))
+    })
+}
+
 fn print_font(bytes: &Arc<Vec<u8>>, index: u32) -> Option<krilla::text::Font> {
-    type Face = (Arc<Vec<u8>>, u32, krilla::text::Font);
-    thread_local! {
-        static FACES: std::cell::RefCell<Vec<Face>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     FACES.with_borrow_mut(|cache| {
-        for (saved, idx, font) in cache.iter_mut() {
-            if index != *idx { continue; }
-            if Arc::ptr_eq(saved, bytes) { return Some(font.clone()); }
-            if **saved == **bytes {
-                *saved = bytes.clone();
-                return Some(font.clone());
+        for saved in cache.iter_mut() {
+            if index != saved.index { continue; }
+            // Weak keeps the allocation identity unique until the alias
+            // is replaced, without retaining a second font program.
+            if Arc::ptr_eq(&saved.source, bytes) || saved.alias.as_ptr() == Arc::as_ptr(bytes) {
+                return Some(saved.font.clone());
+            }
+            if *saved.source == **bytes {
+                saved.alias = Arc::downgrade(bytes);
+                return Some(saved.font.clone());
             }
         }
         let font = krilla::text::Font::new(bytes.clone().into(), index)?;
         if bytes.len() <= 4 * 1024 * 1024 {
             if cache.len() >= 12 { cache.remove(0); }
-            cache.push((bytes.clone(), index, font.clone()));
+            cache.push(PrintFace { source: bytes.clone(), index, font: font.clone(), alias: std::sync::Weak::new() });
         }
         Some(font)
     })
@@ -1095,10 +1116,13 @@ pub fn draw_shaped_lines(
                         && Arc::ptr_eq(&prev.text, &run.text)
                         && prev.color == run.color && prev.font_size == run.font_size
                         && link_span_ptr(prev.link.as_ref()) == link_span_ptr(run.link.as_ref())
-                        && prev.glyphs.last().is_some_and(|g| g.text_range.end == run.glyphs[0].text_range.start)
+                        && prev.glyphs.last().is_some_and(|g| g.text_range.end == run.glyphs[0].text_range.start
+                            || ((prev.synthetic_italic || run.synthetic_italic)
+                                && g.text_range.start == run.glyphs[0].text_range.end))
                     {
                         canvas.surface.continue_print_span();
                     }
+                    if run.synthetic_italic { canvas.surface.set_synthetic_italic(true); }
                     canvas.surface.draw_glyphs(
                         start,
                         &run.glyphs,
@@ -1108,6 +1132,7 @@ pub fn draw_shaped_lines(
                         false,
                     );
 
+                    if run.synthetic_italic { canvas.surface.set_synthetic_italic(false); }
                     // After the glyphs are drawn, record a link rect if this
                     // run was emitted under an <a href>. Width mirrors the
                     // decoration-span computation in `draw_line_decorations`
@@ -1880,6 +1905,7 @@ mod tests {
     fn line_item_debug_impl_covers_all_variants() {
         // Text variant — delegates to the ShapedGlyphRun derive.
         let glyph_run = ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::new(Vec::new()),
             font_index: 0,
             font_size: 10.0_f32.as_pt(),
@@ -1921,6 +1947,7 @@ mod tests {
     #[test]
     fn recalculate_line_box_text_items_are_skipped() {
         let run = ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::new(Vec::new()),
             font_index: 0,
             font_size: 12.0_f32.as_pt(),
@@ -2134,6 +2161,7 @@ mod link_span_tests {
     #[test]
     fn shaped_glyph_run_default_has_no_link() {
         let run = ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::new(Vec::new()),
             font_index: 0,
             font_size: 12.0_f32.as_pt(),
@@ -2809,6 +2837,7 @@ mod draw_decoration_direct_tests {
         };
 
         let make_run = |x_offset_pt: f32| ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::new(Vec::new()),
             font_index: 0,
             font_size: 10.0_f32.as_pt(),

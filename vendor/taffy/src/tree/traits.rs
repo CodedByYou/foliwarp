@@ -172,6 +172,12 @@ pub trait TraverseTree: TraversePartialTree {}
 /// Note that this trait extends [`TraversePartialTree`] (not [`TraverseTree`]). Taffy's algorithm implementations have been designed such that they can be used for a laying out a single
 /// node that only has access to it's immediate children.
 pub trait LayoutPartialTree: TraversePartialTree {
+    /// Convert logical inline offsets to physical coordinates in horizontal RTL flow.
+    fn inline_rtl(&self, _node: NodeId) -> bool { false }
+    /// Resolve percentage constraints on the host's fractional CSS grid.
+    fn use_layout_units(&self) -> bool { false }
+    /// Resolve grid tracks and flex/grid alignment offsets in fixed-point CSS units.
+    fn use_logical_layout_units(&self) -> bool { self.use_layout_units() }
     /// Percentage tables contribute intrinsic widths before the grid area is definite.
     fn percentage_table(&self, _node: NodeId) -> bool { false }
 
@@ -285,8 +291,7 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
 #[cfg(feature = "grid")]
 /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Grid layout
 pub trait LayoutGridContainer: LayoutPartialTree {
-    /// Resolve logical grid columns from the right in horizontal RTL flow.
-    fn grid_rtl(&self, _node: NodeId) -> bool { false }
+
 
     /// Does the parent line need the first row's final baseline?
     fn exports_grid_baseline(&self, _node: NodeId) -> bool { false }

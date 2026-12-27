@@ -958,7 +958,8 @@ impl<'a> TElement for BlitzNode<'a> {
             }
 
             if *name == local_name!("height")
-                && (*tag == local_name!("table")
+                && ((*tag == local_name!("img") && elem.attr(local_name!("src")).is_some())
+                    || *tag == local_name!("table")
                     || *tag == local_name!("thead")
                     || *tag == local_name!("tbody")
                     || *tag == local_name!("tr")

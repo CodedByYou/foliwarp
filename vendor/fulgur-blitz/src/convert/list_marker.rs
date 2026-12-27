@@ -248,6 +248,7 @@ pub(super) fn extract_marker_lines(
 
                 if !glyphs.is_empty() {
                     items.push(LineItem::Text(ShapedGlyphRun {
+                        synthetic_italic: false,
                         font_data: font_arc,
                         font_index,
                         font_size,
@@ -377,6 +378,7 @@ pub(super) fn shape_marker_with_skrifa(
     }
 
     Some(ShapedGlyphRun {
+        synthetic_italic: false,
         font_data: Arc::clone(font_data),
         font_index,
         font_size,
@@ -503,6 +505,7 @@ mod tests {
         let empty_bundle = AssetBundle::new();
 
         let glyph_run = ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::clone(&font_data),
             font_index: 0,
             font_size: 12.0.as_pt(),
@@ -726,6 +729,7 @@ mod tests {
         // font is available.
         let bad_font = Arc::new(vec![0u8; 16]);
         let glyph_run = ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::clone(&bad_font),
             font_index: 0,
             font_size: 12.0_f32.as_pt(),
@@ -766,6 +770,7 @@ mod tests {
         // and continue iterating rather than returning the non-covering font.
         let font_data = load_noto_sans_ttf();
         let glyph_run = ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::clone(&font_data),
             font_index: 0,
             font_size: 12.0_f32.as_pt(),

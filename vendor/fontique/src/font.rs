@@ -360,9 +360,13 @@ pub struct Synthesis {
     len: u8,
     embolden: bool,
     skew: i8,
+    pub(crate) fallback_skew: bool,
 }
 
 impl Synthesis {
+    /// Whether the platform cascade requested a slanted fallback face.
+    pub fn is_fallback_skew(&self) -> bool { self.fallback_skew }
+
     /// Returns `true` if any synthesis suggestions are available.
     pub fn any(&self) -> bool {
         self.len != 0 || self.embolden || self.skew != 0

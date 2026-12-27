@@ -38,6 +38,48 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
 }
 
 impl<B: Brush> LayoutContext<B> {
+    /// Measure a fixed-height strut without shaping a throwaway "x".
+    /// Delegate fallback, variable metrics and nonstandard faces to the
+    /// normal layout path. The primary face must cover the probe itself.
+    pub fn primary_strut(
+        &mut self,
+        fcx: &mut FontContext,
+        style: &TextStyle<'_, B>,
+        height: f32,
+    ) -> Option<(f32, f32)> {
+        use skrifa::MetadataProvider;
+        if !height.is_finite() || height <= 0. || style.font_size <= 0. {
+            return None;
+        }
+        let stack = self.rcx.resolve_stack(fcx, &style.font_stack);
+        let families = self.rcx.stack(stack)?;
+        let mut query = fcx.collection.query(&mut fcx.source_cache);
+        query.set_families(families.iter().copied());
+        query.set_attributes(fontique::Attributes {
+            width: style.font_width,
+            weight: style.font_weight,
+            style: style.font_style,
+        });
+        let web = query.web_fallback();
+        let mut result = None;
+        query.matches_with(|font| {
+            let Ok(face) = skrifa::FontRef::from_index(font.blob.as_ref(), font.index) else { return fontique::QueryStatus::Stop };
+            if face.axes().is_empty()
+                && face.charmap().map('x').is_some_and(|id| id.to_u32() != 0)
+            {
+                let m = skrifa::metrics::Metrics::new(&face,
+                    skrifa::prelude::Size::new(style.font_size),
+                    skrifa::prelude::LocationRef::default());
+                let ascent = crate::layout::print_ascent(&m, web && font.mac_web_ascent)
+                    .max(0.).round();
+                let descent = (-m.descent).max(0.).round();
+                result = Some((ascent + ((height - (ascent + descent)) * 0.5).floor(), height));
+            }
+            fontique::QueryStatus::Stop
+        });
+        result
+    }
+
     pub fn new() -> Self {
         Self {
             bidi: bidi::BidiResolver::new(),

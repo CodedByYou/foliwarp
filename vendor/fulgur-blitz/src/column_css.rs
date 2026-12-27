@@ -123,6 +123,9 @@ pub struct ColumnStyleProps {
     pub(crate) important_limit: bool,
     pub line_paint: Option<(usize, bool)>,
     pub clone_decoration: Option<bool>,
+    /// Block padding which survives the normal split-edge reset in a
+    /// generated Paged.js page. The used dimensions still come from Stylo.
+    pub(crate) important_block_padding: bool,
     pub rule: Option<ColumnRuleSpec>,
     pub fill: Option<ColumnFill>,
     /// `break-inside` as resolved by the fulgur-ftp sniffer. `None` means the
@@ -152,6 +155,7 @@ impl ColumnStyleProps {
             self.line_limit = other.line_limit;
             self.important_limit = other.important_limit;
         }
+        self.important_block_padding |= other.important_block_padding;
         if other.clone_decoration.is_some() {
             self.clone_decoration = other.clone_decoration;
         }
@@ -176,7 +180,7 @@ impl ColumnStyleProps {
     }
 
     fn is_empty(&self) -> bool {
-        self.line_limit.is_none() && self.legacy_box.is_none() && self.vertical_box.is_none() && self.clone_decoration.is_none() && self.rule.is_none()
+        !self.important_block_padding && self.line_limit.is_none() && self.legacy_box.is_none() && self.vertical_box.is_none() && self.clone_decoration.is_none() && self.rule.is_none()
             && self.fill.is_none()
             && self.break_inside.is_none()
             && self.break_after.is_none()
@@ -498,6 +502,7 @@ fn parse_break_after_value<'i>(
     let ident = input.expect_ident()?.clone();
     match ident.as_ref().to_ascii_lowercase().as_str() {
         "always" | "page" | "left" | "right" | "recto" | "verso" => Ok(BreakAfter::Page),
+        "avoid" | "avoid-page" => Ok(BreakAfter::Avoid),
         "auto" => Ok(BreakAfter::Auto),
         _ => Err(input.new_error(BasicParseErrorKind::QualifiedRuleInvalid)),
     }
@@ -672,6 +677,14 @@ impl<'i, 'a> DeclarationParser<'i> for ColumnDeclParser<'a> {
         } else if name.eq_ignore_ascii_case("column-fill") {
             if let Ok(fill) = input.parse_entirely(parse_column_fill_value) {
                 self.props.fill = Some(fill);
+            }
+        } else if name.eq_ignore_ascii_case("padding-block") || name.eq_ignore_ascii_case("padding") {
+            while !input.is_exhausted() {
+                if input.try_parse(cssparser::parse_important).is_ok() && input.is_exhausted() {
+                    self.props.important_block_padding = true;
+                    break;
+                }
+                input.next()?;
             }
         } else if name.eq_ignore_ascii_case("box-decoration-break")
             || name.eq_ignore_ascii_case("-webkit-box-decoration-break") {
@@ -1875,6 +1888,14 @@ mod tests {
     fn parse_page_break_before_always_inline() {
         let props = parse_inline_style("page-break-before: always");
         assert_eq!(props.break_before, Some(BreakBefore::Page));
+    }
+
+    #[test]
+    fn parse_break_after_avoid_page() {
+        for css in ["break-after: avoid", "break-after: avoid-page", "page-break-after: avoid"] {
+            assert_eq!(parse_inline_style(css).break_after, Some(BreakAfter::Avoid));
+        }
+        assert_eq!(parse_inline_style("break-after: avoid-column").break_after, None);
     }
 
     #[test]

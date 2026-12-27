@@ -77,6 +77,10 @@ pub(super) fn try_convert(
         || pseudo::node_has_block_pseudo_image(doc, node)
         || pseudo::node_has_absolute_pseudo(doc, node);
     let clipping_pre = needs_block_pre && style.has_overflow_clip();
+    let height = if needs_block_pre {
+        ctx.pagination_geometry.get(&node_id).and_then(|g| g.moved_box())
+            .map_or(height, |f| f.height.in_pt())
+    } else { height };
     let opacity_scope_pre = needs_block_pre && !clipping_pre && opacity < 1.0;
     let pre_mark = (clipping_pre || opacity_scope_pre).then(|| out.draw_mark());
 
@@ -507,7 +511,7 @@ pub(super) fn extract_paragraph(
     let parley_layout = &text_layout.layout;
     // Recover the subpixel origin for text without moving snapped borders.
     let unit = |v: f32| (v * 64.0).trunc() / 64.0;
-    let mut dx = 0.0;
+    let mut dx = doc.print_offset.0 - doc.print_offset.0.round();
     let mut dy = 0.0;
     // Right-aligned A4 sheets have a fractional print origin independent
     // of their truncated CSS width. Positioned descendants also inherit
@@ -515,6 +519,10 @@ pub(super) fn extract_paragraph(
     let rtl_sheet = out.print_origin_x != 0.0;
     let mut needs_origin = rtl_sheet;
     let geometry = ctx.pagination_geometry.get(&node.id);
+    let phase = if ctx.running_store.baseline_phase.is_empty() { 0. } else {
+        geometry.and_then(|g|g.fragments.first())
+            .and_then(|f|ctx.running_store.baseline_phase.get(f.page_index as usize)).copied().unwrap_or(0.)
+    };
     // A fractional flow cursor survives through fragmentation. Its whole
     // pixel part is already present in final_layout. Snap the physical
     // text origin only, without changing the next fragment's coordinates.
@@ -525,6 +533,17 @@ pub(super) fn extract_paragraph(
         .map_or(0., |y| y.round() - y);
     let continuation = geometry
         .is_some_and(|g| g.fragments.first().is_some_and(|f| f.page_index > 0));
+    // A cloned repeating band is a complete box. Its first line
+    // does not inherit the split wrapper's first-letter reset.
+    let repeated = geometry.is_some_and(|g|g.is_repeat);
+    let reset_letter = ctx.running_store.paged_js && continuation
+        && node.collapsed_borders.is_none() && !positioned::is_absolutely_positioned(node)
+        && node.parent.and_then(|i|doc.get_node(i)).is_some_and(|parent|{
+            let resumed=|id|ctx.pagination_geometry.get(&id).zip(geometry)
+                .is_some_and(|(p,g)|p.is_split() && p.fragments[0].page_index < g.fragments[0].page_index);
+            resumed(parent.id) || (parent.parent.is_some_and(resumed) &&
+                parent.children.iter().find(|&&id|doc.get_node(id).is_some_and(|n|n.final_layout.size.height>0.))==Some(&node.id))
+        });
     let mut cursor = Some(node);
     while let Some(n) = cursor {
         let mut x = if rtl_sheet && n.collapsed_borders.is_some() {
@@ -588,7 +607,7 @@ pub(super) fn extract_paragraph(
     if let Some(g) = local_origin && let [fragment] = g.fragments.as_slice() && !g.is_repeat {
         let relative = g.local_y - fragment.y.to_f32();
         let centered_cell = node.collapsed_borders.is_some() && relative.abs() <= 1.;
-        if centered_cell || node.layout_parent.get().and_then(|p| doc.get_node(p)).is_some_and(|p|
+        if centered_cell || g.moved_box().is_some() || node.layout_parent.get().and_then(|p| doc.get_node(p)).is_some_and(|p|
             p.style.display == taffy::Display::Flex && p.style.align_items == Some(taffy::AlignItems::Baseline)
                 && p.layout_parent.get().and_then(|a| doc.get_node(a)).is_some_and(|n| n.flags.is_inline_root()))
         {
@@ -664,18 +683,36 @@ pub(super) fn extract_paragraph(
         let mut line_dx = if node.flags.has_sideways_text() { 0. } else { dx };
         // Quantize the width of each directional span independently. Keep
         // individual glyphs fractional and exclude hanging wrap spaces.
+        // A preserved terminal space is part of the final directional
+        // span. Only a soft wrap produces a hanging separator.
+        let terminal_space = rtl_sheet && metrics.trailing_whitespace > 0.
+            && line.break_reason() == parley::layout::BreakReason::None;
+        // A counter and surrounding literal text can share a shaping run.
+        // Blink measures them as separate inline items before alignment.
+        let generated_items = ctx.running_store.generated_margin && !rtl_sheet
+            && !parley_layout.is_rtl() && metrics.trailing_whitespace == 0.
+            && line.runs().nth(1).is_none();
+        let mut item_padding = 0.;
         shifts.clear();
-        if rtl_sheet || metrics.offset > 0.0 || line.runs().nth(1).is_some() {
+        if rtl_sheet || metrics.offset > 0.0 || line.runs().nth(1).is_some()
+            || (parley_layout.is_rtl() && metrics.trailing_whitespace > 0. && metrics.offset < 0.) {
             let mut total = 0.0;
             let mut extra = 0.0;
             let mut direction = None;
             let mut width = 0.0;
             let padding = |v: f32| (v * 64.0).ceil() / 64.0 - v;
             let mut first_space = 0.0;
+            let mut previous_end = None;
             for run in line.runs() {
                 let rtl = run.is_rtl();
                 let style_id = if rtl_sheet { None } else { run.get(0).map(|c| c.first_style().brush.id) };
-                if isolates || direction != Some((rtl, style_id)) {
+                // Reordering can put runs with the same direction but
+                // different embedding levels next to one another.
+                let range = run.text_range();
+                let disjoint = rtl_sheet && previous_end.is_some_and(|end|
+                    end != if rtl { range.end } else { range.start });
+                previous_end = Some(if rtl { range.start } else { range.end });
+                if isolates || disjoint || direction != Some((rtl, style_id)) {
                     extra += padding(width);
                     width = 0.0;
                     direction = Some((rtl, style_id));
@@ -685,7 +722,7 @@ pub(super) fn extract_paragraph(
                     shifts[run.index()] = extra;
                 }
                 let mut advance = run.advance();
-                if run.text_range().end == line.text_range().end && metrics.trailing_whitespace > 0.0 {
+                if !terminal_space && run.text_range().end == line.text_range().end && metrics.trailing_whitespace > 0.0 {
                     advance -= metrics.trailing_whitespace;
                     if rtl { first_space = metrics.trailing_whitespace; }
                 }
@@ -698,7 +735,17 @@ pub(super) fn extract_paragraph(
             total += metrics.hanging_delta;
             width += metrics.hanging_delta;
             extra += padding(width);
-            if metrics.offset > 0.0 {
+            if generated_items {
+                extra = line.items().map(|item| match item {
+                    parley::PositionedLayoutItem::GlyphRun(g) => padding(g.advance()),
+                    _ => 0.,
+                }).sum();
+            }
+            // A soft wrap can leave a hanging space on the left of
+            // a right-aligned line even on a left-to-right page.
+            let hanging_right = (rtl_sheet || parley_layout.is_rtl()) && first_space > 0. && metrics.offset < 0.
+                && metrics.offset + first_space > 0.;
+            if metrics.offset > 0.0 || hanging_right {
                 // Adding the ink width back to the alignment offset in f32
                 // can overshoot an exact 1/64 boundary by one ULP. Recover
                 // the available edge only when it round-trips within the
@@ -822,6 +869,21 @@ pub(super) fn extract_paragraph(
                         });
                     }
 
+                    // The generated sheet resets ::first-letter on direct
+                    // children of continued boxes. Even when all properties
+                    // inherit, the letter ends its own inline fragment.
+                    if reset_letter && index==0 && metrics.offset==0.
+                        && glyph_run.offset()==0. && !run.is_rtl() && glyphs.len()>1 && font_size_parley>0.
+                        && glyphs[0].text_range.len()==1
+                    {
+                        let a=glyphs[0].x_advance*font_size_parley;
+                        let snapped = (a * 64.).ceil() / 64. / font_size_parley;
+                        if repeated {
+                            out.split_initials.insert(node.id, snapped);
+                        } else {
+                            glyphs[0].x_advance = snapped;
+                        }
+                    }
                     // Test the inline-end ink edge, including the side bearing.
                     // Rotation maps the inline axis to physical Y.
                     let sideways = node.flags.has_sideways_text();
@@ -877,8 +939,13 @@ pub(super) fn extract_paragraph(
                         if !rtl_sheet && !run.is_rtl() && !node.flags.has_sideways_text() {
                             // Adjacent style fragments in the same shaped
                             // run have independent 1/64 px inline advances.
-                            if glyph_run.glyph_range().start>0 && glyph_run.offset()>0. && metrics.offset==0.
-                                && (glyphs.first().is_some_and(|g| g.x_offset > 0.)
+                            if generated_items {
+                                run_x += item_padding;
+                                let advance = glyph_run.advance();
+                                item_padding += (advance * 64.).ceil() / 64. - advance;
+                            } else if glyph_run.glyph_range().start>0 && glyph_run.offset()>0. && metrics.offset==0.
+                                && (ctx.running_store.generated_margin
+                                    || glyphs.first().is_some_and(|g| g.x_offset > 0.)
                                     || node.children.iter().any(|&id| doc.get_node(id).is_some_and(|child|
                                         child.children.is_empty() && child.element_data().is_some() && !positioned::is_absolutely_positioned(child)))) {
                                 run_x += (glyph_run.offset()*64.).ceil()/64. - glyph_run.offset();
@@ -994,7 +1061,7 @@ pub(super) fn extract_paragraph(
                         // first. Start the visible pen after that separator
                         // so the blank cannot shift later f32 pen rounding.
                         if cfg!(feature = "chrome-print") && run.is_rtl()
-                            && metrics.trailing_whitespace > 0. && glyphs.len() > 1
+                            && !terminal_space && metrics.trailing_whitespace > 0. && glyphs.len() > 1
                             && link.is_none() && decoration.line.is_none()
                             && glyphs[0].text_range.end == line.text_range().end
                             && run_text.get(glyphs[0].text_range.clone()) == Some(" ")
@@ -1023,8 +1090,21 @@ pub(super) fn extract_paragraph(
                             prev.glyphs.extend(glyphs);
                             continue;
                         }
+                        // A directional span starts on a layout-unit edge. The
+                        // line offset and the width of the hanging separator
+                        // can cancel with a few ulps of error on long lines.
+                        if rtl_sheet && metrics.trailing_whitespace > 0. {
+                            let edge = ((run_x - dx) * 64.).round() / 64. + dx;
+                            if (edge - run_x).abs() <= (4. * f32::EPSILON * content_width).min(1. / 1024.) {
+                                run_x = edge;
+                            }
+                        }
                         let run_x_offset = run_x.as_px().in_pt();
                         items.push(LineItem::Text(ShapedGlyphRun {
+                            synthetic_italic: run.synthesis().is_fallback_skew() || run.synthesis().skew().is_some()
+                                && !doc.get_node(brush.id).and_then(|n| n.primary_styles()).is_some_and(|s|
+                                    s.custom_properties().inherited.get(&blitz_dom::Atom::from("foliwarp-font-synthesis-style"))
+                                    .and_then(|v|v.as_universal()).is_some_and(|v|v.css.trim().eq_ignore_ascii_case("none"))),
                             font_data: font_arc,
                             font_index,
                             font_size,
@@ -1244,8 +1324,11 @@ pub(super) fn extract_paragraph(
             baseline: {
                 let prior = accumulated_line_top.to_f32() / 0.75;
                 let residual = prior - prior.round();
+                // Snap after adding the page-area origin. The transform
+                // later supplies the integral part of the sheet origin.
+
                 let shift = if node.flags.has_sideways_text() { -dx }
-                    else { (dy + middle + residual + 0.5).floor() };
+                    else { (dy + middle + residual + phase + 0.5).floor() };
                 (metrics.baseline + shift + origin_adjust).as_px().in_pt()
             },
             items,
@@ -1259,6 +1342,9 @@ pub(super) fn extract_paragraph(
         && g.is_split() && middle == 0. && clamp.is_none()
         && crate::pagination_layout::fractional_text_lines(node)
     {
+        let cloned_top = node.layout_parent.get().and_then(|p| doc.get_node(p))
+            .filter(|p| ctx.column_styles.get(&p.id).is_some_and(|s| s.clone_decoration == Some(true)))
+            .map(|p| (p.final_layout.padding.top, p.unrounded_layout.padding.top));
         let mut slices = g.fragments.as_slice();
         let mut start = 0.;
         let mut top = 0_f32;
@@ -1268,9 +1354,12 @@ pub(super) fn extract_paragraph(
                 start += slices[0].height.to_f32();
                 slices = &slices[1..];
             }
-            if start > 0. && slices[0].y.to_f32() == 0. {
+            let page_y = slices[0].y.to_f32();
+            let inset = cloned_top.filter(|(snapped, _)| *snapped == page_y);
+            if start > 0. && (page_y == 0. || inset.is_some()) {
+                let residual = inset.map_or(0., |(_, raw)| raw - page_y);
                 let ascent = metrics.baseline - top.round();
-                line.baseline = (ascent + start + (top - start).round()).as_px().in_pt();
+                line.baseline = (ascent + start + (top - start + residual).round()).as_px().in_pt();
             }
             top += metrics.line_height;
         }
@@ -1322,6 +1411,7 @@ mod tests {
 
     fn make_text_run(font_data: Vec<u8>) -> LineItem {
         LineItem::Text(ShapedGlyphRun {
+            synthetic_italic: false,
             font_data: Arc::new(font_data),
             font_index: 0,
             font_size: 12.0_f32.as_pt(),

@@ -22,6 +22,7 @@ uint32_t fw_abi_version(void);
  * buffer once on success (PDF or empty) and on error (UTF-8 diagnostic). */
 int32_t fw_create(const uint8_t *paths, size_t len, fw_renderer **handle, fw_buffer *out);
 int32_t fw_render(const fw_renderer *handle, const uint8_t *html, size_t len, fw_buffer *out);
+int32_t fw_render_paged_js(const fw_renderer *handle, const uint8_t *html, size_t len, fw_buffer *out);
 void fw_buffer_free(fw_buffer buffer);
 /* Call exactly once after all renders complete. */
 void fw_destroy(fw_renderer *handle);

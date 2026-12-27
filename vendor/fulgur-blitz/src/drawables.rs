@@ -424,6 +424,9 @@ pub struct Drawables {
     pub root_dir_rtl: bool,
     pub print_origin_x: f32,
     pub cell_y: BTreeMap<NodeId, f32>,
+    /// Detached table headers create a new collapsed grid on continuations.
+    pub positioned_cells: std::collections::BTreeSet<NodeId>,
+    pub detached_headers: BTreeMap<NodeId, (f32, BlockEntry)>,
     /// (layout parent, page, continuous end, page-local end) for adjacent tables.
     pub continued_table_end: Option<(Option<NodeId>, u32, f32, f32)>,
     /// NodeId of the `<html>` root element when present.
@@ -449,6 +452,8 @@ pub struct Drawables {
     pub(crate) body_float_context: bool,
     pub block_styles: TrackedMap<BlockEntry>,
     pub paragraphs: TrackedMap<ParagraphEntry>,
+    /// First-letter reset for a source fragment only. Repeated copies have no split ancestor.
+    pub(crate) split_initials: BTreeMap<NodeId, f32>,
     /// Per-source-paragraph multicol slicing emitted by
     /// `convert::convert_multicol_paragraph_slices` from
     /// `multicol_layout::MulticolGeometry::paragraph_splits`. When a
@@ -514,12 +519,15 @@ impl Default for Drawables {
             root_dir_rtl: false,
             print_origin_x: 0.0,
             cell_y: BTreeMap::new(),
+            positioned_cells: Default::default(),
+            detached_headers: BTreeMap::new(),
             continued_table_end: None,
             root_id: None,
             body_id: None,
             body_float_context: false,
             block_styles: TrackedMap::default(),
             paragraphs: TrackedMap::default(),
+            split_initials: BTreeMap::new(),
             column_boxes: BTreeMap::new(),
             anonymous_order: Vec::new(),
             visible_overflow: Vec::new(),

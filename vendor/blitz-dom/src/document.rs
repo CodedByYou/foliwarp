@@ -100,6 +100,7 @@ pub trait Document: Deref<Target = BaseDocument> + DerefMut + 'static {
 // style, node, layout, image, font selection or per-document media state.
 #[derive(Default)]
 struct PrintStyles {
+    nested: bool,
     entries: std::collections::VecDeque<(Box<str>, DocumentStyleSheet, usize)>,
     bytes: usize,
 }
@@ -117,7 +118,11 @@ impl PrintStyles {
 
     fn remember(&mut self, css: &str, sheet: &DocumentStyleSheet, doc: usize) {
         if self.entries.iter().any(|(key, _, _)| key.as_ref() == css) { return; }
-        while self.entries.len() >= 12 || self.bytes + css.len() > 256 * 1024 {
+        // A print document can have many small style elements. Keep
+        // the aggregate 256 KiB source budget across both active depths.
+        let budget = if self.nested { 64 } else { 192 } * 1024;
+        if css.len() > budget { return; }
+        while self.entries.len() >= 32 || self.bytes + css.len() > budget {
             let Some((old, _, _)) = self.entries.pop_back() else { return };
             self.bytes -= old.len();
         }
@@ -128,6 +133,11 @@ impl PrintStyles {
 
 pub struct BaseDocument {
     print_styles: Option<Arc<Mutex<PrintStyles>>>,
+    embedded_font_bytes: usize,
+    // A print content box may be fractional even when the viewport is integral.
+    pub(crate) print_inline_size: Option<f32>,
+    pub print_block_size: Option<f32>,
+    pub print_offset: (f32,f32),
     /// ID of the document
     id: usize,
 
@@ -272,6 +282,30 @@ impl Drop for PrintNodes {
 }
 
 impl BaseDocument {
+    /// Supply intrinsic sizes for named print assets before the first layout.
+    /// Do not replace images that the document loader already resolved.
+    #[cfg(feature = "headless-pdf")]
+    pub fn set_print_image_sizes(&mut self, dimensions: impl Fn(&str) -> Option<(u32, u32)>) {
+        for (_, node) in self.nodes.iter_mut() {
+            let Some(el) = node.element_data_mut() else { continue };
+            if el.name.local != local_name!("img") {
+                continue;
+            }
+            if !matches!(el.special_data, SpecialElementData::None)
+                && !matches!(el.image_data(), Some(ImageData::None))
+            {
+                continue;
+            }
+            if let Some((width, height)) = el.attr(local_name!("src")).and_then(&dimensions)
+                && width > 0 && height > 0
+            {
+                el.special_data = SpecialElementData::Image(Box::new(ImageData::Intrinsic {
+                    width, height,
+                }));
+            }
+        }
+    }
+
     /// Create a new (empty) [`BaseDocument`] with the specified configuration
     pub fn new(config: DocumentConfig) -> Self {
         static ID_GENERATOR: AtomicUsize = AtomicUsize::new(1);
@@ -344,12 +378,18 @@ impl BaseDocument {
         // A custom UA, overlapping lifetime or different URL uses a fresh lock.
         type CachedUa = (DocumentUrl, SharedRwLock, DocumentStyleSheet, std::sync::Weak<()>, Option<Arc<Mutex<PrintStyles>>>);
         thread_local! {
-            static PRINT_UA: std::cell::RefCell<Option<CachedUa>> = const { std::cell::RefCell::new(None) };
+            static PRINT_UA: std::cell::RefCell<[Option<CachedUa>; 2]> = const { std::cell::RefCell::new([None, None]) };
         }
-        let lease = config.ua_stylesheets.is_none().then(|| Arc::new(()));
-        let cached = lease.as_ref().and_then(|_| PRINT_UA.with_borrow(|slot| {
-            let (url, lock, sheet, live, styles) = slot.as_ref()?;
-            (live.strong_count() == 0 && url.as_str() == base_url.as_str())
+        // A short-lived cover or margin layout must not evict its
+        // still-live parent. Never hand an in-use lock to a second doc.
+        let index = config.ua_stylesheets.is_none().then(|| {
+            PRINT_UA.with_borrow(|slots| slots.iter().position(|slot|
+                slot.as_ref().is_none_or(|entry| entry.3.strong_count() == 0)))
+        }).flatten();
+        let lease = index.map(|_| Arc::new(()));
+        let cached = index.and_then(|i| PRINT_UA.with_borrow(|slots| {
+            let (url, lock, sheet, _, styles) = slots[i].as_ref()?;
+            (url.as_str() == base_url.as_str())
                 .then(|| (lock.clone(), sheet.clone(), styles.clone()))
         }));
         let (guard, built_in, styles) = match cached {
@@ -357,9 +397,16 @@ impl BaseDocument {
             None => (SharedRwLock::new(), None, None),
         };
         let print_styles = (config.reuse_print_styles && lease.is_some())
-            .then(|| styles.unwrap_or_default());
+            .then(|| styles.unwrap_or_else(|| Arc::new(Mutex::new(PrintStyles {
+                nested: index == Some(1),
+                ..Default::default()
+            }))));
         let mut doc = Self {
             print_styles,
+            embedded_font_bytes: 0,
+            print_inline_size: None,
+            print_block_size: None,
+            print_offset: (0.,0.),
             _ua_lease: lease,
             id,
             guard,
@@ -404,9 +451,9 @@ impl BaseDocument {
             }
             None => {
                 let sheet = built_in.unwrap_or_else(|| doc.make_stylesheet(DEFAULT_CSS, Origin::UserAgent));
-                if let Some(lease) = doc._ua_lease.as_ref() {
+                if let (Some(i), Some(lease)) = (index, doc._ua_lease.as_ref()) {
                     PRINT_UA.with_borrow_mut(|slot| {
-                        *slot = Some((doc.url.clone(), doc.guard.clone(), sheet.clone(), Arc::downgrade(lease), doc.print_styles.clone()));
+                        slot[i] = Some((doc.url.clone(), doc.guard.clone(), sheet.clone(), Arc::downgrade(lease), doc.print_styles.clone()));
                     });
                 }
                 doc.ua_stylesheets.insert(DEFAULT_CSS.to_owned(), sheet.clone());
@@ -707,12 +754,30 @@ impl BaseDocument {
     }
 
     pub fn process_style_element(&mut self, target_id: usize) {
-        let css = self.nodes[target_id].text_content();
-        let css = html_escape::decode_html_entities(&css);
+        // Embedded styles normally have one raw text child. Borrow its
+        // bytes for cache lookup, retaining concatenation for split nodes.
+        let joined;
+        let css = match self.nodes[target_id].children.as_slice() {
+            [id] if self.nodes[*id].text_data().is_some() =>
+                self.nodes[*id].text_data().unwrap().content.as_str(),
+            _ => {
+                joined = self.nodes[target_id].text_content();
+                joined.as_str()
+            }
+        };
+        // The scalar entity decoder examines every byte, including long
+        // inline font sources. A sheet without an ampersand needs no decode.
+        let css = if css.as_bytes().contains(&b'&') {
+            html_escape::decode_html_entities(css)
+        } else {
+            std::borrow::Cow::Borrowed(css)
+        };
         // Imports depend on the current document loader. Escaped names
         // may spell @import too. Keep both on the ordinary parsing path.
         let cache = self.print_styles.as_ref().filter(|_| {
-            (512..=160 * 1024).contains(&css.len()) && !css.contains('\\')
+            // Short static strip styles also recur on each page. The
+            // existing entry and byte budgets remain unchanged.
+            (128..=160 * 1024).contains(&css.len()) && !css.contains('\\')
                 && !css.match_indices('@').any(|(i, _)| css.as_bytes().get(i+1..i+7)
                     .is_some_and(|name| name.eq_ignore_ascii_case(b"import")))
         });
@@ -747,8 +812,9 @@ impl BaseDocument {
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        let css = synthesis_style_css(css.as_ref());
         let data = Stylesheet::from_str(
-            css.as_ref(),
+            &css,
             self.url.url_extra_data(),
             origin,
             ServoArc::new(self.guard.wrap(MediaList::empty())),
@@ -769,6 +835,38 @@ impl BaseDocument {
     }
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: usize) {
+        {
+            use style::{font_face::{Source,ComputedFontStyleDescriptor}, stylesheets::{CssRule,StylesheetInDocument}};
+            // Register only document-local, embedded SFNT sources. Never
+            // mutate the renderer's pristine font context or load a URL.
+            use parley::fontique::{Blob, FontInfoOverride};
+            let guard = self.guard.read();
+            for rule in stylesheet.0.rules(&guard).iter() {
+                let CssRule::FontFace(face) = rule else {continue};
+                let face = face.read_with(&guard);
+                let (Some(family),Some(sources)) = (&face.family,&face.sources) else {continue};
+                for source in &sources.0 {
+                    let Source::Url(url) = source else {continue};
+                    let src = url.url.as_str();
+                    if src.len() > 22 * 1024 * 1024 {continue;}
+                    let Some(bytes) = embedded_font_data(src) else {continue};
+                    if bytes.len() > 16 * 1024 * 1024 || self.embedded_font_bytes + bytes.len() > 32 * 1024 * 1024
+                        || !matches!(bytes.get(..4), Some(b"\x00\x01\x00\x00"|b"OTTO"|b"true")) {continue;}
+                    let weight=face.weight.as_ref().map(|range|range.0.compute().value()).unwrap_or(400.);
+                    let style=match face.style.as_ref().map(|style|style.compute()) {
+                        Some(ComputedFontStyleDescriptor::Italic)=>parley::FontStyle::Italic,
+                        Some(ComputedFontStyleDescriptor::Oblique(angle,_))=>parley::FontStyle::Oblique(Some(angle)),
+                        None=>parley::FontStyle::Normal,
+                    };
+                    let len=bytes.len();
+                    let registered = self.font_ctx.lock().unwrap().collection.register_fonts(
+                        Blob::new(Arc::new(bytes)), Some(FontInfoOverride {
+                            family_name: Some(&family.name), weight:Some(parley::FontWeight::new(weight)), style:Some(style), ..Default::default()
+                        }));
+                    if !registered.is_empty() {self.embedded_font_bytes+=len;break;}
+                }
+            }
+        }
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
 
         if let Some(old) = old {
@@ -1340,6 +1438,13 @@ impl BaseDocument {
         self.deferred_construction_nodes.clear();
     }
 
+    /// Preserve the physical content width through Taffy. Do not change
+    /// the viewport used by media queries or the device scale.
+    pub fn set_print_inline_size(&mut self, width: f32) {
+        self.font_ctx.lock().unwrap().collection.web_fallback = true;
+        self.print_inline_size = (width.is_finite() && width > 0.).then_some(width);
+    }
+
     /// Walk the nodes now that they're properly styled and transfer their styles to the taffy style system
     ///
     /// TODO: update taffy to use an associated type instead of slab key
@@ -1348,8 +1453,8 @@ impl BaseDocument {
         let size = self.stylist.device().au_viewport_size();
 
         let available_space = taffy::Size {
-            width: AvailableSpace::Definite(size.width.to_f32_px()),
-            height: AvailableSpace::Definite(size.height.to_f32_px()),
+            width: AvailableSpace::Definite(self.print_inline_size.unwrap_or_else(||size.width.to_f32_px())),
+            height: AvailableSpace::Definite(self.print_block_size.unwrap_or_else(|| size.height.to_f32_px())),
         };
 
         let root_element_id = taffy::NodeId::from(self.root_element().id);
@@ -1357,7 +1462,8 @@ impl BaseDocument {
         // println!("\n\nRESOLVE LAYOUT\n===========\n");
 
         taffy::compute_root_layout(self, root_element_id, available_space);
-        taffy::round_layout(self, root_element_id);
+        let (x,y) = self.print_offset;
+        taffy::round_layout_at(self, root_element_id,x,y);
 
         // println!("\n\n");
         // taffy::print_tree(self, root_node_id)
@@ -1541,4 +1647,72 @@ impl AsMut<BaseDocument> for BaseDocument {
     fn as_mut(&mut self) -> &mut BaseDocument {
         self
     }
+}
+
+// A canonical base64 body can be decoded directly into one allocation.
+// Keep URL-standard decoding for percent escapes, whitespace and fragments.
+fn embedded_font_data(src: &str) -> Option<Vec<u8>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let data = data_url::DataUrl::process(src).ok()?;
+    if let Some((header, encoded)) = src.split_once(',')
+        && header.as_bytes().last_chunk::<7>().is_some_and(|v| v.eq_ignore_ascii_case(b";base64"))
+        && let Ok(bytes) = STANDARD.decode(encoded)
+    {
+        return Some(bytes);
+    }
+    data.decode_to_vec().ok().map(|(bytes, _)| bytes)
+}
+
+// Servo Stylo does not expose Gecko's font-synthesis-style longhand.
+// Carry its inherited switch through the normal cascade. Only rewrite
+// property tokens, including those in supports tests, never strings/URLs.
+pub(crate) fn synthesis_style_css(css: &str) -> std::borrow::Cow<'_,str> {
+    use cssparser::{Parser,ParserInput,Token};
+    const NAME: &str = "font-synthesis-style";
+    if css.len()<NAME.len() || !css.match_indices('-').any(|(i,_)|
+        css.as_bytes().get(i..i+16).is_some_and(|s|s.eq_ignore_ascii_case(b"-synthesis-style"))) {return css.into();}
+    fn walk(p:&mut Parser<'_, '_>, edits:&mut Vec<(usize,usize)>, depth:usize) {
+        if depth>96 {return;}
+        let mut start=true;
+        loop {
+            let a=p.position().byte_index();
+            let Ok(token)=p.next_including_whitespace_and_comments() else {break};
+            match token {
+                Token::WhiteSpace(_) | Token::Comment(_) => continue,
+                Token::Semicolon => {start=true;continue;}
+                Token::Ident(name) if start && name.eq_ignore_ascii_case(NAME) => {
+                    let b = p.position().byte_index();
+                    let save=p.state();
+                    if p.expect_colon().is_ok() && p.expect_ident().is_ok_and(|v|
+                        ["auto","none","inherit","initial","unset","revert","revert-layer"].iter().any(|k|v.eq_ignore_ascii_case(k)))
+                        && matches!(p.next(),Ok(Token::Semicolon|Token::Delim('!')) | Err(_)) {
+                        edits.push((a,b));
+                    }
+                    p.reset(&save);
+                }
+                Token::CurlyBracketBlock | Token::ParenthesisBlock | Token::Function(_) => {
+                    let curly=matches!(token,Token::CurlyBracketBlock);
+                    let _:Result<(),cssparser::ParseError<'_,()>>=p.parse_nested_block(|q| {
+                        walk(q,edits,depth+1); Ok(())
+                    });
+                    start=curly;
+                    continue;
+                }
+                _=>{}
+            }
+            start=false;
+        }
+    }
+    let mut edits=Vec::new();
+    walk(&mut Parser::new(&mut ParserInput::new(css)),&mut edits,0);
+    if edits.is_empty(){return css.into();}
+    let mut out=String::with_capacity(css.len()+edits.len()*12);
+    let mut last=0;
+    for (a,b) in edits {
+        out.push_str(&css[last..a]);
+        out.push_str("--foliwarp-font-synthesis-style");
+        last=b;
+    }
+    out.push_str(&css[last..]);
+    out.into()
 }
