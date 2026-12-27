@@ -121,8 +121,9 @@ fn recoverable_html_errors_stay_quiet_and_render_errors_are_reported() {
         assert!(result.stdout.is_empty());
         let log = String::from_utf8(result.stderr).unwrap();
         assert!(log.contains("markup line 2:"), "{log}");
-        assert!(log.contains("diagnostic limit reached"));
-        assert_eq!(log.lines().count(), 8);
+        assert!(log.contains("1000 occurrences"), "{log}");
+        assert!(log.contains("1000 markup warnings, 0 omitted"), "{log}");
+        assert_eq!(log.lines().count(), 2);
         assert_eq!(fs::read(dir.join(diagnosed)).unwrap(), pdf);
     }
     fs::remove_dir_all(dir).unwrap();

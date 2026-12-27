@@ -27,8 +27,51 @@ fn html5ever_to_blitz_attr(attr: html5ever::Attribute) -> Attribute {
 // the renderer ABI or redirecting a process-wide file descriptor.
 fn diagnostics_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("FOLIWARP_PARSER_DIAGNOSTICS").as_deref()
-        == Some(std::ffi::OsStr::new("1")))
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FOLIWARP_PARSER_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// One bounded collection per parse. Keep a representative line per error
+/// kind, without storing whole tokens or appending to a worker's log queue.
+#[derive(Default)]
+struct Diagnostics {
+    total: u64,
+    groups: Vec<(String, u64, u64)>,
+}
+
+impl Diagnostics {
+    fn record(&mut self, msg: &str, line: u64) {
+        self.total = self.total.saturating_add(1);
+        let text = &msg[..msg.floor_char_boundary(256)];
+        if let Some((_, _, count)) = self.groups.iter_mut().find(|g| g.0 == text) {
+            *count = count.saturating_add(1);
+        } else if self.groups.len() < 8 {
+            self.groups.push((text.to_owned(), line, 1));
+        }
+    }
+
+    fn report(self) {
+        use std::io::Write;
+        if self.total == 0 {
+            return;
+        }
+        let mut err = std::io::stderr().lock();
+        let mut other = self.total;
+        for (msg, line, count) in self.groups {
+            other = other.saturating_sub(count);
+            let _ = writeln!(
+                err,
+                "foliwarp: markup line {line}: {msg:?} ({count} occurrences)"
+            );
+        }
+        let _ = writeln!(
+            err,
+            "foliwarp: {} markup warnings, {other} omitted",
+            self.total
+        );
+    }
 }
 
 #[derive(Copy, Clone, Default, Debug)]
@@ -52,7 +95,7 @@ pub struct DocumentHtmlParser<'m, 'doc> {
     pub quirks_mode: Cell<QuirksMode>,
     pub is_xml: bool,
     line: Cell<u64>,
-    diagnostics_left: Cell<u8>,
+    diagnostics: Option<RefCell<Diagnostics>>,
 }
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
@@ -70,7 +113,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             is_xml: false,
             line: Cell::new(1),
-            diagnostics_left: Cell::new(if diagnostics_enabled() { 8 } else { 0 }),
+            diagnostics: diagnostics_enabled().then(RefCell::default),
         }
     }
 
@@ -152,28 +195,20 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
     where
         Self: 'a;
 
-    fn finish(self) -> Self::Output {}
+    fn finish(self) -> Self::Output {
+        if let Some(diagnostics) = self.diagnostics {
+            diagnostics.into_inner().report();
+        }
+    }
 
     fn set_current_line(&self, line: u64) {
         self.line.set(line);
     }
 
-    // Preserve html5ever recovery. Never buffer messages or fail a render
-    // because the host's diagnostic stream is unavailable.
     fn parse_error(&self, msg: Cow<'static, str>) {
-        use std::io::Write;
-        let left = self.diagnostics_left.get();
-        if left == 0 {
-            return;
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.borrow_mut().record(&msg, self.line.get());
         }
-        self.diagnostics_left.set(left - 1);
-        let text = &msg[..msg.floor_char_boundary(256)];
-        let suffix = if left == 1 { " (diagnostic limit reached)" } else { "" };
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "foliwarp: markup line {}: {text:?}{suffix}",
-            self.line.get()
-        );
     }
 
     fn get_document(&self) -> Self::Handle {

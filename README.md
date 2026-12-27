@@ -79,6 +79,8 @@ The CLI and `from_font_files` can decompress consecutive WOFF2 files concurrentl
 
 To measure both loaders on your machine, run `cargo run --release --locked --example woff_timing -- fonts/*.woff2`. The example checks that decoded bytes and order match and reports median and p95 load time for 100 paired runs.
 
+See [Memory ownership and lifecycle](docs/memory-ownership.md) for renderer lifetimes, cache limits and concurrent use.
+
 ## Writing templates
 
 - Use trusted, self-contained UTF-8 HTML up to 15 MiB, including embedded assets. Render any JavaScript-driven content to static HTML first.
@@ -88,7 +90,7 @@ To measure both loaders on your machine, run `cargo run --release --locked --exa
 
 ### Debug malformed templates
 
-Foliwarp recovers from common markup errors silently. For local debugging, set `FOLIWARP_PARSER_DIAGNOSTICS=1` before starting the CLI or the process hosting the native library. The setting is read once. Each parse writes up to eight warnings to standard error with the parser’s line number. A render may parse more than one fragment. Messages can contain template text, so leave diagnostics disabled when processing sensitive data. Fatal errors still reach the caller in either mode.
+Foliwarp recovers from common markup errors silently. For local debugging, set `FOLIWARP_PARSER_DIAGNOSTICS=1` before starting the CLI or the process hosting the native library. The setting is read once. Each parse groups warnings by their first 256 bytes, writes up to eight examples with line numbers to standard error, and reports total and omitted counts. A render may parse more than one fragment. Messages can contain template text, so leave diagnostics disabled when processing sensitive data. Fatal errors still reach the caller in either mode.
 
 ## What Foliwarp adds to Blitz
 
