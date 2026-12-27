@@ -40,6 +40,20 @@ dotnet build bindings/dotnet/FrameworkSmoke -c Release --source https://api.nuge
 .\bindings\dotnet\FrameworkSmoke\bin\Release\net48\FrameworkSmoke.exe
 ```
 
+## Testing the stream APIs from source
+
+The StreamSmoke project references the wrapper source and supports net48 and net10.0. It checks multi-write output, concurrent calls, reentrant writes, caller ownership, validation, disposal and recovery from write failures. Build the native library first. On Windows x64, run the following from the repository root.
+
+```powershell
+dotnet build bindings/dotnet/StreamSmoke -c Release
+foreach ($tfm in 'net48','net10.0') {
+    $dir = "bindings/dotnet/StreamSmoke/bin/Release/$tfm"
+    Copy-Item target/release/foliwarp_native.dll $dir
+    & "$dir/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
+```
+
 ## .NET 10
 
 To build your own package on macOS, use the following commands. Local packages contain only the native binaries available at pack time. Pass `-p:WindowsNativeDir=/path/to/directory` to include a separately built Windows x64 DLL. Use a fresh local package cache when rebuilding the same preview version.

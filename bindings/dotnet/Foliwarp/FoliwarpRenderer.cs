@@ -85,7 +85,21 @@ public sealed class FoliwarpRenderer : IDisposable
     /// <summary>Render using Paged.js CSS conventions. Scripts do not run.</summary>
     public byte[] RenderPagedJs(string html) => RenderCore(html, true);
 
+    /// <summary>Write the completed PDF synchronously, leaving the stream open and unflushed.</summary>
+    /// <remarks>Rendering finishes before the first write. A write failure can leave partial output.</remarks>
+    public void RenderTo(string html, Stream destination) => WritePdf(html, destination, false);
+
+    /// <summary>Write the PDF using Paged.js CSS conventions. Scripts do not run.</summary>
+    /// <remarks>Like RenderTo, this leaves the stream open and propagates write failures.</remarks>
+    public void RenderPagedJsTo(string html, Stream destination) => WritePdf(html, destination, true);
+
     private byte[] RenderCore(string html, bool pagedJs)
+    {
+        int status = RenderNative(html, pagedJs, out var result);
+        return CopyAndFree(status, result);
+    }
+
+    private int RenderNative(string html, bool pagedJs, out NativeBuffer result)
     {
         if (html is null) throw new ArgumentNullException(nameof(html));
         if (handle.IsClosed) throw new ObjectDisposedException(nameof(FoliwarpRenderer));
@@ -97,12 +111,68 @@ public sealed class FoliwarpRenderer : IDisposable
             throw new ArgumentException("HTML exceeds 15 MiB", nameof(html));
         byte[] input = Allocate(length);
         Utf8.GetBytes(html, 0, html.Length, input, 0);
-        NativeBuffer result;
-        int status = pagedJs
+        return pagedJs
             ? fw_render_paged_js(handle, input, (nuint)input.Length, out result)
             : fw_render(handle, input, (nuint)input.Length, out result);
-        return CopyAndFree(status, result);
     }
+
+    private void WritePdf(string html, Stream destination, bool pagedJs)
+    {
+        if (destination is null) throw new ArgumentNullException(nameof(destination));
+        if (!destination.CanWrite)
+            throw new ArgumentException("The destination must be writable.", nameof(destination));
+
+        int status = RenderNative(html, pagedJs, out var result);
+        try
+        {
+            if (status != 0) throw NativeError(result);
+            WriteBuffer(destination, result.Data, checked((int)result.Length));
+        }
+        finally { fw_buffer_free(result); }
+    }
+
+    // Bound the copy even for streams whose span overload rents an array.
+    private const int ChunkSize = 64 * 1024;
+
+#if NETFRAMEWORK
+    [ThreadStatic] private static byte[]? spare;
+
+    private static void WriteBuffer(Stream destination, IntPtr data, int length)
+    {
+        // Stream.Write can re-enter the renderer. Check out this thread's
+        // scratch array exclusively, and clear document data before reuse.
+        byte[] chunk = spare ?? new byte[ChunkSize];
+        spare = null;
+        try
+        {
+            for (int offset = 0; offset < length;)
+            {
+                int count = Math.Min(ChunkSize, length - offset);
+                Marshal.Copy(IntPtr.Add(data, offset), chunk, 0, count);
+                destination.Write(chunk, 0, count);
+                offset += count;
+            }
+        }
+        finally
+        {
+            Array.Clear(chunk, 0, chunk.Length);
+            spare = chunk;
+        }
+    }
+#else
+    private static unsafe void WriteBuffer(Stream destination, IntPtr data, int length)
+    {
+        // The native buffer is owned by this call until the final synchronous
+        // Write returns or throws. No native memory escapes to the caller.
+        var bytes = new ReadOnlySpan<byte>(data.ToPointer(), length);
+        while (!bytes.IsEmpty)
+        {
+            int count = Math.Min(bytes.Length, ChunkSize);
+            destination.Write(bytes[..count]);
+            bytes = bytes[count..];
+        }
+    }
+#endif
 
     private static byte[] Allocate(int length)
     {
@@ -117,13 +187,21 @@ public sealed class FoliwarpRenderer : IDisposable
     {
         try
         {
-            int length = checked((int)result.Length);
-            byte[] bytes = Allocate(length);
-            if (length > 0) Marshal.Copy(result.Data, bytes, 0, length);
-            if (status != 0) throw new InvalidOperationException(Encoding.UTF8.GetString(bytes));
-            return bytes;
+            if (status != 0) throw NativeError(result);
+            return Copy(result);
         }
         finally { fw_buffer_free(result); }
+    }
+
+    private static InvalidOperationException NativeError(NativeBuffer result) =>
+        new(Encoding.UTF8.GetString(Copy(result)));
+
+    private static byte[] Copy(NativeBuffer result)
+    {
+        int length = checked((int)result.Length);
+        byte[] bytes = Allocate(length);
+        if (length > 0) Marshal.Copy(result.Data, bytes, 0, length);
+        return bytes;
     }
 
     public void Dispose() => handle.Dispose();

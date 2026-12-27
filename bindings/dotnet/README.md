@@ -79,6 +79,28 @@ string html = "<!doctype html><h1>Invoice 42</h1>";
 byte[] pdf = MvcApplication.Pdf.Render(html);
 ```
 
+## Writing directly to a stream
+
+These APIs are available in the source build after preview.3. The published 0.1.1-preview.3 package only has the byte-array methods.
+
+For a classic ASP.NET handler with a shared renderer, set the content type before writing. Use one destination per request.
+
+```csharp
+Response.ContentType = "application/pdf";
+MvcApplication.Pdf.RenderTo(html, Response.OutputStream);
+```
+
+For the paged-media compatibility path, use `RenderPagedJsTo` with the same arguments.
+
+```csharp
+using var file = File.Create("report.pdf");
+renderer.RenderPagedJsTo(html, file);
+```
+
+Both methods render the full document in native memory, then write synchronously in chunks of at most 64 KiB. They leave the destination open, at its new position, without flushing it. A render error writes no bytes. A destination error can leave partial output and propagates to the caller. Discard that partial document.
+
+On .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For ASP.NET Core endpoints that require asynchronous response writes, keep the `Results.File` example above.
+
 ## Console and batch jobs
 
 A `using` block disposes the renderer at the closing brace. Put it **around the whole batch** so every document uses the same loaded fonts. Avoid wrapping a shared server renderer in a per-request `using` block.

@@ -54,3 +54,15 @@ jobs:
           dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ((Get-Item invoice.pdf).Length -lt 100) { throw "Missing PDF output" }
+
+      - name: Check stream writes and failure recovery on both runtimes
+        shell: pwsh
+        run: |
+          dotnet build bindings/dotnet/StreamSmoke -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tfm in 'net48','net10.0') {
+            $dir = "bindings/dotnet/StreamSmoke/bin/Release/$tfm"
+            Copy-Item target/release/foliwarp_native.dll $dir
+            & "$dir/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
