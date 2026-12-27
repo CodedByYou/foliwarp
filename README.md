@@ -123,7 +123,7 @@ Each run timed 7,560 renders. A fresh renderer loads four local font files insid
 
 **Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching.
 
-[Per-document results and methodology](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
+[ASP.NET Core streaming and integration pitfalls](docs/aspnet-core.md) · [Per-document results and methodology](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
 
 ## License and credits
 

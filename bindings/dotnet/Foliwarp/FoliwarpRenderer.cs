@@ -4,6 +4,7 @@ using System.Text;
 #if NETFRAMEWORK
 using System.Runtime.Serialization.Json;
 #else
+using System.Buffers;
 using System.Text.Json;
 #endif
 
@@ -116,12 +117,57 @@ public sealed class FoliwarpRenderer : IDisposable
             : fw_render(handle, input, (nuint)input.Length, out result);
     }
 
-    private void WritePdf(string html, Stream destination, bool pagedJs)
+#if !NETFRAMEWORK
+    /// <summary>Render the complete PDF, then write it asynchronously to the caller's stream.</summary>
+    /// <remarks>Rendering is synchronous. Cancellation can prevent rendering or stop delivery,
+    /// but cannot interrupt the native call. A failed write can leave a partial PDF.
+    /// The caller remains responsible for flushing and closing the destination.</remarks>
+    public Task RenderToAsync(string html, Stream destination, CancellationToken cancellationToken = default)
+        => WritePdfAsync(html, destination, false, cancellationToken);
+
+    /// <summary>Like RenderToAsync, using Paged.js CSS conventions without running scripts.</summary>
+    public Task RenderPagedJsToAsync(string html, Stream destination, CancellationToken cancellationToken = default)
+        => WritePdfAsync(html, destination, true, cancellationToken);
+
+    private async Task WritePdfAsync(string html, Stream destination, bool pagedJs, CancellationToken token)
+    {
+        ValidateDestination(destination);
+        token.ThrowIfCancellationRequested();
+        int status = RenderNative(html, pagedJs, out var result);
+        byte[]? chunk = null;
+        try
+        {
+            if (status != 0) throw NativeError(result);
+            int length = checked((int)result.Length);
+            // An await can switch threads. Keep the rental exclusive until WriteAsync finishes.
+            chunk = ArrayPool<byte>.Shared.Rent(Math.Min(length, ChunkSize));
+            for (int offset = 0; offset < length;)
+            {
+                token.ThrowIfCancellationRequested();
+                int count = Math.Min(length - offset, ChunkSize);
+                Marshal.Copy(IntPtr.Add(result.Data, offset), chunk, 0, count);
+                await destination.WriteAsync(chunk.AsMemory(0, count), token).ConfigureAwait(false);
+                offset += count;
+            }
+        }
+        finally
+        {
+            fw_buffer_free(result);
+            if (chunk is not null) ArrayPool<byte>.Shared.Return(chunk, clearArray: true);
+        }
+    }
+#endif
+
+    private static void ValidateDestination(Stream destination)
     {
         if (destination is null) throw new ArgumentNullException(nameof(destination));
         if (!destination.CanWrite)
             throw new ArgumentException("The destination must be writable.", nameof(destination));
+    }
 
+    private void WritePdf(string html, Stream destination, bool pagedJs)
+    {
+        ValidateDestination(destination);
         int status = RenderNative(html, pagedJs, out var result);
         try
         {

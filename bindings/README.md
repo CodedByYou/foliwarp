@@ -1,6 +1,6 @@
 # Native bindings
 
-The Go and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML and returns a managed copy of the PDF. There is no browser or HTTP server involved.
+The Go and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing the completed PDF to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
 
 Use trusted templates. A native crash can terminate the host. If a fault must be isolated, run the CLI in a separate process.
 
@@ -42,11 +42,11 @@ dotnet build bindings/dotnet/FrameworkSmoke -c Release --source https://api.nuge
 
 ## Testing the stream APIs from source
 
-The StreamSmoke project references the wrapper source and supports net48 and net10.0. It checks multi-write output, concurrent calls, reentrant writes, caller ownership, validation, disposal and recovery from write failures. Build the native library first. On Windows x64, run the following from the repository root.
+The StreamSmoke project references the wrapper source and supports net48, net8.0 and net10.0. It checks multi-write output, concurrent calls, reentrant writes, caller ownership, validation, disposal and recovery from write failures. Build the native library first. On Windows x64, run the following from the repository root.
 
 ```powershell
 dotnet build bindings/dotnet/StreamSmoke -c Release
-foreach ($tfm in 'net48','net10.0') {
+foreach ($tfm in 'net48','net8.0','net10.0') {
     $dir = "bindings/dotnet/StreamSmoke/bin/Release/$tfm"
     Copy-Item target/release/foliwarp_native.dll $dir
     & "$dir/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"

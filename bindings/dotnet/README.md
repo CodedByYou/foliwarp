@@ -99,7 +99,25 @@ renderer.RenderPagedJsTo(html, file);
 
 Both methods render the full document in native memory, then write synchronously in chunks of at most 64 KiB. They leave the destination open, at its new position, without flushing it. A render error writes no bytes. A destination error can leave partial output and propagates to the caller. Discard that partial document.
 
-On .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For ASP.NET Core endpoints that require asynchronous response writes, keep the `Results.File` example above.
+On .NET 8 and .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For asynchronous HTTP delivery, use the following source-build API.
+
+### Async delivery in ASP.NET Core on .NET 8 and .NET 10
+
+The source build adds a .NET 8 target. The published preview.3 package targets .NET 10 and .NET Framework 4.8. With the singleton registration above, replace the invoice endpoint with this handler.
+
+```csharp
+app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
+    HttpResponse response, CancellationToken cancellationToken) =>
+{
+    string html = $"<!doctype html><h1>Invoice {id}</h1>";
+    response.ContentType = "application/pdf";
+    await renderer.RenderToAsync(html, response.Body, cancellationToken);
+});
+```
+
+Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native render is synchronous. Both methods await output in chunks of at most 64 KiB and leave the stream open. Cancellation can prevent a render or stop delivery, but cannot interrupt a native call. An interrupted response may be incomplete.
+
+**Check your response logger.** Capturing a PDF in a growing `MemoryStream` can defeat streaming even if the logger later omits the body. Choose metadata-only logging before writing the response. [More ASP.NET Core integration pitfalls](https://github.com/CodedByYou/foliwarp/blob/main/docs/aspnet-core.md).
 
 ## Console and batch jobs
 

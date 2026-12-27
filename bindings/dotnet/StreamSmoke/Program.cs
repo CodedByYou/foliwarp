@@ -62,6 +62,58 @@ Parallel.For(0, 64, i =>
     }
 });
 
+#if !NETFRAMEWORK
+static async Task ExpectAsync<T>(Func<Task> action) where T : Exception
+{
+    try { await action(); }
+    catch (T) { return; }
+    throw new Exception($"Expected {typeof(T).Name}");
+}
+
+using (var output = new AsyncSink())
+{
+    await renderer.RenderToAsync(large, output);
+    Check(output.Writes > 1 && output.CanWrite && output.Bytes.SequenceEqual(expected));
+}
+using (var untouched = new AsyncSink())
+{
+    await ExpectAsync<OperationCanceledException>(() =>
+        renderer.RenderToAsync(small, untouched, new CancellationToken(true)));
+    await ExpectAsync<InvalidOperationException>(() => renderer.RenderToAsync("", untouched));
+    await ExpectAsync<ArgumentNullException>(() => renderer.RenderToAsync(small, null!));
+    using var readOnly = new MemoryStream(new byte[1], writable: false);
+    await ExpectAsync<ArgumentException>(() => renderer.RenderToAsync(small, readOnly));
+    Check(untouched.Writes == 0);
+}
+using (var cancel = new CancellationTokenSource())
+using (var partial = new AsyncSink { AfterFirst = cancel.Cancel })
+{
+    await ExpectAsync<OperationCanceledException>(() =>
+        renderer.RenderPagedJsToAsync(large, partial, cancel.Token));
+    Check(partial.Writes == 1 && partial.CanWrite);
+}
+using (var interrupted = new AsyncSink { FailOn = 2 })
+{
+    await ExpectAsync<IOException>(() => renderer.RenderToAsync(large, interrupted));
+    Check(interrupted.Writes == 2 && interrupted.CanWrite);
+}
+await Parallel.ForEachAsync(Enumerable.Range(0, 32), new ParallelOptions { MaxDegreeOfParallelism = 8 },
+    async (i, token) =>
+    {
+        string html = small + $"<p>request {i}</p>";
+        using var output = new AsyncSink();
+        await renderer.RenderPagedJsToAsync(html, output, token);
+        Check(output.Bytes.SequenceEqual(renderer.RenderPagedJs(html)));
+    });
+using (var other = new FoliwarpRenderer(args))
+using (var lastAsync = new AsyncSink { AfterFirst = other.Dispose })
+{
+    await other.RenderToAsync(large, lastAsync);
+    Check(lastAsync.Bytes.SequenceEqual(expected));
+    await ExpectAsync<ObjectDisposedException>(() => other.RenderToAsync(small, lastAsync));
+}
+#endif
+
 using (var last = new Sink { OnFirstWrite = renderer.Dispose })
 {
     renderer.RenderTo(large, last);
@@ -102,3 +154,38 @@ sealed class Sink : Stream
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
 }
+
+#if !NETFRAMEWORK
+sealed class AsyncSink : Stream
+{
+    private readonly MemoryStream bytes = new();
+    public Action? AfterFirst;
+    public int FailOn;
+    public int Writes;
+    public byte[] Bytes => bytes.ToArray();
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+    {
+        if (buffer.Length > 65536) throw new InvalidOperationException("Unbounded write");
+        await Task.Yield();
+        token.ThrowIfCancellationRequested();
+        if (++Writes == FailOn) throw new IOException("Simulated write failure");
+        bytes.Write(buffer.Span);
+        if (Writes == 1) AfterFirst?.Invoke();
+    }
+    public override bool CanWrite => bytes.CanWrite;
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override void Flush() => throw new InvalidOperationException("Unexpected flush");
+    public override void Write(byte[] b, int i, int n) => throw new InvalidOperationException("Sync I/O");
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) bytes.Dispose();
+        base.Dispose(disposing);
+    }
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override int Read(byte[] b, int i, int n) => throw new NotSupportedException();
+    public override long Seek(long n, SeekOrigin o) => throw new NotSupportedException();
+    public override void SetLength(long n) => throw new NotSupportedException();
+}
+#endif
