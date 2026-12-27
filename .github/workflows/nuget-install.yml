@@ -1,0 +1,49 @@
+name: Install Foliwarp from NuGet.org
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}\.nuget-test\packages
+      NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}\.nuget-test\http
+      FEED: https://api.nuget.org/v3/index.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Restore with Visual Studio MSBuild and run .NET Framework 4.8 x64
+        shell: pwsh
+        working-directory: bindings/dotnet/FrameworkSmoke
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'Visual Studio MSBuild unavailable' }
+          Write-Host $msbuild
+          # Choose a project SDK supported by Visual Studio 2022.
+          '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' | Set-Content global.json
+          & $msbuild FrameworkSmoke.csproj -restore -p:Configuration=Release "-p:RestoreSources=$env:FEED" -p:RestoreNoCache=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path bin/Release/net48/foliwarp_native.dll)) { throw 'Missing native DLL' }
+          .\bin\Release\net48\FrameworkSmoke.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Restore independently and render an invoice with .NET 10
+        shell: pwsh
+        run: |
+          $env:NUGET_PACKAGES += '-net10'
+          dotnet build bindings/dotnet/Smoke -c Release --source $env:FEED -p:RestoreNoCache=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD/invoice.pdf"),0,5) -ne '%PDF-') {
+            throw 'Expected a PDF'
+          }

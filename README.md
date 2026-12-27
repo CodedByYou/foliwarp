@@ -10,7 +10,13 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Use Foliwarp from C# or Go
 
-The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. The [NuGet preview](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.2) targets .NET Framework 4.8 on Windows x64 and .NET 10 on Windows x64 and Apple silicon. Go callers can link the same native renderer with cgo.
+The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. The [NuGet preview](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) targets .NET Framework 4.8 on Windows x64 and .NET 10 on Windows x64 and Apple silicon. Go callers can link the same native renderer with cgo.
+
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) and install `0.1.1-preview.2`. On Windows, use x64 and PackageReference.
+
+```sh
+dotnet add package Foliwarp --version 0.1.1-preview.2
+```
 
 For servers, [keep one renderer per font set](bindings/README.md#reuse-a-renderer-on-a-server) and dispose it at shutdown. The short example below disposes it after a single PDF.
 

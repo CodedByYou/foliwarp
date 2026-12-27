@@ -17,7 +17,13 @@ This builds the CLI and `libfoliwarp_native.dylib`. Both wrappers check ABI vers
 
 ## .NET Framework 4.8 and .NET 10
 
-Download the `.nupkg` from the [preview release](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.2) to a folder configured as a local NuGet source. Use PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) and install `0.1.1-preview.2`. Use PackageReference.
+
+```sh
+dotnet add package Foliwarp --version 0.1.1-preview.2
+```
+
+You can also add the package reference directly to your project file.
 
 ```xml
 <ItemGroup>
@@ -30,7 +36,7 @@ Windows applications should run as x64. Set Platform target to x64 and disable P
 The [Framework smoke app](dotnet/FrameworkSmoke/Program.cs) exercises concurrent rendering, disposal and the 15 MiB UTF-8 limit. To run it with the release package, use the .NET 10 SDK and .NET Framework 4.8 targeting pack on Windows.
 
 ```powershell
-dotnet build bindings/dotnet/FrameworkSmoke -c Release --source C:\packages
+dotnet build bindings/dotnet/FrameworkSmoke -c Release --source https://api.nuget.org/v3/index.json
 .\bindings\dotnet\FrameworkSmoke\bin\Release\net48\FrameworkSmoke.exe
 ```
 
@@ -48,7 +54,7 @@ dotnet restore bindings/dotnet/Smoke --source "$PWD/target/packages"
 dotnet build bindings/dotnet/Smoke -c Release --no-restore
 ```
 
-To install the package in another .NET 10 project, replace the paths below with the project file and local package directory.
+To install a locally built package in another .NET 10 project, replace the paths below with the project file and local package directory.
 
 ```sh
 dotnet add MyApp.csproj package Foliwarp --version 0.1.1-preview.2 --source /path/to/target/packages
