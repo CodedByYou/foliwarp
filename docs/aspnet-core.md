@@ -65,3 +65,9 @@ See [memory ownership](memory-ownership.md) for the native buffer lifetime and [
 In an isolated ASP.NET Core test, the streaming endpoint allocated less per request and triggered fewer collections, yet its process retained more resident memory under server GC. Changing only the test host to workstation GC reduced that working set. Treat that as a reason to measure both modes on your workload. Foliwarp leaves GC policy to the host.
 
 For a controlled comparison, use separate processes, the same runtime and fonts, and identical shuffled requests. Keep the mix of small and large PDFs fixed. Compare array output and async writes, each with and without response capture. Hash complete responses against known-good output. Record p95 latency, CPU time per PDF, managed allocations per PDF, GC counts and resident memory. A change that improves one metric can make another worse.
+
+## Input buffering experiment
+
+This branch reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
+
+For IIS tests, check the active GC mode inside the worker, use a separate application pool for each run, and repeat the tests in reverse order. Compare the same allocation strategy with both GC modes before adopting a host-wide change. In a short experiment, a reduced allocation rate can simply postpone the first collection.

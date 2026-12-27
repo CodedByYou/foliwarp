@@ -63,6 +63,18 @@ Parallel.For(0, 64, i =>
 });
 
 #if !NETFRAMEWORK
+// The byte count can differ from the character count and the rental capacity.
+// Leave no padding in the markup passed through the native ABI.
+foreach (int size in new[] { 1023, 1024, 1025, 65535, 65536, 65537, 131071, 131072, 131073 })
+{
+    const string start = "<!doctype html><!--";
+    const string end = "--><p>Invoice · فاتورة</p>";
+    string html = start + new string('z', size - Encoding.UTF8.GetByteCount(start + end)) + end;
+    using var sink = new AsyncSink();
+    await renderer.RenderToAsync(html, sink);
+    Check(sink.Bytes.SequenceEqual(renderer.Render(start + end)));
+}
+
 static async Task ExpectAsync<T>(Func<Task> action) where T : Exception
 {
     try { await action(); }

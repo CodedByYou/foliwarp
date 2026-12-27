@@ -110,11 +110,25 @@ public sealed class FoliwarpRenderer : IDisposable
         int length = html.Length > limit ? html.Length : Utf8.GetByteCount(html);
         if (length > limit)
             throw new ArgumentException("HTML exceeds 15 MiB", nameof(html));
-        byte[] input = Allocate(length);
-        Utf8.GetBytes(html, 0, html.Length, input, 0);
+#if !NETFRAMEWORK
+        // Reuse small input buffers without retaining multi-megabyte templates.
+        if (length <= 128 * 1024)
+        {
+            byte[] input = ArrayPool<byte>.Shared.Rent(length);
+            try { return EncodeAndRender(html, input, pagedJs, out result); }
+            finally { ArrayPool<byte>.Shared.Return(input, clearArray: true); }
+        }
+#endif
+        return EncodeAndRender(html, Allocate(length), pagedJs, out result);
+    }
+
+    private int EncodeAndRender(string html, byte[] input, bool pagedJs, out NativeBuffer result)
+    {
+        // The rented capacity can exceed the number of bytes we encoded.
+        int written = Utf8.GetBytes(html, 0, html.Length, input, 0);
         return pagedJs
-            ? fw_render_paged_js(handle, input, (nuint)input.Length, out result)
-            : fw_render(handle, input, (nuint)input.Length, out result);
+            ? fw_render_paged_js(handle, input, (nuint)written, out result)
+            : fw_render(handle, input, (nuint)written, out result);
     }
 
 #if !NETFRAMEWORK
