@@ -1,49 +1,93 @@
 # Foliwarp for .NET
 
-Render self-contained HTML directly to PDF. The renderer runs in your process and uses the same Rust engine as the CLI.
+Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses a native Rust renderer and runs without a browser or a separate PDF service.
+
+**Create one renderer per font set and reuse it across requests.** A renderer loads its fonts when constructed. Concurrent calls to `Render(html)` each return an independent `byte[]`. Dispose the renderer when the application shuts down.
 
 ## Install
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) and install `0.1.1-preview.2`.
+In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
 
-```sh
-dotnet add package Foliwarp --version 0.1.1-preview.2
-```
-
-| Target | Native runtime in the release package |
+| Target | Supported runtime |
 | --- | --- |
+| .NET 10 | Windows x64 or macOS on Apple silicon |
 | .NET Framework 4.8 | Windows x64 |
-| .NET 10 | Windows x64, macOS arm64 |
 
-Use PackageReference. For .NET Framework, set the application platform to x64 and turn off Prefer 32-bit. Make sure the application deploys `foliwarp_native.dll` beside the executable. Windows requires the Microsoft Visual C++ x64 runtime. Local source builds include only the native libraries supplied at pack time.
+On Windows, install the Microsoft Visual C++ x64 runtime and run the application as x64. For .NET Framework, turn off **Prefer 32-bit**, keep `foliwarp_native.dll` in the application output and use a 64-bit IIS application pool.
 
-## Render an invoice
+## .NET 10 with ASP.NET Core
 
-Supply the paths to your own fonts. The example writes a PDF to the current directory.
+Place your fonts in a `Fonts` folder under the content root and include them in deployment. Register a singleton in `Program.cs`. The host disposes it at shutdown. The optional startup render moves first-use work out of the first request.
 
 ```csharp
-using System.IO;
 using Foliwarp;
 
-// Load fonts once for this job.
-using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
+var builder = WebApplication.CreateBuilder(args);
+var fonts = Path.Combine(builder.Environment.ContentRootPath, "Fonts");
+
+// Load fonts once for this application process.
+builder.Services.AddSingleton(_ => new FoliwarpRenderer(
+    Path.Combine(fonts, "Regular.ttf"),
+    Path.Combine(fonts, "Bold.ttf")));
+
+var app = builder.Build();
+
+// Optional warm-up before accepting requests.
+var pdf = app.Services.GetRequiredService<FoliwarpRenderer>();
+_ = pdf.Render("<!doctype html><p>Invoice <b>123</b></p>");
+
+app.MapGet("/invoice/{id:int}", (int id, FoliwarpRenderer renderer) =>
 {
-    string html = "<!doctype html><h1>Invoice 42</h1><p>Paid in full.</p>";
-    File.WriteAllBytes("invoice.pdf", renderer.Render(html));
+    string html = $"<!doctype html><h1>Invoice {id}</h1>";
+    return Results.File(renderer.Render(html), "application/pdf");
+});
+
+app.Run();
+```
+
+## .NET Framework 4.8 with classic ASP.NET
+
+Place your fonts in `App_Data/Fonts`. In `Global.asax.cs`, import `Foliwarp` and `System.Web.Hosting`. Add these members to your application class, merging any existing startup and shutdown handlers.
+
+```csharp
+public static FoliwarpRenderer Pdf { get; private set; }
+
+protected void Application_Start()
+{
+    // Load fonts once per application domain.
+    Pdf = new FoliwarpRenderer(
+        HostingEnvironment.MapPath("~/App_Data/Fonts/Regular.ttf"),
+        HostingEnvironment.MapPath("~/App_Data/Fonts/Bold.ttf"));
+}
+
+protected void Application_End()
+{
+    Pdf?.Dispose();
 }
 ```
 
-## Reuse the renderer on a server
-
-The example above disposes the renderer when the block ends. In a server, create one renderer per font set and share it across concurrent requests. In ASP.NET Core, register it through a singleton factory so the host disposes it at shutdown.
+In a request handler, use the application class name from your project. This example assumes `MvcApplication`.
 
 ```csharp
-// Load fonts once per process when the renderer is first requested.
-builder.Services.AddSingleton(_ => new FoliwarpRenderer("Regular.ttf", "Bold.ttf"));
+string html = "<!doctype html><h1>Invoice 42</h1>";
+byte[] pdf = MvcApplication.Pdf.Render(html);
 ```
 
-In classic ASP.NET, create it in `Application_Start` and dispose it in `Application_End`. See the [full examples for both frameworks](https://github.com/CodedByYou/foliwarp/tree/main/bindings#reuse-a-renderer-on-a-server).
+## Console and batch jobs
 
-Use trusted HTML and local font files. Input is limited to 15 MiB of UTF-8. Each PDF is a managed copy. Dispose the renderer after all requests finish. Use process isolation if a native fault must not affect the host.
+A `using` block disposes the renderer at the closing brace. Put it **around the whole batch** so every document uses the same loaded fonts. Avoid wrapping a shared server renderer in a per-request `using` block.
 
-See [the binding guide](https://github.com/CodedByYou/foliwarp/tree/main/bindings) for installation and verification.
+```csharp
+using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
+{
+    foreach (string path in Directory.EnumerateFiles("Invoices", "*.html"))
+    {
+        byte[] pdf = renderer.Render(File.ReadAllText(path));
+        File.WriteAllBytes(Path.ChangeExtension(path, ".pdf"), pdf);
+    }
+}
+```
+
+This example writes PDFs next to the HTML files and replaces existing PDFs with the same name. HTML including embedded assets is limited to 15 MiB of UTF-8. Supply local font files and use process isolation if a native fault must not affect the host.
+
+[Source and binding guide](https://github.com/CodedByYou/foliwarp/tree/main/bindings)

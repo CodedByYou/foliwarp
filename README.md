@@ -18,17 +18,7 @@ In Visual Studio, right-click the project and choose **Manage NuGet Packages**. 
 dotnet add package Foliwarp --version 0.1.1-preview.2
 ```
 
-For servers, [keep one renderer per font set](bindings/README.md#reuse-a-renderer-on-a-server) and dispose it at shutdown. The short example below disposes it after a single PDF.
-
-```csharp
-using Foliwarp;
-
-// One document. For a batch, load fonts once outside the loop.
-using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
-{
-    byte[] pdf = renderer.Render(html);
-}
-```
+For a server, load fonts once and reuse the renderer across requests. See the complete examples for [ASP.NET Core on .NET 10](bindings/dotnet/README.md#net-10-with-aspnet-core), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs).
 
 [Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#net-10) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
 
