@@ -6,7 +6,17 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 
 **Pixel-perfect parity with Chrome 159 on 91 benchmark pages.** The .NET 10 package on Apple silicon produced PDFs that matched Chrome at 96, 144, 300 and 600 DPI across five rendering configurations. [See the benchmark details](https://github.com/CodedByYou/foliwarp/blob/main/docs/chrome-159.md).
 
-## Install
+## Choose your API
+
+| Use case | Method | Availability |
+| --- | --- | --- |
+| Sign a PDF, save a byte array or supply a known content length | `Render` | Preview.3 and source builds |
+| Write to a file or a classic ASP.NET response | `RenderTo` | Source build, all three targets |
+| Write an ASP.NET Core response | `await RenderToAsync` | Source build, .NET 8 and .NET 10 |
+
+Use [the local package instructions](https://github.com/CodedByYou/foliwarp/blob/main/bindings/README.md#build-a-local-nuget-package) for .NET 8 and stream output. If `Render` already meets your needs, keep it. Use the equivalent `RenderPagedJs`, `RenderPagedJsTo` or `RenderPagedJsToAsync` method for supported Paged.js CSS conventions.
+
+## Install preview.3 from NuGet.org
 
 ```sh
 dotnet add package Foliwarp --version 0.1.1-preview.3
@@ -101,7 +111,7 @@ Both methods render the full document in native memory, then write synchronously
 
 On .NET 8 and .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For asynchronous HTTP delivery, use the following source-build API.
 
-### Async delivery in ASP.NET Core on .NET 8 and .NET 10
+## Async delivery in ASP.NET Core on .NET 8 and .NET 10
 
 The source build adds a .NET 8 target. The published preview.3 package targets .NET 10 and .NET Framework 4.8. With the singleton registration above, replace the invoice endpoint with this handler.
 

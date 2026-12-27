@@ -2,12 +2,16 @@
 
 The source build adds .NET 8 alongside .NET 10 and .NET Framework 4.8. The asynchronous output methods are available on .NET 8 and .NET 10. The published 0.1.1-preview.3 package predates these changes.
 
+[Build the local package](../bindings/README.md#build-a-local-nuget-package) before using this example. If your existing `Render` endpoint meets its latency and memory targets, keep it. Switch to `RenderToAsync` when the client needs a download and you can avoid storing a managed copy of the PDF.
+
 ## Write to the response
 
 Register one renderer per font set. DI owns its lifetime. A request owns its HTML and destination. Deploy the fonts with the app.
 
 ```csharp
 using Foliwarp;
+using Microsoft.AspNetCore.RateLimiting;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 var fonts = Path.Combine(builder.Environment.ContentRootPath, "Fonts");
@@ -15,20 +19,45 @@ builder.Services.AddSingleton(_ => new FoliwarpRenderer(
     Path.Combine(fonts, "Regular.ttf"),
     Path.Combine(fonts, "Bold.ttf")));
 
+// Example limits for a shared web server. Tune them with your own reports.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status503ServiceUnavailable;
+    options.AddConcurrencyLimiter("pdf", limit =>
+    {
+        limit.PermitLimit = 3;
+        limit.QueueLimit = 6;
+        limit.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+    });
+});
+
 var app = builder.Build();
+app.UseRouting();
+app.UseRateLimiter();
 app.MapGet("/invoices/{id:int}.pdf", async (int id, FoliwarpRenderer renderer,
     HttpResponse response, CancellationToken cancellationToken) =>
 {
     string html = $"<!doctype html><h1>Invoice {id}</h1>";
     response.ContentType = "application/pdf";
     await renderer.RenderToAsync(html, response.Body, cancellationToken);
-});
+}).RequireRateLimiting("pdf");
 app.Run();
 ```
 
 For templates using supported Paged.js CSS conventions, call `RenderPagedJsToAsync` instead. Neither path runs JavaScript. Render trusted templates and escape dynamic values.
 
 The native call runs synchronously and produces one complete PDF. The wrapper then awaits each write of up to 64 KiB, with one pooled transfer buffer per active transfer. It clears that buffer on return. The native PDF stays live until delivery finishes or fails. The method leaves the stream open and does not flush it. ASP.NET Core completes the response. Avoid wrapping the call in `Task.Run` or enabling synchronous HTTP writes.
+
+## Choosing a concurrency limit
+
+The sample lets three requests enter the PDF endpoint at a time, queues up to six more and returns HTTP 503 when both are full. These limits apply per application process. Admission happens before building the HTML. Slow downloads also occupy a permit. Set a request timeout that leaves room for queueing and delivery.
+
+| What you see | What to try |
+| --- | --- |
+| Requests rarely queue and p95 meets your goal | Keep the current limit and the shared renderer. |
+| Requests queue while the host has CPU and memory to spare | Increase active requests in small steps. Compare three, six and eight with the same input mix. |
+| Throughput flattens while p95 or other endpoints get worse | Return to the previous limit. Check time spent waiting separately from rendering. |
+| Response capture allocates a full PDF | Log metadata only on PDF routes before raising concurrency. |
 
 ## Common traps
 
@@ -66,8 +95,26 @@ In an isolated ASP.NET Core test, the streaming endpoint allocated less per requ
 
 For a controlled comparison, use separate processes, the same runtime and fonts, and identical shuffled requests. Keep the mix of small and large PDFs fixed. Compare array output and async writes, each with and without response capture. Hash complete responses against known-good output. Record p95 latency, CPU time per PDF, managed allocations per PDF, GC counts and resident memory. A change that improves one metric can make another worse.
 
-## Input buffering experiment
+## IIS and memory after a burst
 
-This branch reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
+Check the whole application. A worker can release temporary buffers and still keep memory for the next request. Fonts, the runtime, native allocator and idle threads all contribute. An idle worker may settle above its cold startup footprint. Disposing the renderer after every request reloads fonts and does not guarantee lower resident memory.
+
+1. Measure a warm baseline after rendering at least one of each report.
+2. Repeat a fixed load, wait for active requests to reach zero, then sample the same worker at 5, 30, 60 and 120 seconds. Record its PID so a recycle cannot masquerade as recovery.
+3. Repeat the cycle. Compare idle working set, private bytes, live managed heap after normal collections, thread count and errors. If the idle baseline keeps rising at constant load, investigate retained objects and native allocations separately.
+
+For a shared IIS host, test workstation GC when resident memory matters. Compare it with the current configuration before deploying. Server GC may be better at higher concurrency. To try workstation GC in a test application, add the following property to the **host** project, republish and start a fresh worker.
+
+```xml
+<PropertyGroup>
+  <ServerGarbageCollection>false</ServerGarbageCollection>
+</PropertyGroup>
+```
+
+Verify the effective setting with `System.Runtime.GCSettings.IsServerGC`. Use `true` in the project for the server GC comparison. The choice applies to all managed code in that process. Foliwarp does not change the host setting.
+
+## Input buffering
+
+The source build reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
 
 For IIS tests, check the active GC mode inside the worker, use a separate application pool for each run, and repeat the tests in reverse order. Compare the same allocation strategy with both GC modes before adopting a host-wide change. In a short experiment, a reduced allocation rate can simply postpone the first collection.

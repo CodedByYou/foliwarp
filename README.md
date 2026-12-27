@@ -12,19 +12,31 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Use Foliwarp from C# or Go
 
-The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. The [NuGet preview](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) targets .NET Framework 4.8 on Windows x64 and .NET 10 on Windows x64 and Apple silicon. Go callers can link the same native renderer with cgo.
+**Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. For C#, choose the build that has the API you need.
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) and install `0.1.1-preview.3`. On Windows, use x64 and PackageReference.
+| Build | Targets | When to use it |
+| --- | --- | --- |
+| [NuGet preview.3](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) | .NET 10 and .NET Framework 4.8 | You need a complete PDF as a byte array. |
+| [Build from source](bindings/README.md#build-a-local-nuget-package) | .NET 8, .NET 10 and .NET Framework 4.8 | You need .NET 8 or direct stream output. Async writes are available on .NET 8 and 10. |
+
+For preview.3, enable **Include prerelease** in Visual Studio or run the following command.
 
 ```sh
 dotnet add package Foliwarp --version 0.1.1-preview.3
 ```
 
-For a server, load fonts once and reuse the renderer across requests. See the complete examples for [ASP.NET Core on .NET 10](bindings/dotnet/README.md#net-10-with-aspnet-core), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs).
+For an ASP.NET Core endpoint using the source build and an injected singleton, write to the response directly.
+
+```csharp
+response.ContentType = "application/pdf";
+await renderer.RenderToAsync(html, response.Body, cancellationToken);
+```
+
+See [ASP.NET Core setup and load testing](docs/aspnet-core.md), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs). The .NET bindings support Windows x64 and Apple silicon. Framework 4.8 requires Windows x64.
 
 **New in preview.3** — Improved print layout, image sizing and font handling. Use `Render(html)` for standard print CSS. For templates that rely on Paged.js conventions, try [`RenderPagedJs(html)`](bindings/dotnet/README.md#paged-media) or pass `--paged-js` before the CLI command. Both paths run without JavaScript.
 
-[Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#net-10) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
+[Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#build-a-local-nuget-package) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
 
 ## Print your first page
 
@@ -90,7 +102,7 @@ See [Memory ownership and lifecycle](docs/memory-ownership.md) for renderer life
 
 ### Debug malformed templates
 
-Foliwarp recovers from common markup errors silently. For local debugging, set `FOLIWARP_PARSER_DIAGNOSTICS=1` before starting the CLI or the process hosting the native library. The setting is read once. Each parse groups warnings by their first 256 bytes, writes up to eight examples with line numbers to standard error, and reports total and omitted counts. A render may parse more than one fragment. Messages can contain template text, so leave diagnostics disabled when processing sensitive data. Fatal errors still reach the caller in either mode.
+The current source build recovers from common markup errors silently. For local debugging, set `FOLIWARP_PARSER_DIAGNOSTICS=1` before starting the CLI or the process hosting the native library. The setting is read once. Each parse groups warnings by their first 256 bytes, writes up to eight examples with line numbers to standard error, and reports total and omitted counts. A render may parse more than one fragment. Messages can contain template text, so leave diagnostics disabled when processing sensitive data. Fatal errors still reach the caller in either mode.
 
 ## What Foliwarp adds to Blitz
 

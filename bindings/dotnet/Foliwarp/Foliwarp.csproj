@@ -5,16 +5,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks Condition="'$(TargetFramework)' != 'net48'">true</AllowUnsafeBlocks>
-    <Version>0.1.1-preview.3</Version>
+    <Version>0.1.1-preview.4.local.1</Version>
     <Authors>CodedByYou</Authors>
     <Description>In-process HTML to PDF rendering with Foliwarp. Preview for Windows x64 and Apple silicon.</Description>
-    <PackageReleaseNotes>Improved print layout, font fallback, embedded font handling and image sizing. RenderPagedJs opts into supported paged-media CSS conventions without running JavaScript.</PackageReleaseNotes>
+    <PackageReleaseNotes>Local build with .NET 8 support, synchronous stream output and asynchronous writes on .NET 8 and 10. Reuse a renderer across requests.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/CodedByYou/foliwarp</RepositoryUrl>
     <PackageProjectUrl>https://github.com/CodedByYou/foliwarp</PackageProjectUrl>
-    <PackageTags>html;pdf;rust;osx-arm64;win-x64;net48</PackageTags>
+    <PackageTags>html;pdf;rust;osx-arm64;win-x64;net48;net8.0;net10.0</PackageTags>
     <DebugType>none</DebugType>
     <NativeDir Condition="'$(NativeDir)' == ''">$(MSBuildThisFileDirectory)../../../target/release</NativeDir>
     <WindowsNativeDir Condition="'$(WindowsNativeDir)' == ''">$(NativeDir)</WindowsNativeDir>
