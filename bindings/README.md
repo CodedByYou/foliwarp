@@ -31,7 +31,7 @@ You can also add the package reference directly to your project file.
 </ItemGroup>
 ```
 
-Windows applications should run as x64. Set Platform target to x64 and disable Prefer 32-bit. The .NET Framework target copies `foliwarp_native.dll` beside the executable. Keep it there during deployment. The .NET 10 package also supports macOS on Apple silicon.
+Windows applications need the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) and an x64 process. On a clean Windows Server installation, missing `MSVCP140.dll` or `VCRUNTIME140.dll` can cause `0x8007007E` even when `foliwarp_native.dll` is present. Set Platform target to x64 and disable Prefer 32-bit. The .NET Framework target copies `foliwarp_native.dll` beside the executable. Keep it there during deployment. The .NET 10 package also supports macOS on Apple silicon.
 
 The [Framework smoke app](dotnet/FrameworkSmoke/Program.cs) exercises concurrent rendering, disposal and the 15 MiB UTF-8 limit. To run it with the release package, use the .NET 10 SDK and .NET Framework 4.8 targeting pack on Windows.
 

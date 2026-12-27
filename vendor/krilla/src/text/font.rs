@@ -159,6 +159,11 @@ impl Font {
         &self.0.font_ref_yoke.get().outline_glyphs
     }
 
+    /// Borrow the program for identity comparisons without touching its Arc count.
+    pub(crate) fn font_bytes(&self) -> &[u8] {
+        self.0.font_data.as_ref()
+    }
+
     pub(crate) fn font_data(&self) -> Data {
         self.0.font_data.clone()
     }

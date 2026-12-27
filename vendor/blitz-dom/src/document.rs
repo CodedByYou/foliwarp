@@ -346,13 +346,23 @@ impl BaseDocument {
 
         let nodes_to_id = HashMap::new();
 
-        // Make sure we turn on stylo features
-        style_config::set_bool("layout.flexbox.enabled", true);
-        style_config::set_bool("layout.grid.enabled", true);
-        style_config::set_bool("layout.legacy_layout", true);
-        style_config::set_bool("layout.unimplemented", true);
-        style_config::set_bool("layout.columns.enabled", true);
-        style_config::set_bool("layout.writing-mode.enabled", true);
+        // Stylo preferences are process-wide. Rewriting all six under the
+        // preferences write lock for every print margin stalls other readers.
+        let enable_layout = || {
+            style_config::set_bool("layout.flexbox.enabled", true);
+            style_config::set_bool("layout.grid.enabled", true);
+            style_config::set_bool("layout.legacy_layout", true);
+            style_config::set_bool("layout.unimplemented", true);
+            style_config::set_bool("layout.columns.enabled", true);
+            style_config::set_bool("layout.writing-mode.enabled", true);
+        };
+        #[cfg(feature = "headless-pdf")]
+        {
+            static LAYOUT_PREFS: std::sync::Once = std::sync::Once::new();
+            LAYOUT_PREFS.call_once(enable_layout);
+        }
+        #[cfg(not(feature = "headless-pdf"))]
+        enable_layout();
 
         let base_url = config
             .base_url

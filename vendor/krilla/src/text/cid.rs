@@ -426,72 +426,127 @@ struct FontProgram {
     source_len: usize,
 }
 
+// Only immutable font programs can cross workers. Each local cache owns
+// its entries. The index holds weak references and cannot pin a font.
+struct CachedSubset {
+    font: Font,
+    ids: Vec<u16>,
+    value: FontProgram,
+}
+
+impl CachedSubset {
+    fn matches(&self, font: &Font, remap: &GlyphRemapper) -> bool {
+        std::ptr::eq(self.font.font_bytes(), font.font_bytes())
+            && self.font.index() == font.index()
+            && self.font.variation_coordinates() == font.variation_coordinates()
+            && self.ids.iter().copied().eq(remap.remapped_gids())
+    }
+}
+
+type Bucket = std::sync::Mutex<Vec<std::sync::Weak<CachedSubset>>>;
+
+fn subset_bucket(font: &Font, remap: &GlyphRemapper) -> &'static Bucket {
+    use std::hash::Hasher;
+    static INDEX: [Bucket; 16] = [const { Bucket::new(Vec::new()) }; 16];
+    let mut key = rustc_hash::FxHasher::default();
+    key.write_usize(font.font_bytes().as_ptr() as usize);
+    for id in remap.remapped_gids() {
+        key.write_u16(id);
+    }
+    // The hash only selects a bucket. Always verify the entire key.
+    &INDEX[Hasher::finish(&key) as usize % INDEX.len()]
+}
+
+fn lookup_subset(
+    bucket: &Bucket,
+    font: &Font,
+    remap: &GlyphRemapper,
+    insert: Option<&Arc<CachedSubset>>,
+) -> Option<Arc<CachedSubset>> {
+    // Never wait on another worker. Subsetting, compression and layout
+    // all run outside this critical section.
+    let mut slots = bucket.try_lock().ok()?;
+    for cached in slots.iter().rev().filter_map(std::sync::Weak::upgrade) {
+        if cached.matches(font, remap) {
+            return Some(cached);
+        }
+    }
+    if let Some(entry) = insert {
+        slots.retain(|w| w.strong_count() != 0);
+        if slots.len() >= 8 {
+            slots.remove(0);
+        }
+        slots.push(Arc::downgrade(entry));
+    }
+    None
+}
+
 #[cfg_attr(feature = "comemo", comemo::memoize)]
 fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<FontProgram> {
-    // Cache immutable font programs only. CID order matters and each
-    // document still constructs its own widths, resources and ToUnicode.
-    type Entry = (Font, Vec<u16>, FontProgram);
     thread_local! {
-        static PROGRAMS: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PROGRAMS: std::cell::RefCell<Vec<Arc<CachedSubset>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    let data = font.font_data();
-    if data.as_ref().len() > 1024 * 1024 || glyph_remapper.remapped_gids().size_hint().0 > 512 {
+    if font.font_bytes().len() > 1024 * 1024 || glyph_remapper.remapped_gids().size_hint().0 > 512 {
         return build_subset(font, glyph_remapper);
     }
-    let found = PROGRAMS.with_borrow(|entries| {
+    if let Some(hit) = PROGRAMS.with_borrow(|entries| {
         entries
             .iter()
             .rev()
-            .find(|(original, ids, _)| {
-                let src = original.font_data();
-                std::ptr::eq(src.as_ref(), data.as_ref())
-                    && original.index() == font.index()
-                    && original.variation_coordinates() == font.variation_coordinates()
-                    && ids.iter().copied().eq(glyph_remapper.remapped_gids())
-            })
-            .map(|entry| entry.2.clone())
-    });
-    if let Some(hit) = found {
+            .find(|e| e.matches(&font, glyph_remapper))
+            .map(|e| e.value.clone())
+    }) {
         return Ok(hit);
     }
-    let value = build_subset(font.clone(), glyph_remapper)?;
-    if value.source_len <= 128 * 1024 && value.deflated.len() <= 128 * 1024 {
-        PROGRAMS.with_borrow_mut(|entries| {
-            // Keep the original six source fonts and byte budget.
-            // Small programs for different glyph orders may share a face.
-            let mut remaining = 6 * 128 * 1024 - value.deflated.len();
-            let mut sources = [std::ptr::null(); 6];
-            sources[0] = data.as_ref().as_ptr();
-            let mut count = 1;
-            let keep = entries
-                .iter()
-                .rev()
-                .take(31)
-                .take_while(|(source, _, program)| {
-                    let ptr = source.font_data().as_ref().as_ptr();
-                    if !sources[..count].contains(&ptr) {
-                        if count == sources.len() {
-                            return false;
-                        }
-                        sources[count] = ptr;
-                        count += 1;
-                    }
-                    if program.deflated.len() > remaining {
+    let bucket = subset_bucket(&font, glyph_remapper);
+    let entry = if let Some(hit) = lookup_subset(bucket, &font, glyph_remapper, None) {
+        hit
+    } else {
+        let value = build_subset(font.clone(), glyph_remapper)?;
+        if value.source_len > 128 * 1024 || value.deflated.len() > 128 * 1024 {
+            return Ok(value);
+        }
+        let new = Arc::new(CachedSubset {
+            font,
+            ids: glyph_remapper.remapped_gids().collect(),
+            value,
+        });
+        // Another worker may have finished the same subset in the meantime.
+        lookup_subset(bucket, &new.font, glyph_remapper, Some(&new)).unwrap_or(new)
+    };
+    let value = entry.value.clone();
+    PROGRAMS.with_borrow_mut(|entries| {
+        // Keep the original six source fonts and byte budget.
+        // Small programs for different glyph orders may share a face.
+        let mut remaining = 6 * 128 * 1024 - value.deflated.len();
+        let mut sources = [std::ptr::null(); 6];
+        sources[0] = entry.font.font_bytes().as_ptr();
+        let mut count = 1;
+        let keep = entries
+            .iter()
+            .rev()
+            .take(31)
+            .take_while(|cached| {
+                let ptr = cached.font.font_bytes().as_ptr();
+                if !sources[..count].contains(&ptr) {
+                    if count == sources.len() {
                         return false;
                     }
-                    remaining -= program.deflated.len();
-                    true
-                })
-                .count();
-            let discard = entries.len() - keep;
-            entries.drain(..discard);
-            entries.push((
-                font,
-                glyph_remapper.remapped_gids().collect(),
-                value.clone(),
-            ));
-        });
-    }
+                    sources[count] = ptr;
+                    count += 1;
+                }
+                if cached.value.deflated.len() > remaining {
+                    return false;
+                }
+                remaining -= cached.value.deflated.len();
+                true
+            })
+            .count();
+        let discard = entries.len() - keep;
+        entries.drain(..discard);
+        entries.push(entry);
+    });
     Ok(value)
 }
 
