@@ -27,16 +27,6 @@ Download the `.nupkg` from the [preview release](https://github.com/CodedByYou/f
 
 Windows applications should run as x64. Set Platform target to x64 and disable Prefer 32-bit. The .NET Framework target copies `foliwarp_native.dll` beside the executable. Keep it there during deployment. The .NET 10 package also supports macOS on Apple silicon.
 
-```csharp
-using Foliwarp;
-
-// Load fonts once and reuse the renderer across requests.
-using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
-{
-    byte[] pdf = renderer.Render(html);
-}
-```
-
 The [Framework smoke app](dotnet/FrameworkSmoke/Program.cs) exercises concurrent rendering, disposal and the 15 MiB UTF-8 limit. To run it with the release package, use the .NET 10 SDK and .NET Framework 4.8 targeting pack on Windows.
 
 ```powershell
@@ -67,12 +57,63 @@ dotnet add MyApp.csproj package Foliwarp --version 0.1.1-preview.2 --source /pat
 ```csharp
 using Foliwarp;
 
-// Load fonts once.
+// One document. For a server, use the singleton example below.
 using var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf");
 byte[] pdf = renderer.Render(html);
 ```
 
 Keep the [renderer](dotnet/Foliwarp/FoliwarpRenderer.cs) alive for all requests using the same font set. Dispose it at shutdown. Calls can run concurrently. Invalid input or rendering errors surface as exceptions.
+
+## Reuse a renderer on a server
+
+Keep one renderer per font set per application process. The constructor reads the fonts. Calls to `Render` can overlap and each returns its own managed PDF. A `using` block disposes the renderer at the end of the block, even if an exception occurs. Putting that block inside a request handler reloads the fonts for every request. Already returned PDF bytes stay valid after disposal.
+
+### ASP.NET Core
+
+Register the renderer through a singleton factory. The host owns the instance and disposes it at shutdown. The factory runs on first use. To move the first render out of the request path, render a small representative document during startup.
+
+```csharp
+using Foliwarp;
+
+var builder = WebApplication.CreateBuilder(args);
+var fonts = Path.Combine(builder.Environment.ContentRootPath, "Fonts");
+
+// Load fonts once per application process.
+builder.Services.AddSingleton(_ => new FoliwarpRenderer(
+    Path.Combine(fonts, "Regular.ttf"),
+    Path.Combine(fonts, "Bold.ttf")));
+
+var app = builder.Build();
+// Optional warm-up before accepting requests.
+var renderer = app.Services.GetRequiredService<FoliwarpRenderer>();
+_ = renderer.Render("<!doctype html><p>Invoice <b>123</b></p>");
+app.Run();
+```
+
+Inject `FoliwarpRenderer` into your controller and call `renderer.Render(html)`. Leave disposal to the host.
+
+### ASP.NET on .NET Framework 4.8
+
+For classic ASP.NET, put these members inside your `Global.asax.cs` application class. Import `Foliwarp` and `System.Web.Hosting`. Merge the bodies into any existing lifecycle handlers.
+
+```csharp
+public static FoliwarpRenderer Pdf { get; private set; }
+
+protected void Application_Start()
+{
+    // Load fonts once per application domain.
+    Pdf = new FoliwarpRenderer(
+        HostingEnvironment.MapPath("~/App_Data/Fonts/Regular.ttf"),
+        HostingEnvironment.MapPath("~/App_Data/Fonts/Bold.ttf"));
+}
+
+protected void Application_End()
+{
+    Pdf?.Dispose();
+}
+```
+
+If your application class is named `MvcApplication`, call `MvcApplication.Pdf.Render(html)` from a request. Each IIS worker or restarted application domain initializes its own renderer. For a console job, put one `using` block around the whole batch.
 
 ## Go
 

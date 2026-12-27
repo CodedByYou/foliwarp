@@ -12,10 +12,12 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. The [NuGet preview](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.2) targets .NET Framework 4.8 on Windows x64 and .NET 10 on Windows x64 and Apple silicon. Go callers can link the same native renderer with cgo.
 
+For servers, [keep one renderer per font set](bindings/README.md#reuse-a-renderer-on-a-server) and dispose it at shutdown. The short example below disposes it after a single PDF.
+
 ```csharp
 using Foliwarp;
 
-// Load fonts once and reuse the renderer across requests.
+// One document. For a batch, load fonts once outside the loop.
 using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
 {
     byte[] pdf = renderer.Render(html);
