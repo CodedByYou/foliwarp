@@ -4637,6 +4637,8 @@ impl<'a> MarginBoxRenderer<'a> {
         // cache lookup would clone and hash every running subtree again.
         let mut edge_defined: BTreeMap<Edge, BTreeMap<MarginBoxPosition, crate::units::Pt>> =
             BTreeMap::new();
+        // Both measurement passes and the final paint pass parse standalone
+        // HTML documents. Give each one a doctype, even for an empty margin.
         // Stage 1a: measure max-content width for top / bottom boxes.
         for (&pos, html) in &resolved_htmls {
             if !pos.edge().is_some_and(|e| e.is_horizontal()) {
@@ -4666,7 +4668,7 @@ impl<'a> MarginBoxRenderer<'a> {
             );
             let size = *self.measure_cache.entry(measure_key).or_insert_with(|| {
                 let measure_html = format!(
-                    "<html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div style=\"display:inline-block\">{}</div></body></html>",
+                    "<!doctype html><html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div style=\"display:inline-block\">{}</div></body></html>",
                     self.margin_css, html
                 );
                 let measure_doc = crate::blitz_adapter::parse_and_layout(
@@ -4702,7 +4704,7 @@ impl<'a> MarginBoxRenderer<'a> {
             );
             let size = *self.height_cache.entry(hc_key).or_insert_with(|| {
                 let measure_html = format!(
-                    "<html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div>{}</div></body></html>",
+                    "<!doctype html><html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div>{}</div></body></html>",
                     self.margin_css, html
                 );
                 let measure_doc = crate::blitz_adapter::parse_and_layout(
@@ -4790,7 +4792,7 @@ impl<'a> MarginBoxRenderer<'a> {
                 // The author sheet is already CSS. Keep the style node
                 // in source order without serializing it into every strip.
                 let render_html = format!(
-                    r#"<html><head><style></style></head><body style="margin:0;padding:0;">{html}</body></html>"#
+                    r#"<!doctype html><html><head><style></style></head><body style="margin:0;padding:0;">{html}</body></html>"#
                 );
                 let mut render_doc = crate::blitz_adapter::layout_margin_document(
                     &render_html,

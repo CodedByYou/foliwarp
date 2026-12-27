@@ -5,7 +5,7 @@ Foliwarp includes modified source from the following projects. Each directory in
 | Project | Use | License |
 | --- | --- | --- |
 | [Fulgur](https://github.com/fulgur-rs/fulgur) | Document assets, rendering and PDF backend | MIT or Apache-2.0 |
-| [Blitz](https://github.com/DioxusLabs/blitz) | DOM and CSS layout integration | MIT or Apache-2.0 |
+| [Blitz](https://github.com/DioxusLabs/blitz) | HTML parsing, DOM and CSS layout integration | MIT or Apache-2.0 |
 | [Taffy](https://github.com/DioxusLabs/taffy) | Box, grid and flex layout | MIT |
 | [Parley and Fontique](https://github.com/linebender/parley) | Text layout and font selection | MIT or Apache-2.0 |
 | [Krilla](https://github.com/LaurenzV/krilla) | PDF encoding and font embedding | MIT or Apache-2.0, see [additional notices](vendor/krilla/NOTICE.md) |

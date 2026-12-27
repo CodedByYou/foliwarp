@@ -86,6 +86,10 @@ To measure both loaders on your machine, run `cargo run --release --locked --exa
 - Supply the fonts used by your design. A different font can change line breaks and pagination. For inline images, use double-quoted sources such as `<img src="data:image/png;base64,…">`.
 - Check your own templates before deploying. This is an early release tested on Apple silicon. CSS support and complex page breaks are still evolving.
 
+### Debug malformed templates
+
+Foliwarp recovers from common markup errors silently. For local debugging, set `FOLIWARP_PARSER_DIAGNOSTICS=1` before starting the CLI or the process hosting the native library. The setting is read once. Each parse writes up to eight warnings to standard error with the parser’s line number. A render may parse more than one fragment. Messages can contain template text, so leave diagnostics disabled when processing sensitive data. Fatal errors still reach the caller in either mode.
+
 ## What Foliwarp adds to Blitz
 
 A fraction of a pixel can push the last word onto another line and send a signature to page two. By the time the PDF writer sees the text, that page break has already happened. That’s why Foliwarp applies Chromium’s print rules throughout the rendering process.

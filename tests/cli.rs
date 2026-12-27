@@ -84,3 +84,73 @@ fn batch_keeps_documents_separate_and_checks_output_names_before_rendering() {
     assert_ne!(first, second);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recoverable_html_errors_stay_quiet_and_render_errors_are_reported() {
+    let dir = temp_dir();
+    let markup = format!("<!doctype html>\n<div>{}</div>", "</bad>".repeat(1000));
+    fs::write(dir.join("source.html"), markup).unwrap();
+    for (paged, name) in [(false, "default.pdf"), (true, "paged.pdf")] {
+        let run = |input: &str, output: &str, diagnostics: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_foliwarp"));
+            if paged {
+                cmd.arg("--paged-js");
+            }
+            cmd.env_remove("FOLIWARP_PARSER_DIAGNOSTICS");
+            if diagnostics {
+                cmd.env("FOLIWARP_PARSER_DIAGNOSTICS", "1");
+            }
+            cmd.current_dir(&dir)
+                .args(["render", input, "-o", output])
+                .output()
+                .unwrap()
+        };
+        let failed = run("missing.html", name, false);
+        assert!(!failed.status.success());
+        assert!(!failed.stderr.is_empty());
+        let rendered = run("source.html", name, false);
+        assert!(rendered.status.success());
+        assert!(rendered.stdout.is_empty());
+        assert!(rendered.stderr.is_empty());
+        let pdf = fs::read(dir.join(name)).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        let diagnosed = format!("debug-{name}");
+        let result = run("source.html", &diagnosed, true);
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(log.contains("markup line 2:"), "{log}");
+        assert!(log.contains("diagnostic limit reached"));
+        assert_eq!(log.lines().count(), 8);
+        assert_eq!(fs::read(dir.join(diagnosed)).unwrap(), pdf);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn generated_page_margins_are_valid_documents() {
+    let dir = temp_dir();
+    let source = r#"<!doctype html><style>
+        @page { margin: 60px; @top-left { content: element(banner) } }
+        header { position: running(banner); height: 12px; background: red }
+        main { height: 20px; background: blue }
+    </style><header></header><main></main>"#;
+    fs::write(dir.join("source.html"), source).unwrap();
+    let render = |name: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_foliwarp"))
+            .env("FOLIWARP_PARSER_DIAGNOSTICS", "1")
+            .current_dir(&dir)
+            .args(["render", "source.html", "-o", name])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+        fs::read(dir.join(name)).unwrap()
+    };
+    let with_margin = render("margin.pdf");
+    fs::write(dir.join("source.html"), source.replace("red", "green")).unwrap();
+    assert_ne!(with_margin, render("green.pdf"));
+    fs::remove_dir_all(dir).unwrap();
+}

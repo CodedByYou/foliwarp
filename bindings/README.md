@@ -74,6 +74,8 @@ Keep the [renderer](dotnet/Foliwarp/FoliwarpRenderer.cs) alive for all requests 
 
 Keep one renderer per font set per application process. The constructor reads the fonts. Calls to `Render` can overlap and each returns its own managed PDF. A `using` block disposes the renderer at the end of the block, even if an exception occurs. Putting that block inside a request handler reloads the fonts for every request. Already returned PDF bytes stay valid after disposal.
 
+For local template debugging, start the host with `FOLIWARP_PARSER_DIAGNOSTICS=1`. The native library reads this process-wide setting once and writes at most eight warnings per parse to standard error. Leave it unset on production servers because warnings can include template text.
+
 ### ASP.NET Core
 
 Register the renderer through a singleton factory. The host owns the instance and disposes it at shutdown. The factory runs on first use. To move the first render out of the request path, render a small representative document during startup.

@@ -27,6 +27,7 @@ lto = "fat"
 strip = "symbols"
 
 [patch.crates-io]
+blitz-html = { path = "vendor/blitz-html" }
 blitz-dom = { path = "vendor/blitz-dom" }
 parley = { path = "vendor/parley" }
 fontique = { path = "vendor/fontique" }

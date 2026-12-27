@@ -8,17 +8,8 @@
 //! pass application concurrently on independent documents. The adapter does
 //! not take any process-wide lock.
 //!
-//! # Stdout hygiene
-//!
-//! `blitz-html` prints `println!("ERROR: {error}")` in its `TreeSink::finish`
-//! implementation for every non-fatal html5ever parse error (unclosed tags,
-//! unexpected tokens, etc.). fulgur does *not* suppress these at the library
-//! level because doing so required manipulating process-wide fd 1, which is
-//! fundamentally racy in multi-threaded contexts. Callers that need clean
-//! stdout (notably `fulgur-cli` when rendering to stdout with `-o -`) must
-//! redirect fd 1 at their own call site where single-threaded execution is
-//! guaranteed. See `docs/plans/2026-04-11-blitz-thread-safety-investigation.md`
-//! for the full investigation and rationale.
+//! The local blitz-html sink reports recoverable errors only when enabled.
+//! Rendering never redirects or takes ownership of the host's stdout.
 
 use blitz_dom::DocumentConfig;
 use blitz_dom::net::Resource;
