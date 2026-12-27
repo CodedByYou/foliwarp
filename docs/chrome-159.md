@@ -22,20 +22,20 @@ Each table reports elapsed milliseconds for a complete document. We ran the two 
 
 **Reused** measures a call after the renderer has loaded its fonts and rendered each document once. **Fresh** adds renderer creation and loading the font files in a running process. Both include returning the PDF bytes. Neither includes process startup, reading the HTML, writing the PDF, disposal or checking the result. Chrome supplied the reference output only.
 
-### .NET 10 · Foliwarp 0.1.1-preview.2
+### .NET 10 · Foliwarp 0.1.1-preview.3
 
-The .NET benchmark used [the package from NuGet.org](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) and called `FoliwarpRenderer.Render(html)`. Every output matched the corresponding PDF from the parity run byte for byte.
+The .NET benchmark used a local build of [the 0.1.1-preview.3 package](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) with the same macOS native library as the release and called `FoliwarpRenderer.Render(html)`. Every output matched the corresponding PDF from the parity run byte for byte.
 
 | Document | Pages | Reused median | Reused p95 | Fresh median | Fresh p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [old-tables](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/old-tables.html) | 20 | 14.852 | 16.369 | 15.226 | 17.101 |
-| [colspans](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/colspans.html) | 10 | 4.322 | 4.842 | 4.624 | 5.228 |
-| [column-edges](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/column-edges.html) | 20 | 9.053 | 10.122 | 9.435 | 10.656 |
-| [ratio-items](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/ratio-items.html) | 13 | 3.017 | 3.353 | 3.316 | 3.766 |
-| [table-spare](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/table-spare.html) | 13 | 2.010 | 2.239 | 2.276 | 2.693 |
-| [empty-ends](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/empty-ends.html) | 4 | 1.435 | 1.601 | 1.715 | 2.063 |
-| [leftovers8](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/leftovers8.html) | 11 | 2.983 | 3.303 | 6.680 | 8.244 |
-| **All documents** | 91 | 3.091 | 15.021 | 4.627 | 15.404 |
+| [old-tables](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/old-tables.html) | 20 | 14.457 | 14.955 | 14.870 | 15.446 |
+| [colspans](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/colspans.html) | 10 | 4.235 | 4.385 | 4.491 | 4.689 |
+| [column-edges](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/column-edges.html) | 20 | 8.834 | 9.128 | 9.183 | 9.589 |
+| [ratio-items](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/ratio-items.html) | 13 | 2.798 | 2.910 | 3.055 | 3.244 |
+| [table-spare](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/table-spare.html) | 13 | 1.937 | 2.030 | 2.176 | 2.310 |
+| [empty-ends](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/empty-ends.html) | 4 | 1.260 | 1.347 | 1.501 | 1.623 |
+| [leftovers8](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/leftovers8.html) | 11 | 2.599 | 2.722 | 6.192 | 6.753 |
+| **All documents** | 91 | 2.801 | 14.517 | 4.491 | 14.939 |
 
 ### Native API · development build
 

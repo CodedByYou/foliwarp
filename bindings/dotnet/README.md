@@ -8,6 +8,10 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 
 ## Install
 
+```sh
+dotnet add package Foliwarp --version 0.1.1-preview.3
+```
+
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
 
 | Target | Supported runtime |
@@ -92,14 +96,24 @@ using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
 
 This example writes PDFs next to the HTML files and replaces existing PDFs with the same name. HTML including embedded assets is limited to 15 MiB of UTF-8. Supply local font files and use process isolation if a native fault must not affect the host.
 
+## Paged media
+
+Use `renderer.Render(html)` for ordinary print CSS, including `@page` rules. Preview.3 improves image sizing, embedded fonts, font fallback and pagination. If your template relies on Paged.js conventions such as `.pagedjs_page` selectors, opt in per document on the same renderer.
+
+```csharp
+byte[] pdf = renderer.RenderPagedJs(html);
+```
+
+This method handles a subset of Paged.js CSS conventions natively. It does not execute JavaScript or Paged.js hooks. Generate any script-dependent content before passing the HTML to Foliwarp.
+
 ## Rendering performance
 
-We timed `FoliwarpRenderer.Render(html)` with NuGet `0.1.1-preview.2` on .NET 10 and macOS on Apple silicon. Each time covers a complete document of 4 to 20 pages.
+We timed `FoliwarpRenderer.Render(html)` with the `0.1.1-preview.3` release candidate on .NET 10 and macOS on Apple silicon. Each time covers a complete document of 4 to 20 pages.
 
 | Renderer lifetime | Renders | Median | p95 |
 | --- | ---: | ---: | ---: |
-| Reused across calls | 5,040 | 3.09 ms | 15.02 ms |
-| Created for each call | 2,520 | 4.63 ms | 15.40 ms |
+| Reused across calls | 5,040 | 2.80 ms | 14.52 ms |
+| Created for each call | 2,520 | 4.49 ms | 14.94 ms |
 
 The second row includes constructing the renderer and loading four local Arial fonts. Both rows include returning the PDF as a byte array. Process startup, disposal and disk output are excluded.
 

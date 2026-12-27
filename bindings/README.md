@@ -17,17 +17,17 @@ This builds the CLI and `libfoliwarp_native.dylib`. Both wrappers check ABI vers
 
 ## .NET Framework 4.8 and .NET 10
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) and install `0.1.1-preview.2`. Use PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) and install `0.1.1-preview.3`. Use PackageReference.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.2
+dotnet add package Foliwarp --version 0.1.1-preview.3
 ```
 
 You can also add the package reference directly to your project file.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Foliwarp" Version="0.1.1-preview.2" />
+  <PackageReference Include="Foliwarp" Version="0.1.1-preview.3" />
 </ItemGroup>
 ```
 
@@ -57,7 +57,7 @@ dotnet build bindings/dotnet/Smoke -c Release --no-restore
 To install a locally built package in another .NET 10 project, replace the paths below with the project file and local package directory.
 
 ```sh
-dotnet add MyApp.csproj package Foliwarp --version 0.1.1-preview.2 --source /path/to/target/packages
+dotnet add MyApp.csproj package Foliwarp --version 0.1.1-preview.3 --source /path/to/target/packages
 ```
 
 ```csharp

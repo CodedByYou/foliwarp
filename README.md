@@ -12,15 +12,17 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Use Foliwarp from C# or Go
 
-The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. The [NuGet preview](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) targets .NET Framework 4.8 on Windows x64 and .NET 10 on Windows x64 and Apple silicon. Go callers can link the same native renderer with cgo.
+The [native bindings preview](bindings/README.md) lets a server call the Rust renderer directly and reuse fonts across requests. The [NuGet preview](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) targets .NET Framework 4.8 on Windows x64 and .NET 10 on Windows x64 and Apple silicon. Go callers can link the same native renderer with cgo.
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.2) and install `0.1.1-preview.2`. On Windows, use x64 and PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.3) and install `0.1.1-preview.3`. On Windows, use x64 and PackageReference.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.2
+dotnet add package Foliwarp --version 0.1.1-preview.3
 ```
 
 For a server, load fonts once and reuse the renderer across requests. See the complete examples for [ASP.NET Core on .NET 10](bindings/dotnet/README.md#net-10-with-aspnet-core), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs).
+
+**New in preview.3** — Improved print layout, image sizing and font handling. Use `Render(html)` for standard print CSS. For templates that rely on Paged.js conventions, try [`RenderPagedJs(html)`](bindings/dotnet/README.md#paged-media) or pass `--paged-js` before the CLI command. Both paths run without JavaScript.
 
 [Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#net-10) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
 
@@ -108,7 +110,7 @@ Milliseconds per complete document, from 4 to 20 pages each. Each row summarizes
 
 | Renderer | Reused median | Reused p95 | Fresh median | Fresh p95 |
 | --- | ---: | ---: | ---: | ---: |
-| .NET 10 · NuGet `0.1.1-preview.2` | 3.09 | 15.02 | 4.63 | 15.40 |
+| .NET 10 · NuGet `0.1.1-preview.3` | 2.80 | 14.52 | 4.49 | 14.94 |
 | Native API · development build | 2.97 | 15.00 | 4.88 | 15.73 |
 
 Each run timed 7,560 renders. A fresh renderer loads four local font files inside a running process. A reused renderer already has the fonts loaded. The timings exclude process startup and file output. Chrome supplied the visual reference only.
