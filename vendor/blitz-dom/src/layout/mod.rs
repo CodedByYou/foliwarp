@@ -688,10 +688,22 @@ impl BaseDocument {
                 + parent.style.border.resolve_or_zero(inputs.parent_size.width,resolve_calc_value).bottom;
             result.size.height = result.size.height.max(l.location.y + l.content_size.height + bottom);
         }
-        if ids.len() < 2 || !self.nodes[ids[0]].flags.intersects(NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT) {
-            return false;
+        let floating = NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT;
+        // Hidden siblings and empty anonymous wrappers generate no margin
+        // boxes. They must not terminate an otherwise contiguous float row.
+        let mut ids = ids;
+        while let Some(&id) = ids.last() {
+            let n = &self.nodes[id];
+            if n.style.display != Display::None && !(n.is_anonymous()
+                && n.unrounded_layout.size.height == 0. && n.unrounded_layout.margin == Rect::zero()) {
+                break;
+            }
+            ids = &ids[..ids.len()-1];
         }
-        if let &[first, text] = ids && self.nodes[text].is_anonymous() && self.nodes[text].flags.is_inline_root() {
+        if ids.len() < 2 { return false; }
+        let leading = self.nodes[ids[0]].flags.intersects(floating);
+        if !leading && !self.nodes[ids[ids.len()-1]].flags.intersects(floating) { return false; }
+        if leading && let &[first, text] = ids && self.nodes[text].is_anonymous() && self.nodes[text].flags.is_inline_root() {
             drop(list);
             return self.wrap_float(id,first,text,inputs,result);
         }
@@ -707,6 +719,23 @@ impl BaseDocument {
         let start = pad.left + edge.left;
         let end = result.size.width - pad.right - edge.right;
         let mut band = pad.top + edge.top;
+        // A trailing sequence of floats starts at the hypothetical next
+        // block position, including the preceding collapsed bottom margin.
+        // The normal-flow prefix keeps its own locations and baseline.
+        let mut flow_end = band;
+        let Some(first) = ids.iter().position(|&c| self.nodes[c].flags.intersects(floating)) else { return false };
+        if first != 0 {
+            if ids[..first].iter().any(|&c| {
+                let n = &self.nodes[c];
+                n.style.position == Position::Absolute || n.style.inset != taffy::Rect::auto()
+                    || n.flags.has_packed_floats() || n.flags.has_sideways_text()
+            }) { return false; }
+            let prev = self.nodes[ids[first-1]].unrounded_layout;
+            if prev.size.height <= 0. || prev.margin.bottom < 0. { return false; }
+            flow_end = prev.location.y + prev.size.height;
+            band = flow_end + prev.margin.bottom;
+        }
+        let ids = &ids[first..];
         let mut bottoms = [band;2];
         let mut active = Vec::<(bool,f32,f32)>::new();
         let mut left = start;
@@ -762,14 +791,14 @@ impl BaseDocument {
         for (child,x,y) in placements {
             self.nodes[child].unrounded_layout.location = taffy::Point {x,y};
         }
-        result.first_baselines.y = None;
+        if first == 0 { result.first_baselines.y = None; }
         result.content_size.height = bottoms[0].max(bottoms[1]);
         // An ordinary body lets floats protrude. Only a new formatting
         // context encloses the float bottoms in its auto block size.
         let encloses = self.nodes[id].primary_styles().is_some_and(|style|
             style.clone_display().inside() == DisplayInside::FlowRoot)
             || self.nodes[id].style.overflow != taffy::Point {x: taffy::Overflow::Visible, y: taffy::Overflow::Visible};
-        result.size.height = if encloses {result.content_size.height} else {pad.top+edge.top};
+        result.size.height = if encloses {result.content_size.height} else {flow_end};
         result.size.height += pad.bottom + edge.bottom;
         result.margins_can_collapse_through = false;
         true

@@ -386,14 +386,53 @@ impl<'a> Surface<'a> {
         self.bd.get_mut().print_scale = Some((paint, format!("{exact:.15}")));
     }
 
+    /// The next shaped span is contiguous with the previous one but uses a different face.
+    pub fn continue_print_span(&mut self) {
+        self.bd.get_mut().continue_pen = true;
+    }
+
+    /// Fractional offset between the page and its rounded viewport.
+    pub fn set_print_inline_origin(&mut self, x: f32) {
+        self.bd.get_mut().print_inline_origin = x;
+    }
+
+    /// Set the unsnapped bounds of the print viewport in CSS pixels.
+    pub fn set_print_viewport(&mut self, width: f32, height: f32, rtl:bool) {
+        self.bd.get_mut().set_print_viewport(width, height, rtl);
+    }
+
     /// Retain the device scale and positive page displacement before flattening.
     pub fn set_print_grid(&mut self, start: f32, local_y: f32, scale: f64, offset: f64) {
         self.bd.get_mut().set_print_grid(start, local_y, scale, offset);
     }
 
+    /// Swap the untransformed CSS origin of a translated subtree.
+    pub fn translated_origin(&mut self, origin: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        self.bd.get_mut().translated_origin(origin)
+    }
+
     /// Replace the page-local origin of a scrollable paint subtree.
     pub fn scroll_origin(&mut self, origin: Option<(f32, f32)>) -> Option<(f32, f32)> {
         self.bd.get_mut().scroll_origin(origin)
+    }
+
+    /// Draw a solid rounded outline using the matching print fill basis.
+    pub fn draw_print_outline(&mut self, path: &Path) {
+        if let Some(stroke) = &self.stroke {
+            self.bd.get_mut().draw_print_outline(&path.0, stroke, self.sc);
+        }
+    }
+
+    /// Local CSS origin for a solid fill inside a translated paint layer.
+    pub fn local_fill_origin(&self) -> Option<(f32,f32)> {
+        self.bd.get().local_paint_basis().map(|b| b.0)
+    }
+
+    /// Emit a solid fill whose path was constructed at local_fill_origin.
+    pub fn draw_local_fill(&mut self, path: &Path) {
+        if let Some(fill) = &self.fill {
+            self.bd.get_mut().draw_local_fill(&path.0, fill, self.sc);
+        }
     }
 
     /// Translation for constructing a list marker in stitched CSS units.

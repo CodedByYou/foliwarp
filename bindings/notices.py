@@ -6,7 +6,7 @@ import sys
 
 metadata = json.loads(subprocess.check_output([
     "cargo", "metadata", "--offline", "--locked", "--format-version", "1",
-    "--filter-platform", "aarch64-apple-darwin",
+    "--filter-platform", sys.argv[2] if len(sys.argv) > 2 else "aarch64-apple-darwin",
 ]))
 seen = set()
 with Path(sys.argv[1]).open("w", encoding="utf-8") as out:

@@ -1,0 +1,37 @@
+name: Windows native renderer
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/windows-x64]
+    paths: ['src/**', 'vendor/**', 'bindings/native/**', 'Cargo.*', '.github/workflows/windows-native.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the x64 library and CLI
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --locked --workspace --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python bindings/notices.py target/Windows-dependencies.txt x86_64-pc-windows-msvc
+      - name: Render an invoice
+        shell: pwsh
+        run: |
+          target/release/foliwarp.exe render examples/invoice.html -o test.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-Item test.pdf).Length -lt 100) { throw "Missing PDF output" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/foliwarp_native.dll
+            target/Windows-dependencies.txt

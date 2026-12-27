@@ -502,10 +502,10 @@ impl GcpmContext {
         self.static_content_mappings
             .extend(other.static_content_mappings);
         self.bookmark_mappings.extend(other.bookmark_mappings);
-        if !other.cleaned_css.is_empty() {
-            if !self.cleaned_css.is_empty() {
-                self.cleaned_css.push('\n');
-            }
+        if self.cleaned_css.is_empty() {
+            self.cleaned_css = other.cleaned_css;
+        } else if !other.cleaned_css.is_empty() {
+            self.cleaned_css.push('\n');
             self.cleaned_css.push_str(&other.cleaned_css);
         }
     }

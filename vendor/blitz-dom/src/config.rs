@@ -12,6 +12,8 @@ use std::sync::Arc;
 pub struct DocumentConfig {
     /// Optional DOM allocation hint. Zero retains incremental growth.
     pub initial_node_capacity: usize,
+    /// Reuse read-only parsed inline styles in an isolated print worker.
+    pub reuse_print_styles: bool,
     /// The initial `Viewport`
     pub viewport: Option<Viewport>,
     /// The base url which relative URLs are resolved against

@@ -919,10 +919,10 @@ impl Engine {
         // Build string-set lookup map
         let string_set_by_node: HashMap<usize, Vec<(String, String)>> = {
             let mut map: HashMap<usize, Vec<(String, String)>> = HashMap::new();
-            for entry in string_set_store.entries() {
+            for entry in string_set_store.into_entries() {
                 map.entry(entry.node_id)
                     .or_default()
-                    .push((entry.name.clone(), entry.value.clone()));
+                    .push((entry.name, entry.value));
             }
             map
         };
@@ -935,15 +935,6 @@ impl Engine {
             }
             map
         };
-
-        // `convert::dom_to_drawables` no longer drains `string_set_by_node`,
-        // but we keep a pre-convert clone for the fragmenter-driven
-        // `collect_string_set_states` call in `render_v2` so the map remains
-        // explicitly readable after convert returns. The clone is small
-        // (one `Vec` per node that declares the property). Counter ops are
-        // not forwarded: margin boxes resolve only `page` / `pages` and
-        // every other counter to 0.
-        let string_set_for_render = string_set_by_node.clone();
 
         let mut convert_ctx = ConvertContext {
             running_store: &running_store,
@@ -971,6 +962,9 @@ impl Engine {
         // `convert_ctx`, then drop it so its `&running_store` borrow ends and
         // `running_store` can be moved into the artifacts.
         let pagination_geometry = std::mem::take(&mut convert_ctx.pagination_geometry);
+        // Conversion leaves the string-set map intact. Transfer ownership
+        // to the page renderer without duplicating all names and values.
+        let string_set_for_render = std::mem::take(&mut convert_ctx.string_set_by_node);
         drop(convert_ctx);
         Ok(LayoutArtifacts {
             drawables,

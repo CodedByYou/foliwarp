@@ -737,11 +737,14 @@ pub struct BlockStyle {
     /// Does the centre of the rule snap past its outer edge?
     pub edge_phase: [bool; 4],
     pub join_open_only: bool,
+    /// The closing horizontal rule alone covers the fragment's last pixel.
+    pub trim_fragment_end: bool,
     /// Uniform collapsed rules split at physical grid intersections.
     pub rule_segments: Option<Box<[[f32; 4]]>>,
     /// Source-less image decoration, independent of CSS borders.
     pub empty_image_frame: bool,
     pub repeat_baseline_delta: f32,
+    pub repeat_close_after: Option<(u32, f32)>,
     /// Padding: top, right, bottom, left
     pub padding: [crate::units::Pt; 4],
     /// Border radii: [top-left, top-right, bottom-right, bottom-left] × [rx, ry]
@@ -1555,6 +1558,42 @@ fn draw_border_line(
     }
 }
 
+/// Construct uniform solid corners directly in the CSS painting basis.
+/// Point-space conic subdivision loses precision on translated and late pages.
+pub(crate) fn css_round_rect(canvas: &Canvas<'_, '_>, style: &BlockStyle,
+    x: f32, y: f32, w: f32, h: f32) -> Option<(krilla::geom::Path, bool)> {
+    let width = style.border_widths[0];
+    let color = style.border_colors[0];
+    if style.border_radii.iter().any(|r| *r != style.border_radii[0])
+        || style.border_widths.iter().any(|v| *v != width)
+        || (width.to_f32() != 0. && (color[3] != 255 || style.border_colors != [color;4]
+            || style.border_styles != [BorderStyleValue::Solid;4])) { return None; }
+    let local = canvas.surface.local_fill_origin();
+    let (dx,dy) = if let Some((ox,oy)) = local { (-ox,-oy) } else { canvas.surface.marker_origin()? };
+    let inset = width.to_f32()/1.5;
+    let (left,top) = (x/0.75+dx+inset,y/0.75+dy+inset);
+    let (right,bottom) = (left+w/0.75-2.*inset,top+h/0.75-2.*inset);
+    let [rx,ry] = style.border_radii[0].map(|v| v.to_f32()/0.75-inset);
+    if rx <= 0. || ry <= 0. || rx*2. > right-left || ry*2. > bottom-top { return None; }
+    let mut pb = krilla::geom::PathBuilder::new();
+    let weight = std::f32::consts::FRAC_1_SQRT_2;
+    let mut error = (1.-weight)/(4.*(1.+weight))*rx.hypot(ry);
+    let mut depth = 0;
+    while error > 96./(300.*16.) && depth < 5 { error *= 0.25; depth += 1; }
+    pb.move_to(left,bottom-ry);
+    for (a,b,c) in [
+        ((left,top+ry),(left,top),(left+rx,top)),
+        ((right-rx,top),(right,top),(right,top+ry)),
+        ((right,bottom-ry),(right,bottom),(right-rx,bottom)),
+        ((left+rx,bottom),(left,bottom),(left,bottom-ry)),
+    ] {
+        pb.line_to(a.0,a.1);
+        crate::render::arc(&mut pb,(0.,0.,1.),a,b,c,weight,depth);
+    }
+    pb.close();
+    Some((pb.finish()?,local.is_some()))
+}
+
 /// A uniform opaque rounded border covers the edge of its background.
 /// Use one centerline for both paths so antialiasing cannot expose a
 /// second fringe of background outside the stroke.
@@ -1637,6 +1676,41 @@ pub(crate) fn draw_block_border(
     w: f32,
     h: f32,
 ) {
+    draw_fragment_border(canvas,style,x,y,w,h,None);
+}
+
+pub(crate) fn collapsed_rect(style:&BlockStyle,side:usize,x:f32,y:f32,w:f32,h:f32,
+    repeated_end:Option<f32>) -> [f32;4] {
+    let [t,r,b,l] = style.edge_delta;
+    // Block-end expansion may use a fractional fragment height
+    // even when the grid was snapped. Snap the shared outer
+    // edge once for both vertical joins and the bottom fill.
+    let bottom = repeated_end.map_or_else(|| ((y+h+b)/0.75).round()*0.75,
+        |end| y + end.floor()*0.75);
+    let (mut x0,mut y0,mut w0,mut h0) = match side {
+        0 => (x+l, y+t, w+r-l+0.75, 0.75),
+        1 => (x+w+r, y+t, 0.75, bottom-(y+t)+0.75),
+        2 => (x+l, bottom, w+r-l+0.75, 0.75),
+        _ => (x+l, y+t, 0.75, bottom-(y+t)+0.75),
+    };
+    if side % 2 == 1 && repeated_end.map_or(style.trim_fragment_end, |end|end.fract()<0.5) {
+        h0 -= 0.75;
+    }
+    let [left,right,top] = style.join_trim;
+    if side % 2 == 0 && (side == 0 || !style.join_open_only) {
+        if left { x0 += 0.75; }
+        if left || right { w0 -= 0.75; }
+    } else if top && side % 2 == 1 {
+        y0 += 0.75;
+        h0 -= 0.75;
+    }
+    [x0,y0,w0,h0]
+}
+
+pub(crate) fn draw_fragment_border(
+    canvas: &mut Canvas<'_, '_>, style: &BlockStyle, x:f32, y:f32, w:f32, h:f32,
+    repeated_end: Option<f32>,
+) {
     if style.empty_image_frame {
         let snap = |v: f32| (v / 0.75 + 0.5).floor() * 0.75;
         let (dx, dy) = style.content_inset();
@@ -1668,7 +1742,7 @@ pub(crate) fn draw_block_border(
         let lines = [(x,y,x+w,y),(x+w,y,x+w,y+h),(x+w,y+h,x,y+h),(x,y+h,x,y)];
         for side in 0..4 {
             let (width,paint) = edges[side];
-            if !paint {continue;}
+            if !paint && !(side == 2 && repeated_end.is_some()) {continue;}
             let (x1,y1,x2,y2) = lines[side];
             let color = &style.border_colors[side];
             // A one-CSS-pixel collapsed edge cannot resolve two relief
@@ -1677,25 +1751,7 @@ pub(crate) fn draw_block_border(
                 BorderStyleValue::Solid | BorderStyleValue::Inset | BorderStyleValue::Outset
                 | BorderStyleValue::Ridge | BorderStyleValue::Groove)
             {
-                let [t,r,b,l] = style.edge_delta;
-                // Block-end expansion may use a fractional fragment height
-                // even when the grid was snapped. Snap the shared outer
-                // edge once for both vertical joins and the bottom fill.
-                let bottom = ((y + h + b) / 0.75).round() * 0.75;
-                let (mut x0,mut y0,mut w0,mut h0) = match side {
-                    0 => (x+l, y+t, w+r-l+0.75, 0.75),
-                    1 => (x+w+r, y+t, 0.75, bottom-(y+t)+0.75),
-                    2 => (x+l, bottom, w+r-l+0.75, 0.75),
-                    _ => (x+l, y+t, 0.75, bottom-(y+t)+0.75),
-                };
-                let [left,right,top] = style.join_trim;
-                if side % 2 == 0 && (side == 0 || !style.join_open_only) {
-                    if left { x0 += 0.75; }
-                    if left || right { w0 -= 0.75; }
-                } else if top && side % 2 == 1 {
-                    y0 += 0.75;
-                    h0 -= 0.75;
-                }
+                let [x0,y0,w0,h0]=collapsed_rect(style,side,x,y,w,h,repeated_end);
                 if w0 <= 0. || h0 <= 0. { continue; }
                 if let Some(path) = build_rect_path(x0,y0,w0,h0) {
                     canvas.surface.set_stroke(None);
@@ -1715,6 +1771,9 @@ pub(crate) fn draw_block_border(
         return;
     }
     let [bt, br, bb, bl] = style.border_widths.map(crate::units::Pt::to_f32);
+    // The sheet origin follows snapping and applies equally to solid
+    // rules and non-uniform edge quads. Collapsed edges handle it above.
+    let x = x + style.edge_delta[3];
     let [st, sr, sb, sl] = style.border_styles;
     if !(bt > 0.0 || br > 0.0 || bb > 0.0 || bl > 0.0) {
         return;
@@ -1729,7 +1788,6 @@ pub(crate) fn draw_block_border(
         && [bt,br,bb,bl].contains(&0.0)
         && style.border_styles.iter().all(|s| matches!(s, BorderStyleValue::Solid | BorderStyleValue::None))
     {
-        let x = x + style.edge_delta[3];
         canvas.surface.set_stroke(None);
         canvas.surface.set_fill(Some(krilla::paint::Fill {
             paint: krilla::color::rgb::Color::new(ct[0],ct[1],ct[2]).into(),
@@ -1819,6 +1877,14 @@ pub(crate) fn draw_block_border(
     let uniform_width = bt == br && br == bb && bb == bl;
     let uniform_style = st == sr && sr == sb && sb == sl;
     if style.has_radius() && uniform_width && uniform_style && st != BorderStyleValue::None {
+        if let Some((path,_)) = css_round_rect(canvas,style,x,y,w,h) {
+            let color = &style.border_colors[0];
+            canvas.surface.set_fill(None);
+            canvas.surface.set_stroke(Some(colored_stroke(color,bt,alpha_to_opacity(color[3]))));
+            canvas.surface.draw_print_outline(&path);
+            canvas.surface.set_stroke(None);
+            return;
+        }
         let inset = bt / 2.0;
         let inset_radii = style.border_radii.map(|[rx, ry]| {
             [

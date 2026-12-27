@@ -56,6 +56,10 @@ impl StringSetStore {
         self.entries.push(entry);
     }
 
+    pub(crate) fn into_entries(self) -> Vec<StringSetEntry> {
+        self.entries
+    }
+
     pub fn entries(&self) -> &[StringSetEntry] {
         &self.entries
     }

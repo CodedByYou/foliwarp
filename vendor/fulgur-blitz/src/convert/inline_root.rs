@@ -692,9 +692,23 @@ pub(super) fn extract_paragraph(
                 width += advance;
                 total += advance;
             }
+            // Alignment already excluded kerning with the hanging space.
+            // Recover the same visible width before ceiling the terminal
+            // span. Otherwise the removed kern also shifts the right edge.
+            total += metrics.hanging_delta;
+            width += metrics.hanging_delta;
             extra += padding(width);
             if metrics.offset > 0.0 {
-                let free = metrics.offset + first_space + total;
+                // Adding the ink width back to the alignment offset in f32
+                // can overshoot an exact 1/64 boundary by one ULP. Recover
+                // the available edge only when it round-trips within the
+                // error of these additions. Keep authored offsets otherwise.
+                let computed = metrics.offset + first_space + total;
+                let available = raw.size.width - raw.padding.left - raw.padding.right
+                    - raw.border.left - raw.border.right;
+                let free = if (computed - available).abs() <= 2. * f32::EPSILON * available.abs() {
+                    available
+                } else { computed };
                 if !rtl_sheet && (2.0 * metrics.offset + total - (raw.size.width - raw.padding.left - raw.padding.right)).abs() < 0.1 {
                     line_dx += unit(metrics.offset - extra * 0.5 + 0.0001) - metrics.offset;
                 } else {
@@ -952,6 +966,62 @@ pub(super) fn extract_paragraph(
                                 blank.x_advance -= close / font_size_parley;
                                 glyphs.insert(0,blank);
                             }
+                        }
+                        // A script boundary can split a neutral space from
+                        // the same-face LTR run it precedes. Preserve the
+                        // font's own advance when the pens actually meet.
+                        if cfg!(feature = "chrome-print") && !run.is_rtl() && link.is_none()
+                            && decoration.line.is_none() && decoration.sides == [0.; 3]
+                            && !decoration.trim_space && !glyphs.is_empty()
+                            && let Some(LineItem::Text(prev)) = items.last()
+                            && let [space] = prev.glyphs.as_slice()
+                            && prev.link.is_none() && prev.decoration.line.is_none()
+                            && prev.decoration.sides == [0.; 3] && !prev.decoration.trim_space
+                            && prev.color == color && prev.font_size == font_size
+                            && prev.font_index == font_index && Arc::ptr_eq(&prev.font_data, &font_arc)
+                            && Arc::ptr_eq(&prev.text, &run_text)
+                            && space.text_range.end == glyphs[0].text_range.start
+                            && run_text.get(space.text_range.clone()) == Some(" ")
+                            && space.x_offset == 0. && space.y_offset == 0.
+                            && (prev.x_offset.to_f32()/0.75 + space.x_advance * font_size_parley - run_x).abs()
+                                <= 2. * f32::EPSILON * run_x.abs()
+                        {
+                            run_x = prev.x_offset.to_f32()/0.75;
+                            let Some(LineItem::Text(mut prev)) = items.pop() else { unreachable!() };
+                            glyphs.insert(0, prev.glyphs.pop().unwrap());
+                        }
+                        // Hanging whitespace on an RTL line is visually
+                        // first. Start the visible pen after that separator
+                        // so the blank cannot shift later f32 pen rounding.
+                        if cfg!(feature = "chrome-print") && run.is_rtl()
+                            && metrics.trailing_whitespace > 0. && glyphs.len() > 1
+                            && link.is_none() && decoration.line.is_none()
+                            && glyphs[0].text_range.end == line.text_range().end
+                            && run_text.get(glyphs[0].text_range.clone()) == Some(" ")
+                            && (glyphs[0].x_advance * font_size_parley - metrics.trailing_whitespace).abs() < 0.001
+                        {
+                            run_x += metrics.trailing_whitespace;
+                            glyphs.remove(0);
+                        }
+                        // A reverse-direction separator may begin another
+                        // script run while still sharing the preceding pen.
+                        if cfg!(feature = "chrome-print") && run.is_rtl() && link.is_none()
+                            && decoration.line.is_none() && decoration.sides == [0.;3]
+                            && !decoration.trim_space && glyphs.first().is_some_and(|g|
+                                run_text.get(g.text_range.clone()) == Some(" "))
+                            && let Some(LineItem::Text(prev)) = items.last_mut()
+                            && prev.link.is_none() && prev.decoration.line.is_none()
+                            && prev.decoration.sides == [0.;3] && !prev.decoration.trim_space
+                            && prev.color == color && prev.font_size == font_size
+                            && prev.font_index == font_index && Arc::ptr_eq(&prev.font_data, &font_arc)
+                            && Arc::ptr_eq(&prev.text, &run_text)
+                            && prev.glyphs.last().is_some_and(|g| g.text_range.start == glyphs[0].text_range.end)
+                            && (prev.x_offset.to_f32()/0.75 + prev.glyphs.iter()
+                                .map(|g|g.x_advance*font_size_parley).sum::<f32>() - run_x).abs()
+                                <= 4. * f32::EPSILON * run_x.abs()
+                        {
+                            prev.glyphs.extend(glyphs);
+                            continue;
                         }
                         let run_x_offset = run_x.as_px().in_pt();
                         items.push(LineItem::Text(ShapedGlyphRun {

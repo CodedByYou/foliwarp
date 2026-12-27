@@ -531,6 +531,26 @@ fn draw_background_color(
     let Some(bg) = &style.background_color else {
         return;
     };
+    // Cell fills snap at their centres, shared rules at the outer edge.
+    // Recover the fractional sheet origin in RTL before emitting the fill.
+    let (x,w) = if style.collapsed_borders.is_some() && !style.has_radius()
+        && (style.edge_delta[3] / 0.75).fract() != 0. {
+        let shift = |i:usize| style.edge_delta[i] + if style.edge_phase[i] { 0.75 } else { 0. };
+        (x + shift(3), w + shift(1) - shift(3))
+    } else { (x,w) };
+    if style.has_radius() && let Some((path, local)) =
+        crate::draw_primitives::css_round_rect(canvas, style, x, y, w, h)
+    {
+        canvas.surface.set_fill(Some(krilla::paint::Fill {
+            paint: krilla::color::rgb::Color::new(bg[0],bg[1],bg[2]).into(),
+            opacity: krilla::num::NormalizedF32::new(bg[3] as f32 / 255.).unwrap(),
+            rule: Default::default(),
+        }));
+        canvas.surface.set_stroke(None);
+        if local { canvas.surface.draw_local_fill(&path); }
+        else { canvas.surface.draw_print_marker(&path); }
+        return;
+    }
     let path = if style.has_radius() {
         crate::draw_primitives::rounded_border_path(style, x, y, w, h).or_else(||
             crate::draw_primitives::build_rounded_rect_path(

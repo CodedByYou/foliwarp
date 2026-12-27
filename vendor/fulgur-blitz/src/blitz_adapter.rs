@@ -465,6 +465,7 @@ fn parse_inner(
     let config = DocumentConfig {
         // Mixed inline/block siblings create additional anonymous nodes.
         // Keep the same hard cap and allow growth if the hint is low.
+        reuse_print_styles: true,
         initial_node_capacity: (tags + tags / 3 + 16).min(8192),
         viewport: Some(viewport),
         font_ctx,
@@ -824,6 +825,44 @@ pub(crate) fn relayout_position_fixed_present(doc: &mut HtmlDocument, viewport_w
     (true, columns)
 }
 
+// Only memoize pure syntax. Resource loading, node matching, computed
+// styles and page state must run again in the requesting document.
+// Each parser retains up to eight small sources per rendering thread.
+#[derive(Default)]
+struct PrintSyntax<T, const LIMIT: usize = 16384> {
+    entries: std::collections::VecDeque<(Box<str>, T)>,
+}
+
+impl<T: Clone, const LIMIT: usize> PrintSyntax<T, LIMIT> {
+    fn parse(&mut self, css: &str, parse: fn(&str) -> T) -> T {
+        if !(512..=LIMIT).contains(&css.len()) {
+            return parse(css);
+        }
+        if let Some(i) = self.entries.iter().position(|(key, _)| key.as_ref() == css) {
+            let entry = self.entries.remove(i).unwrap();
+            let result = entry.1.clone();
+            self.entries.push_front(entry);
+            return result;
+        }
+        let result = parse(css);
+        // Keep the same source-byte budget even for combined stylesheets.
+        while self.entries.len() >= 8
+            || css.len() + self.entries.iter().map(|e| e.0.len()).sum::<usize>() > 128 * 1024
+        {
+            self.entries.pop_back();
+        }
+        self.entries.push_front((css.into(), result.clone()));
+        result
+    }
+}
+
+thread_local! {
+    static INLINE_PARSER: std::cell::RefCell<PrintSyntax<crate::gcpm::GcpmContext>> =
+        std::cell::RefCell::new(PrintSyntax::default());
+    static COLUMN_PARSER: std::cell::RefCell<PrintSyntax<std::rc::Rc<[crate::column_css::StyleRule]>, 65536>> =
+        std::cell::RefCell::new(PrintSyntax::default());
+}
+
 /// Walk the DOM for inline `<style>` elements and fold every stylesheet's
 /// GCPM context into one. This is the inline-HTML counterpart of the
 /// link-loaded context returned by [`parse_html_with_local_resources`].
@@ -845,6 +884,18 @@ pub fn extract_gcpm_from_inline_styles(doc: &HtmlDocument) -> crate::gcpm::GcpmC
     out
 }
 
+fn style_text<'a>(doc: &'a HtmlDocument, children: &[usize]) -> std::borrow::Cow<'a, str> {
+    let mut text = children.iter().filter_map(|&id| match &doc.get_node(id)?.data {
+        blitz_dom::node::NodeData::Text(t) => Some(t.content.as_str()),
+        _ => None,
+    });
+    let mut css = std::borrow::Cow::Borrowed(text.next().unwrap_or_default());
+    for part in text {
+        css.to_mut().push_str(part);
+    }
+    css
+}
+
 fn walk_for_inline_styles(
     doc: &HtmlDocument,
     node_id: usize,
@@ -860,16 +911,9 @@ fn walk_for_inline_styles(
     if let Some(el) = node.element_data()
         && el.name.local.as_ref() == "style"
     {
-        let mut css = String::new();
-        for &child_id in &node.children {
-            if let Some(child) = doc.get_node(child_id)
-                && let blitz_dom::node::NodeData::Text(t) = &child.data
-            {
-                css.push_str(&t.content);
-            }
-        }
+        let css = style_text(doc, &node.children);
         if !css.is_empty() {
-            let ctx = crate::gcpm::parser::parse_gcpm(&css);
+            let ctx = INLINE_PARSER.with_borrow_mut(|p| p.parse(&css, crate::gcpm::parser::parse_gcpm));
             out.extend_from(ctx);
         }
         // `<style>` element children are text nodes only — no need to
@@ -916,14 +960,7 @@ fn walk_for_inline_styles_by_node(
     if let Some(el) = node.element_data()
         && el.name.local.as_ref() == "style"
     {
-        let mut css = String::new();
-        for &child_id in &node.children {
-            if let Some(child) = doc.get_node(child_id)
-                && let blitz_dom::node::NodeData::Text(t) = &child.data
-            {
-                css.push_str(&t.content);
-            }
-        }
+        let css = style_text(doc, &node.children);
         if !css.is_empty() {
             out.insert(node_id, parse_gcpm_with_style_imports(&css, base_path));
         }
@@ -972,15 +1009,8 @@ fn walk_for_style_import_presence(doc: &HtmlDocument, node_id: usize, depth: usi
     if let Some(el) = node.element_data()
         && el.name.local.as_ref() == "style"
     {
-        let mut css = String::new();
-        for &child_id in &node.children {
-            if let Some(child) = doc.get_node(child_id)
-                && let blitz_dom::node::NodeData::Text(t) = &child.data
-            {
-                css.push_str(&t.content);
-            }
-        }
-        return !crate::gcpm::parser::extract_top_level_import_hrefs(&css).is_empty();
+        let css = style_text(doc, &node.children);
+        return css.contains('@') && !crate::gcpm::parser::extract_top_level_import_hrefs(&css).is_empty();
     }
     node.children
         .iter()
@@ -1520,7 +1550,7 @@ pub(crate) fn extract_column_style_table(
     // 2. Parse the aggregate as a stylesheet. `parse_stylesheet` silently
     //    drops malformed rules / unsupported selectors — matches the
     //    project-wide "no panic on bad CSS" invariant.
-    let rules = crate::column_css::parse_stylesheet(&css);
+    let rules = COLUMN_PARSER.with_borrow_mut(|p| p.parse(&css, |s| crate::column_css::parse_stylesheet(s).into()));
 
     // 3. Build the side-table (cascade: stylesheets folded in source order,
     //    inline `style` attributes applied last, per-node).

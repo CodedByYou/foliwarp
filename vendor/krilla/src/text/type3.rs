@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::hash::Hash;
 use std::ops::DerefMut;
 
@@ -50,8 +49,9 @@ pub(crate) struct Type3Font {
     glyphs: Vec<ColoredGlyph>,
     widths: Vec<f32>,
     cmap_entries: FxHashMap<Gid, (String, Option<Location>)>,
-    glyph_set: HashSet<ColoredGlyph>,
+    glyph_codes: FxHashMap<ColoredGlyph, Gid>,
     index: usize,
+    strike: u32,
 }
 
 impl Type3Font {
@@ -61,12 +61,17 @@ impl Type3Font {
             glyphs: Vec::new(),
             cmap_entries: FxHashMap::default(),
             widths: Vec::new(),
-            glyph_set: HashSet::new(),
+            glyph_codes: FxHashMap::default(),
             index,
+            strike: 0,
         }
     }
 
     // Unlike CID fonts, the units per em of type 3 fonts does not have to be 1000.
+    pub(crate) fn print_widths(&self) -> &[f32] {
+        &self.widths
+    }
+
     pub(crate) fn unit_per_em(&self) -> f32 {
         self.font.units_per_em()
     }
@@ -81,15 +86,12 @@ impl Type3Font {
 
     #[inline]
     pub(crate) fn covers(&self, glyph: &ColoredGlyph) -> bool {
-        self.glyph_set.contains(glyph)
+        self.glyph_codes.contains_key(glyph)
     }
 
     #[inline]
     pub(crate) fn get_gid(&self, glyph: &ColoredGlyph) -> Option<u8> {
-        self.glyphs
-            .iter()
-            .position(|g| g == glyph)
-            .and_then(|n| u8::try_from(n).ok())
+        self.glyph_codes.get(glyph).copied()
     }
 
     #[inline]
@@ -99,7 +101,7 @@ impl Type3Font {
         } else {
             assert!(self.glyphs.len() < 256);
 
-            self.glyph_set.insert(glyph);
+            self.glyph_codes.insert(glyph, self.glyphs.len() as Gid);
             self.glyphs.push(glyph);
             self.widths
                 .push(self.font.advance_width(glyph.glyph_id).unwrap_or(0.0));
@@ -127,7 +129,8 @@ impl Type3Font {
         FontIdentifier::Type3(Type3Identifier(self.font.clone(), self.index))
     }
 
-    pub(crate) fn serialize(&self, sc: &mut SerializeContext, root_ref: Ref) -> Chunk {
+    pub(crate) fn serialize(&self, sc: &mut SerializeContext, root_ref: Ref,
+        shared: &mut FxHashMap<GlyphId, (Ref, Option<Rect>)>) -> Chunk {
         let mut chunk = Chunk::new();
 
         let mut rd_builder = ResourceDictionaryBuilder::new();
@@ -139,6 +142,12 @@ impl Type3Font {
             .enumerate()
             .map(|(index, glyph)| {
                 if super::print_outlines(&self.font) {
+                    // Each strike has its own bounding box, but the uncoloured
+                    // CharProc for a given face and source glyph is size-independent.
+                    if let Some(&(stream_ref,bounds)) = shared.get(&glyph.glyph_id) {
+                        if let Some(bounds) = bounds { font_bbox.expand(&bounds); }
+                        return stream_ref;
+                    }
                     let (data, bounds) = shape_program(&self.font, glyph.glyph_id, self.widths[index]);
                     if let Some(bounds) = bounds {
                         font_bbox.expand(&bounds);
@@ -146,6 +155,7 @@ impl Type3Font {
                     let encoded = FilterStreamBuilder::new_from_deflated(&data)
                         .finish(&sc.serialize_settings());
                     let stream_ref = sc.new_ref();
+                    shared.insert(glyph.glyph_id, (stream_ref,bounds));
                     let mut stream = chunk.stream(stream_ref, encoded.encoded_data());
                     encoded.write_filters(stream.deref_mut());
                     return stream_ref;
@@ -242,8 +252,8 @@ impl Type3Font {
         let descender = font_bbox.top();
 
         let mut gids = self
-            .glyph_set
-            .iter()
+            .glyph_codes
+            .keys()
             .map(|g| g.glyph_id)
             .collect::<Vec<_>>();
         gids.sort();
@@ -329,7 +339,9 @@ impl Type3Font {
         let em = 1.0 / self.font.units_per_em();
         if super::print_outlines(&self.font) && cfg!(feature = "chrome-print") {
             use crate::content::Decimal;
-            let scale = if super::variable_outline(&self.font) {
+            // Explicit CSS positions already preserve the serialized page
+            // scale. Only the legacy point-based TJ path needs compensation.
+            let scale = if super::positioned_outline(&self.font) {
                 crate::content::decimal_f32(em)
             } else {
                 // PDF readers compose decimal operands in double precision. The
@@ -402,6 +414,7 @@ pub(crate) type Type3ID = usize;
 pub(crate) struct Type3FontMapper {
     font: Font,
     fonts: Vec<Type3Font>,
+    pub(super) strike: u32,
 }
 
 impl Type3FontMapper {
@@ -409,6 +422,7 @@ impl Type3FontMapper {
         Self {
             font,
             fonts: Vec::new(),
+            strike: 0,
         }
     }
 }
@@ -419,17 +433,16 @@ impl Type3FontMapper {
     pub(crate) fn id_from_glyph(&self, glyph: &ColoredGlyph) -> Option<FontIdentifier> {
         self.fonts
             .iter()
-            .position(|f| f.covers(glyph))
+            .position(|f| f.strike == self.strike && f.covers(glyph))
             .map(|p| self.fonts[p].identifier())
     }
 
     /// Given a font identifier, return the corresponding Type3 font if it is part of
     /// that type 3 font mapper.
     pub(crate) fn font_from_id(&self, identifier: FontIdentifier) -> Option<&Type3Font> {
-        let pos = self
-            .fonts
-            .iter()
-            .position(|f| f.identifier() == identifier)?;
+        // Mapper indices are append-only and local to a face.
+        let FontIdentifier::Type3(Type3Identifier(face,pos)) = identifier else { return None };
+        if self.font != face { return None; }
         self.fonts.get(pos)
     }
 
@@ -437,10 +450,9 @@ impl Type3FontMapper {
         &mut self,
         identifier: FontIdentifier,
     ) -> Option<&mut Type3Font> {
-        let pos = self
-            .fonts
-            .iter()
-            .position(|f| f.identifier() == identifier)?;
+        // Mapper indices are append-only and local to a face.
+        let FontIdentifier::Type3(Type3Identifier(face,pos)) = identifier else { return None };
+        if self.font != face { return None; }
         self.fonts.get_mut(pos)
     }
 
@@ -462,6 +474,22 @@ impl Type3FontMapper {
                 .get_gid(&glyph)
                 .unwrap();
             return (id, gid);
+        }
+
+        // Skia assigns Type 3 outline subsets by source glyph range.
+        // Keep local codes dense while computing bounds over the same glyphs.
+        if cfg!(feature = "chrome-print") && super::print_outlines(&self.font) {
+            let bucket = |g: &ColoredGlyph| g.glyph_id.to_u32().saturating_sub(1) / 255;
+            if let Some(font) = self.fonts.iter_mut().find(|f| f.strike == self.strike && !f.is_full()
+                && f.glyphs.first().is_some_and(|first| bucket(first) == bucket(&glyph))) {
+                return (font.identifier(), font.add_glyph(glyph));
+            }
+            let mut font = Type3Font::new(self.font.clone(), self.fonts.len());
+            font.strike = self.strike;
+            let id = font.identifier();
+            let gid = font.add_glyph(glyph);
+            self.fonts.push(font);
+            return (id,gid);
         }
 
         if let Some(last_font) = self.fonts.last_mut() {
@@ -530,6 +558,34 @@ mod tests {
 // Each d1 program contains only an uncoloured font outline. Colour, position,
 // text mapping and document object IDs are assigned by the current PDF.
 type Program = (std::sync::Arc<[u8]>, Option<Rect>);
+// The static shaper face rounds contours to whole design units.
+// Draw the same glyph ID from the original variable face at print weight.
+fn print_face(font: &Font) -> Option<Font> {
+    use skrifa::raw::TableProvider;
+    let reference = font.font_ref();
+    let meta = reference.table_data(skrifa::Tag::new(b"Fsrc"))?;
+    let id = meta.read_at::<u16>(0).ok()?;
+    if id == 0 { return None; }
+    // Only use paired source files when explicitly configured for this process.
+    // The prepared face IDs are local to one immutable set of source files.
+    static SOURCES: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let source_dir = SOURCES.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("FOLIWARP_FONT_SOURCE_DIR")?);
+        dir.is_absolute().then_some(dir)
+    }).as_deref()?;
+    let weight = reference.os2().ok()?.us_weight_class();
+    thread_local! {
+        static FACES: std::cell::RefCell<FxHashMap<(u16,u16), Font>> = std::cell::RefCell::new(FxHashMap::default());
+    }
+    FACES.with_borrow_mut(|fonts| {
+        if let Some(face) = fonts.get(&(id,weight)) { return Some(face.clone()); }
+        let data = std::fs::read(source_dir.join(format!("{id}.ttf"))).ok()?.into();
+        let face = Font::new_variable(data, 0, &[(super::font::Tag::new(b"wght"), weight as f32)])?;
+        fonts.insert((id,weight), face.clone());
+        Some(face)
+    })
+}
+
 fn shape_program(font: &Font, glyph: GlyphId, width: f32) -> Program {
     type Key = (usize, u32, u32);
     thread_local! {
@@ -544,7 +600,7 @@ fn shape_program(font: &Font, glyph: GlyphId, width: f32) -> Program {
         }
         let mut content = Content::new();
         let mut bounds = None;
-        if let Some(path) = glyph_path(font.clone(), glyph) {
+        if let Some(path) = glyph_path(print_face(font).unwrap_or_else(|| font.clone()), glyph) {
             let b = path.bounds();
             let synthetic = font.font_ref().table_data(skrifa::Tag::new(b"Fsrc"))
                 .is_some_and(|v| v.read_at::<u16>(0).ok() == Some(0));
@@ -557,7 +613,7 @@ fn shape_program(font: &Font, glyph: GlyphId, width: f32) -> Program {
                     ..Default::default()
                 };
                 path.clone().transform(flip)
-                    .and_then(|p| p.stroke(&stroke, 1.0))
+                    .and_then(|p| p.stroke_glyph(&stroke, 1.0))
                     .and_then(|p| p.transform(flip))
             } else { None };
             let (mut l,mut t,mut r,mut b) = (b.left(),b.top(),b.right(),b.bottom());
@@ -568,12 +624,15 @@ fn shape_program(font: &Font, glyph: GlyphId, width: f32) -> Program {
                 r = r.max(e.right());
                 b = b.max(e.bottom());
             }
+            if cfg!(feature = "chrome-print") {
+                (l,t,r,b) = (l.floor(), t.floor(), r.ceil(), b.ceil());
+            }
             content.start_shape_glyph(width,l,t,r,b);
             bounds = Rect::from_ltrb(l,t,r,b);
             if let Some(edge) = &edge {
-                crate::content::append_path(&mut content, edge.segments());
+                crate::content::emit_path::<true>(&mut content, edge.segments());
             }
-            crate::content::append_path(&mut content, path.segments());
+            crate::content::emit_path::<true>(&mut content, path.segments());
             content.fill_nonzero();
         } else {
             content.start_shape_glyph(width,0.0,0.0,0.0,0.0);

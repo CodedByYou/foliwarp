@@ -635,7 +635,12 @@ fn draw_solid_text_lines(canvas: &mut Canvas<'_, '_>, run: &ShapedGlyphRun, x: f
             if run.text[last.text_range.end..].starts_with(' ')
                 && let Some(font) = &font && let Some(space) = font.charmap().map(' ')
                 && let Some(w) = font.glyph_metrics(Size::new(em),LocationRef::default()).advance_width(space)
-            { end += w*PT; }
+            {
+                // The following space belongs to this decoration. Resolve
+                // the combined advance once on the same layout grid as
+                // an unbroken run, before converting it to points.
+                end = x + ((width/PT - extra + w)*64.).ceil() * (PT/64.);
+            }
         }
     }
     let rect = |canvas: &mut Canvas<'_, '_>, left:f32, right:f32, top:f32| {
@@ -1035,7 +1040,7 @@ pub fn draw_shaped_lines(
         let line_top_abs = y + line_top;
         let baseline_y = y + line.baseline;
 
-        for item in &line.items {
+        for (idx, item) in line.items.iter().enumerate() {
             match item {
                 LineItem::Text(run) => {
                     if let Some(tracker) = run_region.as_mut() {
@@ -1082,6 +1087,18 @@ pub fn draw_shaped_lines(
                         origin,
                         baseline_y.to_f32(),
                     );
+                    // A single style and contiguous cluster ranges identify a
+                    // fallback, not a new span. Krilla also checks continuity
+                    // of the baseline, transform and fractional pen.
+                    if idx > 0 && let LineItem::Text(prev) = &line.items[idx-1]
+                        && !Arc::ptr_eq(&prev.font_data, &run.font_data)
+                        && Arc::ptr_eq(&prev.text, &run.text)
+                        && prev.color == run.color && prev.font_size == run.font_size
+                        && link_span_ptr(prev.link.as_ref()) == link_span_ptr(run.link.as_ref())
+                        && prev.glyphs.last().is_some_and(|g| g.text_range.end == run.glyphs[0].text_range.start)
+                    {
+                        canvas.surface.continue_print_span();
+                    }
                     canvas.surface.draw_glyphs(
                         start,
                         &run.glyphs,

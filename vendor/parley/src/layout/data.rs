@@ -395,12 +395,15 @@ impl<B: Brush> LayoutData<B> {
                 index
             });
 
-        let (metrics, fractional) = {
+        let (metrics, fractional, advances) = {
+            use skrifa::raw::TableProvider;
             let font = &self.fonts[font_index];
             let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
             let metrics = skrifa::metrics::Metrics::new(&font_ref, skrifa::prelude::Size::new(font_size), coords);
             let fractional = font_ref.table_data(skrifa::Tag::new(b"Fadv")).map(|t| t.as_bytes());
-            (metrics, fractional)
+            let variable_print = font_ref.table_data(skrifa::Tag::new(b"Fsrc"))
+                .is_some_and(|t| t.as_bytes().get(..2).is_some_and(|id| id != [0,0]));
+            (metrics, fractional, if variable_print { font_ref.hmtx().ok() } else { None })
         };
         let units_per_em = metrics.units_per_em as f32;
 
@@ -456,7 +459,6 @@ impl<B: Brush> LayoutData<B> {
             return;
         }
         let glyph_positions = glyph_buffer.glyph_positions();
-        let scale_factor = font_size / units_per_em;
         let cluster_range_start = self.clusters.len();
         let is_rtl = bidi_level & 1 == 1;
         if !is_rtl {
@@ -464,7 +466,8 @@ impl<B: Brush> LayoutData<B> {
                 Direction::Ltr,
                 &mut self.clusters,
                 &mut self.glyphs,
-                scale_factor,
+                (font_size, units_per_em),
+                advances.as_ref(),
                 fractional,
                 glyph_infos,
                 glyph_positions,
@@ -476,7 +479,8 @@ impl<B: Brush> LayoutData<B> {
                 Direction::Rtl,
                 &mut self.clusters,
                 &mut self.glyphs,
-                scale_factor,
+                (font_size, units_per_em),
+                advances.as_ref(),
                 fractional,
                 glyph_infos,
                 glyph_positions,
@@ -606,7 +610,7 @@ impl<B: Brush> LayoutData<B> {
 ///
 /// ## Input Parameters:
 /// * `direction` - Direction of the text.
-/// * `scale_factor` - Scaling factor used to convert font units to the target size.
+/// * Font size and em size are separate until each advance is scaled.
 /// * `glyph_infos` - `HarfRust` glyph information in visual order.
 /// * `glyph_positions` - `HarfRust` glyph positioning data in visual order.
 /// * `char_infos` - Character information from text analysis, indexed by cluster ID.
@@ -616,7 +620,8 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
     direction: Direction,
     clusters: &mut Vec<ClusterData>,
     glyphs: &mut Vec<Glyph>,
-    scale_factor: f32,
+    (font_size, units_per_em): (f32, f32),
+    advances: Option<&skrifa::raw::tables::hmtx::Hmtx<'_>>,
     fractional: Option<&[u8]>,
     glyph_infos: &[harfrust::GlyphInfo],
     glyph_positions: &[harfrust::GlyphPosition],
@@ -672,7 +677,12 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
         Direction::Rtl => char_infos.len() as u32,
     };
 
+    // Prepared RTL pairs are indexed in visual order. Equal placement
+    // and advance corrections belong to the second visible glyph. Carry
+    // the residual to that glyph without shifting the preceding pen.
+    let mut placement=0.;
     for (pos, (glyph_info, glyph_pos)) in glyph_infos.iter().zip(glyph_positions.iter()).enumerate() {
+        let adjustment=core::mem::take(&mut placement);
         // Flush previous cluster if we've reached a new cluster
         if cluster_id != glyph_info.cluster {
             run_advance += cluster_advance;
@@ -744,15 +754,21 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
             pending_inline_glyph = None;
         }
 
+        let scale_factor = font_size / units_per_em;
         let glyph = Glyph {
             id: glyph_info.glyph_id,
             style_index: char_info.1,
-            x: (glyph_pos.x_offset as f32) * scale_factor,
+            x: if adjustment!=0. {
+                let scale=(font_size*65536.).trunc();
+                ((glyph_pos.x_offset as f32 * scale / units_per_em).round()+adjustment)/65536.
+            } else { (glyph_pos.x_offset as f32) * scale_factor },
             y: (glyph_pos.y_offset as f32) * scale_factor,
             advance: {
                 // Retain the variable face's fractional advance alongside
                 // the integer hmtx width. Preserve zero-width marks.
                 let mut width = glyph_pos.x_advance as f32;
+                let mut pair = 0.;
+                let mut variation = 0.;
                 if let Some(bytes) = fractional.filter(|_| width != 0.0) {
                     let index = glyph_info.glyph_id as usize * 8;
                     if let Some(d) = bytes.get(index..index+8) {
@@ -761,15 +777,22 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                         if count > 0 && pos + 1 < glyph_infos.len() {
                             let next = glyph_infos[pos + 1].glyph_id;
                             let start = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
-                            if let Some(pairs) = bytes.get(start..start.saturating_add(4 * count)) {
+                            // Extended prepared pairs retain the integral
+                            // component of the variation separately.
+                            let stride = if start & 0x8000_0000 != 0 { 6 } else { 4 };
+                            let start = start & 0x7fff_ffff;
+                            if let Some(pairs) = bytes.get(start..start.saturating_add(stride * count)) {
                                 let mut lo = 0;
                                 let mut hi = count;
                                 while lo < hi {
                                     let mid = (lo + hi) / 2;
-                                    let r = &pairs[mid*4..];
+                                    let r = &pairs[mid*stride..];
                                     let id = u16::from_be_bytes([r[0], r[1]]) as u32;
                                     if id == next {
-                                        width += i16::from_be_bytes([r[2], r[3]]) as f32 / 16384.0;
+                                        pair = i16::from_be_bytes([r[2], r[3]]) as f32 / 16384.0;
+                                        if stride == 6 {
+                                            variation = i16::from_be_bytes([r[4],r[5]]) as f32;
+                                        }
                                         break;
                                     } else if id < next {
                                         lo = mid + 1;
@@ -781,7 +804,29 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                         }
                     }
                 }
-                width * scale_factor
+                // The nominal advance is truncated by the font callback.
+                // Positioning is then applied in signed, rounded 16.16 units.
+                // Folding pair positioning into the initial conversion can
+                // lose a unit on every occurrence of a kerned pair.
+                if let Some(base) = advances.filter(|_| width != 0.).and_then(|m|
+                    m.advance(skrifa::GlyphId::new(glyph_info.glyph_id))) {
+                    let adjust = glyph_pos.x_advance as f32 - base as f32;
+                    // Multiplying a pre-rounded CSS/em ratio can push a
+                    // nominal advance over the next fixed-point boundary.
+                    let native = ((width - adjust) as f64 * (font_size as f64 / units_per_em as f64)) as f32;
+                    let scale = (font_size * 65536.).trunc();
+                    let base_kern = ((adjust - variation) * scale / units_per_em).round();
+                    let delta = ((variation + pair) * scale / units_per_em).round();
+                    let local=if delta!=0. && matches!(direction,Direction::Rtl)
+                        && variation==0. && glyph_positions.get(pos+1).is_some_and(|next|
+                            next.x_offset!=0 && advances.and_then(|m| m.advance(skrifa::GlyphId::new(glyph_infos[pos+1].glyph_id)))
+                                .is_some_and(|nominal|next.x_advance-nominal as i32==next.x_offset))
+                    {
+                        placement=delta;
+                        0.
+                    } else {delta};
+                    ((native * 65536.).trunc() + base_kern + local + adjustment) / 65536.
+                } else { (width + pair) * scale_factor }
             },
         };
         cluster_advance += glyph.advance;

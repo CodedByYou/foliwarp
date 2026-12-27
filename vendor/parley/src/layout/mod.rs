@@ -473,6 +473,7 @@ impl<B: Brush> Layout<B> {
             let delta = (without.glyph_positions()[last].x_advance - with.glyph_positions()[last].x_advance) as f32 * scale;
             let advance = line.metrics.advance - line.metrics.trailing_whitespace;
             if advance.max(advance+delta) <= d.alignment_width {
+                line.metrics.hanging_delta = delta;
                 line.metrics.offset -= weight * delta;
             }
         }

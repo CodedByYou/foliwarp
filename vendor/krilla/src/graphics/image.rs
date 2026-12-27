@@ -536,6 +536,18 @@ fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
         .icc_profile
         .as_ref()
         .and_then(|i| get_icc_profile_type(i, image_color_space));
+    // Preserve embedded profiles. For untagged web RGB, declare sRGB so
+    // soft-mask interpolation happens in the same space as browser output.
+    #[cfg(feature = "chrome-print")]
+    let icc = icc.or_else(|| {
+        if has_alpha && matches!(image_color_space, ImageColorspace::Rgb)
+            && info.icc_profile.is_none() && info.gama_chunk.is_none()
+            && info.chrm_chunk.is_none() {
+            static SRGB: std::sync::OnceLock<ICCProfile<3>> = std::sync::OnceLock::new();
+            Some(GenericICCProfile::Rgb(SRGB.get_or_init(||
+                ICCProfile::new(include_bytes!("../../icc/sRGB-v2-magic.icc")).unwrap()).clone()))
+        } else { None }
+    });
 
     Ok(ImageMetadata {
         has_alpha,
@@ -547,46 +559,97 @@ fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
 }
 
 // PDF viewers can downsample an image's RGB and soft mask separately.
-// Match the print pipeline's 8-bit premultiplied round trip and bleed
-// neighbouring colours into transparent pixels. Never alter the mask.
-fn prepare_print_rgba(pixels: &mut [u8], width: usize, height: usize) {
-    if width == 0 || height == 0 || pixels.len() / 4 != width * height {
-        return;
-    }
-    for px in pixels.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        if a == 0 || a == 255 {
-            continue;
-        }
-        for c in &mut px[..3] {
-            let premul = (*c as u32 * a + 127) / 255;
-            *c = (premul as f32 * 255.0 / a as f32).round_ties_even() as u8;
+// Split print RGBA directly into the two PDF planes. Preserve the
+// original alpha for neighbour selection and only dilate into RGB.
+// The caller verifies non-zero dimensions and the bounded buffer size.
+fn print_planes(pixels: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>) {
+    let stride = width.div_ceil(64);
+    let mut coverage = vec![0u64; height * stride];
+    let mut rgb = vec![0; width*height*3];
+    let mut alpha = vec![0; width*height];
+    for (((source, color), mask), flags) in pixels.chunks_exact(width*4)
+        .zip(rgb.chunks_exact_mut(width*3)).zip(alpha.chunks_exact_mut(width))
+        .zip(coverage.chunks_exact_mut(stride))
+    {
+        for (((chunk, dst), a8), bits) in source.chunks(256)
+            .zip(color.chunks_mut(192)).zip(mask.chunks_mut(64)).zip(flags)
+        {
+            // Reduce this tile's alpha bytes. A transparent tile already
+            // has the correct zero-filled planes, including hidden RGB.
+            let (mut any,mut all) = (0u8,255u8);
+            for p in chunk.chunks_exact(4) {
+                any |= p[3];
+                all &= p[3];
+            }
+            if any == 0 { continue; }
+            if all == 255 {
+                *bits = u64::MAX >> (64 - a8.len());
+                a8.fill(255);
+                for (px,r) in chunk.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                    r.copy_from_slice(&px[..3]);
+                }
+                continue;
+            }
+            let mut occupied = 0u64;
+            for (x, ((px,r), byte)) in chunk.chunks_exact(4).zip(dst.chunks_exact_mut(3))
+                .zip(a8).enumerate()
+            {
+                let a = px[3] as u32;
+                *byte = px[3];
+                if a == 0 { continue; }
+                occupied |= 1u64 << x;
+                if a == 255 { r.copy_from_slice(&px[..3]); continue; }
+                // Preserve Skia's exact sequence, including half ties.
+                const UNIT: f32 = 1.0 / 255.0;
+                let reciprocal = 1.0 / (a as f32 * UNIT);
+                for (c, src) in r.iter_mut().zip(px) {
+                    let premul = (*src as u32 * a + 127) / 255;
+                    *c = ((premul as f32 * UNIT) * reciprocal * 255.0).round_ties_even() as u8;
+                }
+            }
+            *bits = occupied;
         }
     }
     for y in 0..height {
-        for x in 0..width {
-            let pos = (y * width + x) * 4;
-            if pixels[pos + 3] != 0 {
-                continue;
-            }
-            let mut sum = [0u16; 3];
-            let mut count = 0;
-            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                    let i = (ny * width + nx) * 4;
-                    if pixels[i + 3] > 0 {
-                        count += 1;
-                        for ch in 0..3 {
-                            sum[ch] += pixels[i + ch] as u16;
+        let vertical = |col| {
+            let mut bits = coverage[y * stride + col];
+            if y > 0 { bits |= coverage[(y-1)*stride+col]; }
+            if y+1 < height { bits |= coverage[(y+1)*stride+col]; }
+            bits
+        };
+        for col in 0..stride {
+            let current = coverage[y * stride + col];
+            if current == u64::MAX { continue; }
+            let row = vertical(col);
+            let mut near = row | (row << 1) | (row >> 1);
+            if col > 0 { near |= vertical(col-1) >> 63; }
+            if col+1 < stride { near |= vertical(col+1) << 63; }
+            let mut pending = near & !current;
+            while pending != 0 {
+                let x = col*64 + pending.trailing_zeros() as usize;
+                if x >= width { break; }
+                pending &= pending - 1;
+                let pos = (y * width + x) * 3;
+                let mut sum = [0u16; 3];
+                let mut count = 0;
+                for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        let i = ny * width + nx;
+                        if alpha[i] > 0 {
+                            count += 1;
+                            for ch in 0..3 {
+                                sum[ch] += rgb[i * 3 + ch] as u16;
+                            }
                         }
                     }
                 }
-            }
-            for ch in 0..3 {
-                pixels[pos + ch] = (sum[ch] / count.max(1)) as u8;
+                for ch in 0..3 {
+                    rgb[pos + ch] = (sum[ch] / count.max(1)) as u8;
+                }
             }
         }
     }
+    (rgb,alpha)
 }
 
 fn decode_png(data: &[u8]) -> Result<Repr, String> {
@@ -605,7 +668,16 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
     if matches!((color_type, bit_depth), (ColorType::Rgba, BitDepth::Eight))
         && img_data.len() <= 12 * 1024 * 1024 && info.animation_control.is_none()
     {
-        prepare_print_rgba(&mut img_data, info.width as usize, info.height as usize);
+        let (w, h) = (info.width as usize, info.height as usize);
+        if w != 0 && h != 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(img_data.len()) {
+            let (colors, mask) = print_planes(&img_data, w, h);
+            drop(img_data);
+            return Ok(Repr::Sampled(SampledRepr {
+                color_channel: deflate_encode(&colors),
+                alpha_channel: mask.iter().any(|&a| a != 255).then(|| deflate_encode(&mask)),
+                bits_per_component: BitsPerComponent::Eight,
+            }));
+        }
     }
 
     let color_space = match color_type {
@@ -778,11 +850,12 @@ fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, Bi
     let color_channel = match cs {
         ColorSpace::RGB => deflate_encode(data),
         ColorSpace::RGBA => {
-            let mut buf = Vec::with_capacity(data.len() * 3 / 4);
-            data.chunks_exact(4).for_each(|data| {
-                buf.extend_from_slice(&data[0..3]);
-                alphas.push(data[3]);
-            });
+            let mut buf = vec![0; data.len() / 4 * 3];
+            alphas.resize(data.len() / 4, 0);
+            for ((src, rgb), alpha) in data.chunks_exact(4).zip(buf.chunks_exact_mut(3)).zip(&mut alphas) {
+                rgb.copy_from_slice(&src[..3]);
+                *alpha = src[3];
+            }
             deflate_encode(&buf)
         }
         ColorSpace::Luma => deflate_encode(data),

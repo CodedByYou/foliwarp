@@ -826,8 +826,13 @@ pub(super) fn terminal_insets(n: &Node, nodes: &Slab<Node>) -> Option<f32> {
 
 // Only store unbroken text. Line breaking, alignment and paint still
 // belong to each individual node and its actual available width.
-type PlainRuns = std::collections::HashMap<String,
-    (parley::TextStyle<'static,TextBrush>,Option<bool>,TextLayout)>;
+// The lifetime is one inline construction pass over a single font context.
+#[derive(Default)]
+pub(crate) struct PlainRuns {
+    strut: Option<(parley::TextStyle<'static, TextBrush>, f32, f32, f32)>,
+    runs: std::collections::HashMap<String,
+    (parley::TextStyle<'static,TextBrush>,Option<bool>,TextLayout)>,
+}
 
 pub(crate) fn build_inline_layout_into(
     nodes: &Slab<Node>,
@@ -883,7 +888,7 @@ pub(crate) fn build_inline_layout_into(
     {
         Some(text.content.as_str())
     } else { None };
-    if let Some(key) = key && let Some((saved,dir,run)) = plain.as_deref_mut().and_then(|m|m.get_mut(key)) {
+    if let Some(key) = key && let Some((saved,dir,run)) = plain.as_deref_mut().and_then(|m|m.runs.get_mut(key)) {
         // Brush IDs select decoration and color after shaping. Rebind the
         // copied run to this node, and compare every shaping input.
         saved.brush = parley_style.brush;
@@ -1138,21 +1143,33 @@ pub(crate) fn build_inline_layout_into(
         && text_layout.layout.has_uniform_fallback()) {
         // Measure the containing block's font strut independently of its text.
         // Image-only lines otherwise have no shaped run from which to get it.
-        let mut strut = parley::Layout::new();
-        let mut strut_builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
-        strut_builder.push_text("x");
-        strut_builder.build_into(&mut strut);
-        strut.break_all_lines(None);
-        if let Some(line) = strut.lines().next() {
-            let metrics = line.metrics();
+        // Reuse only the probe's natural metrics. Resolve each root's leading below.
+        let cached = plain.as_deref_mut().and_then(|p| p.strut.as_mut())
+            .and_then(|(style, factor, baseline, height)| {
+                style.brush = parley_style.brush;
+                (*factor == scale && *style == parley_style).then_some((*baseline, *height))
+            });
+        let measured = cached.or_else(|| {
+            let mut strut = parley::Layout::new();
+            let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
+            builder.push_text("x");
+            builder.build_into(&mut strut);
+            strut.break_all_lines(None);
+            let metrics = strut.lines().next()?.metrics().clone();
+            if let Some(p) = plain.as_deref_mut() {
+                p.strut = Some((parley_style.clone(), scale, metrics.baseline, metrics.line_height));
+            }
+            Some((metrics.baseline, metrics.line_height))
+        });
+        if let Some((baseline, natural_height)) = measured {
             let line_height = match parley_style.line_height {
-                parley::LineHeight::MetricsRelative(_) => metrics.line_height,
+                parley::LineHeight::MetricsRelative(_) => natural_height,
                 _ => root_line_height * scale,
             };
-            text_layout.layout.set_baseline_strut(metrics.baseline, (line_height - metrics.baseline).max(0.0));
+            text_layout.layout.set_baseline_strut(baseline, (line_height - baseline).max(0.0));
         }
     }
-    if let (Some(key),Some(cache)) = (key,plain)
+    if let (Some(key),Some(cache)) = (key,plain.map(|p| &mut p.runs))
         && cache.len() < 128 && !cache.contains_key(key)
         && let [style] = text_layout.layout.styles()
         && style.underline.is_none() && style.strikethrough.is_none()

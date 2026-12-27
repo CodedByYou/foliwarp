@@ -480,7 +480,7 @@ impl<'a> PaginationLayoutTree<'a> {
         // `dispatch_fragment` skips the paragraph entirely
         // (fulgur-bq6i: examples/wasm-demo lost label / legend / option
         // text content for this exact reason).
-        let children = self
+        let mut children = self
             .doc
             .get_node(body_id)
             .map(|n| {
@@ -504,10 +504,20 @@ impl<'a> PaginationLayoutTree<'a> {
         let has_forced_breaks = self.column_styles.is_some_and(|styles| styles.values().any(|s|
             matches!(s.break_before, Some(crate::draw_primitives::BreakBefore::Page)) ||
             matches!(s.break_after, Some(crate::draw_primitives::BreakAfter::Page))));
+        let packed = self.doc.get_node(body_id).is_some_and(|n| n.flags.has_packed_floats());
+        if packed {
+            // Use the same generated boxes as the float placement pass.
+            // A zero-height real block can still force a break.
+            while children.last().is_some_and(|&id| self.doc.get_node(id).is_some_and(|n|
+                n.style.display == taffy::Display::None || (n.is_anonymous()
+                && n.final_layout.size.height == 0. && n.final_layout.margin == taffy::Rect::zero()))) {
+                children.pop();
+            }
+        }
         // Float margin boxes already share a stitched coordinate system.
         // The in-flow cursor would stack them again. Slice each box
         // independently, retaining the first page's body offset only once.
-        if !has_forced_breaks && self.doc.get_node(body_id).is_some_and(|b| b.flags.has_packed_floats())
+        if !has_forced_breaks && packed
             && self.running_store.is_none_or(|store| children.iter().all(|&id| store.instance_for_node(id).is_none()))
             && children.iter().all(|&id| self.doc.get_node(id).is_some_and(|n|
                 n.final_layout.size.height > 0. && n.final_layout.size.height <= self.page_height_px

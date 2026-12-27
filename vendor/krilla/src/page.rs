@@ -403,7 +403,17 @@ impl InternalPage {
 
         // media box is mandatory, so we need to fall back to the default bbox
         let media_box = transform_rect(self.page_settings.media_box().unwrap_or(self.bbox));
-        page.media_box(media_box.to_pdf_rect());
+        let media = media_box.to_pdf_rect();
+        if cfg!(feature = "chrome-print") && media.x1 == 0. && media.y1 == 0.
+            && media.x2 > 0. && media.y2 > 0. {
+            // The composer reads decimal coordinates as doubles. Shortest
+            // f32 serialization can move a subsequent stamp by a raster row.
+            use crate::content::print_edge as edge;
+            let bounds = format!("[0 0 {} {}]", edge(media.x2), edge(media.y2));
+            page.pair(pdf_writer::Name(b"MediaBox"), crate::content::Decimal(&bounds));
+        } else {
+            page.media_box(media);
+        }
 
         // the remaining type of box are not mandatory, so we only set them if they are present
         if let Some(crop_box) = self.page_settings.crop_box() {

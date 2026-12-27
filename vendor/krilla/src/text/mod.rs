@@ -10,7 +10,6 @@
 //! table for drawing glyphs: All you need to do is to provide the [`Font`] object with
 //! an appropriate index.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -58,7 +57,7 @@ pub(crate) struct FontContainer {
     type3_mapper: Type3FontMapper,
     cid_font: CIDFont,
     cid_cache: FxHashMap<u32, (FontIdentifier, PDFGlyph)>,
-    type3_cache: HashMap<ColoredGlyph, (FontIdentifier, PDFGlyph)>,
+    type3_cache: FxHashMap<(u32, ColoredGlyph), (FontIdentifier, PDFGlyph)>,
 }
 
 // Prepared variable instances and synthesized faces carry their own
@@ -75,6 +74,12 @@ pub(crate) fn variable_outline(font: &Font) -> bool {
         .is_some_and(|source| source != 0)
 }
 
+// Among print outlines, these faces use explicit CSS glyph positions.
+// Keep the Type 3 matrix and the content writer on the same convention.
+pub(crate) fn positioned_outline(font: &Font) -> bool {
+    font.units_per_em() == 1000. || variable_outline(font)
+}
+
 impl FontContainer {
     pub(crate) fn new(font: Font) -> Self {
         Self {
@@ -84,6 +89,14 @@ impl FontContainer {
             cid_font: CIDFont::new(font.clone()),
             cid_cache: Default::default(),
             type3_cache: Default::default(),
+        }
+    }
+
+    // Outline subsets and their cache bounds are local to a print strike.
+    // The compressed character programs remain shared across sizes.
+    pub(crate) fn set_print_size(&mut self, size: f32) {
+        if cfg!(feature = "chrome-print") && self.print_outlines {
+            self.type3_mapper.strike = size.to_bits();
         }
     }
 
@@ -100,7 +113,7 @@ impl FontContainer {
         let (id, _) = self
             .cid_cache
             .get(&glyph.glyph_id.to_u32())
-            .or_else(|| self.type3_cache.get(&glyph.to_owned()))?;
+            .or_else(|| self.type3_cache.get(&(self.type3_mapper.strike, glyph)))?;
         Some(id.clone())
     }
 
@@ -137,7 +150,7 @@ impl FontContainer {
         if let Some(e) = self
             .cid_cache
             .get(&glyph.glyph_id.to_u32())
-            .or_else(|| self.type3_cache.get(&glyph.to_owned()))
+            .or_else(|| self.type3_cache.get(&(self.type3_mapper.strike, glyph)))
         {
             // We already know whether this glyph uses a CID or Type3 glyph.
             e.clone()
@@ -149,7 +162,7 @@ impl FontContainer {
         } else {
             let (identifier, gid) = self.type3_mapper.add_glyph(glyph.to_owned());
             let res = (identifier, PDFGlyph::Type3(gid));
-            self.type3_cache.insert(glyph.to_owned(), res.clone());
+            self.type3_cache.insert((self.type3_mapper.strike, glyph), res.clone());
             res
         }
     }
@@ -158,6 +171,7 @@ impl FontContainer {
 pub(crate) trait PdfFont {
     fn units_per_em(&self) -> f32;
     fn cid_widths(&self) -> &[f32] { &[] }
+    fn outline_widths(&self) -> &[f32] { &[] }
     fn font(&self) -> Font;
     fn get_codepoints(&self, pdf_glyph: PDFGlyph) -> Option<&str>;
     fn set_codepoints(
@@ -171,6 +185,7 @@ pub(crate) trait PdfFont {
 }
 
 impl PdfFont for Type3Font {
+    fn outline_widths(&self) -> &[f32] { self.print_widths() }
     fn units_per_em(&self) -> f32 {
         self.unit_per_em()
     }

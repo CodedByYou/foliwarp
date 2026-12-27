@@ -17,14 +17,8 @@ pub fn render(html: &str, mut assets: AssetBundle) -> Result<Vec<u8>, Box<dyn Er
     if html.is_empty() || html.len() > MAX_HTML_BYTES {
         return Err("expected between one byte and 15 MiB of HTML".into());
     }
-    let prepared;
-    let source = if html.contains("src=\"data:image/") {
-        prepared = register_images(html, &mut assets)?;
-        prepared.as_str()
-    } else {
-        html
-    };
-    Ok(Engine::builder().assets(assets).build().render(source)?)
+    let source = register_images(html, &mut assets)?;
+    Ok(Engine::builder().assets(assets).build().render(&source)?)
 }
 
 fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -50,12 +44,34 @@ fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         .0)
 }
 
-fn register_images(mut html: &str, assets: &mut AssetBundle) -> Result<String, Box<dyn Error>> {
-    let mut out = String::with_capacity(html.len());
+fn register_images<'a>(mut html: &'a str, assets: &mut AssetBundle) -> Result<std::borrow::Cow<'a, str>, Box<dyn Error>> {
+    const PREFIX: &str = "src=\"data:image/";
+    let Some(first) = html.find(PREFIX) else {
+        return Ok(std::borrow::Cow::Borrowed(html));
+    };
+    // Data URLs disappear from the rewritten HTML. Avoid reserving
+    // capacity for a large embedded asset that will be replaced by a name.
+    let mut out = String::with_capacity(html.len().min(64 * 1024));
+    let mut previous: Option<(&str, std::ops::Range<usize>)> = None;
     let mut keys = HashMap::<&str, String>::new();
     let mut next = 0;
-    while let Some(pos) = html.find("src=\"data:image/") {
+    // Reuse the first match instead of scanning the prefix twice.
+    let mut pos = first;
+    loop {
         let (prefix, rest) = html.split_at(pos + 5);
+        out.push_str(prefix);
+        // An adjacent repeat still needs exact byte equality and the closing
+        // quote. Copy the generated name from our append-only output. This
+        // avoids scanning and hashing the entire data URI again on each row.
+        if let Some((uri, range)) = &previous {
+            if let Some(tail) = rest.strip_prefix(*uri).and_then(|s| s.strip_prefix('"')) {
+                out.extend_from_within(range.clone());
+                html = tail;
+                let Some(next) = html.find(PREFIX) else { break };
+                pos = next;
+                continue;
+            }
+        }
         let (uri, tail) = rest.split_once('"').ok_or("unterminated image source")?;
         let key = match keys.entry(uri) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -78,13 +94,16 @@ fn register_images(mut html: &str, assets: &mut AssetBundle) -> Result<String, B
                 e.insert(key)
             }
         };
-        out.push_str(prefix);
+        let start = out.len();
         out.push_str(key);
         out.push('"');
+        previous = Some((uri, start..out.len()));
         html = tail;
+        let Some(next) = html.find(PREFIX) else { break };
+        pos = next;
     }
     out.push_str(html);
-    Ok(out)
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 #[cfg(test)]
@@ -95,10 +114,26 @@ mod tests {
         let mut assets = AssetBundle::new();
         assets.add_image("image-0.png", vec![1]);
         let tag = r#"<img src="data:image/png;base64,Ag&#61;&#61;">"#;
-        let html = register_images(&tag.repeat(2), &mut assets).unwrap();
+        let input = tag.repeat(2);
+        let html = register_images(&input, &mut assets).unwrap();
         assert_eq!(html, r#"<img src="image-1.png">"#.repeat(2));
         assert_eq!(assets.get_image("image-0.png").unwrap().as_slice(), &[1]);
         assert_eq!(assets.get_image("image-1.png").unwrap().as_slice(), &[2]);
+    }
+    #[test]
+    fn repeats_preserve_boundaries_in_long_sequences() {
+        let mut assets = AssetBundle::new();
+        let a = r#"<img src="data:image/png;base64,AQID">"#;
+        let b = r#"<img src="data:image/png;base64,AQIDBA==">"#;
+        let mut html = a.repeat(20);
+        html.push_str(&b.repeat(4));
+        html.push_str(&a.repeat(3));
+        let actual = register_images(&html, &mut assets).unwrap();
+        let x = r#"<img src="image-0.png">"#;
+        let y = r#"<img src="image-1.png">"#;
+        assert_eq!(actual, x.repeat(20) + &y.repeat(4) + &x.repeat(3));
+        html.push_str(r#"<img src="data:image/png;base64,AQID"#);
+        assert!(register_images(&html, &mut assets).is_err());
     }
     #[test]
     fn invalid_inputs_return_errors() {

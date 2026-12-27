@@ -331,6 +331,14 @@ pub fn render_v2(
                     && resolved_margin.right == 0. && resolved_margin.bottom == 0.
                 {
                     let start = page_idx as f32 * drawables.print_stride_px;
+                    // An RTL sheet is anchored to the right of the integer
+                    // print viewport. Its CSS width retains LayoutUnit precision.
+                    let css = (page_size.width / 0.75 * 64.).round() / 64.;
+                    let height = (page_size.height / 0.75 * 64.).round();
+                    // Resolve available block size on the layout grid, then
+                    // map it back through the automatic shrink factor.
+                    let height = ((height/scale).floor()*scale).floor()/64.;
+                    surface.set_print_viewport(css,height,drawables.root_dir_rtl && scale==1.);
                     surface.set_print_grid(start, ty, print_operand(device_scale as f32),
                         print_operand(start * scale * 3.125));
                 }
@@ -907,7 +915,12 @@ fn draw_v2_page(
                 && let Some(&(_,next)) = drawables.visible_overflow.iter().find(|&&(source,_)|source == node_id)
                 && let Some(next_geom) = geometry.get(&next)
                 && next > node_id
-                && frame.is_none()
+                && (frame.is_none()
+                    || (frame.is_some_and(|e| e.style.rule_segments.is_some()) && drawables.tables.contains_key(&next))
+                    || (drawables.paragraphs.contains_key(&node_id)
+                    && drawables.block_styles.get(&next).is_some_and(|e|e.style.rule_segments.is_some())
+                    && frame.is_some_and(|e| e.style.background_color.is_none_or(|c|c[3]==0)
+                        && e.style.background_layers.is_empty())))
                 && !transformed_descendants.contains(&next)
                 && !clipped_descendants.contains(&next)
                 && !opacity_wrapped_descendants.contains(&next)
@@ -922,7 +935,8 @@ fn draw_v2_page(
                 let x = margin_left_pt + other.x.in_pt().to_f32();
                 let y = margin_top_pt + other.y.in_pt().to_f32();
                 if let Some(t) = drawables.tables.get(&next) {
-                    if t.style.rule_segments.is_some() && t.visible && t.opacity == 1. && !t.style.has_overflow_clip() {
+                    if (t.style.rule_segments.is_some() || frame.is_some_and(|e| e.style.rule_segments.is_some()))
+                        && t.visible && t.opacity == 1. && !t.style.has_overflow_clip() {
                         draw_table_v2(canvas,t,next_geom,x,y,other);
                         painted_frame = Some(next);
                     }
@@ -1799,7 +1813,7 @@ fn paint_multicol_paragraph_slices(
                 let block = drawables.block_styles.get(&source_node_id)?;
                 if drawables.print_scale == 1. || !block.style.has_overflow_clip() || !separate_clips(block, frames) {return None;}
                 let f = geometry.get(&source_node_id)?.fragments.iter().find(|f|f.page_index==page_index)?;
-                Some(ColumnClip {frames,left:margin_left_pt+f.x.in_pt().to_f32(),
+                Some(ColumnClip {frames,insets: [block.style.border_widths[3].to_f32(),block.style.border_widths[1].to_f32()],left:margin_left_pt+f.x.in_pt().to_f32(),
                     top:margin_top_pt+f.y.in_pt().to_f32(),width:f.width.in_pt().to_f32()})
             });
             if clip.is_some_and(|c|!c.push(canvas,abs_x.to_f32())) {continue;}
@@ -1909,6 +1923,10 @@ fn draw_under_transform(
         && cfg!(feature = "chrome-print");
     if isolate { canvas.surface.push_isolated(); }
     canvas.surface.push_transform(&full.to_krilla());
+    let basis = (full.a == 1. && full.b == 0. && full.c == 0. && full.d == 1.
+        && (full.e.to_f32() != 0. || full.f.to_f32() != 0.))
+        .then_some((x_pt / 0.75, y_pt / 0.75));
+    let previous = canvas.surface.translated_origin(basis);
 
     // Dispatch the wrapper's own payload first (the same NodeId
     // carries both the transform and its inner content), before
@@ -2167,6 +2185,7 @@ fn draw_under_transform(
         );
     }
 
+    canvas.surface.translated_origin(previous);
     canvas.surface.pop();
     if isolate { canvas.surface.pop(); }
     if let Some(lc) = canvas.link_collector.as_deref_mut() {
@@ -2383,7 +2402,7 @@ fn draw_under_clip(
         // `compute_overflow_clip_path` returns `None` (style somehow
         // changed since extract decided this block clips).
         let track = parts.filter(|p| drawables.print_scale != 1. && separate_clips(block, **p))
-            .map(|frames| ColumnClip { frames:*frames, left:x_pt, top:y_pt, width:total_width });
+            .map(|frames| ColumnClip { frames:*frames, insets:[block.style.border_widths[3].to_f32(),block.style.border_widths[1].to_f32()], left:x_pt, top:y_pt, width:total_width });
         let clip_pushed = if track.is_some() {
             false
         } else if let Some(parts) = parts {
@@ -3293,6 +3312,7 @@ fn separate_clips(block: &crate::drawables::BlockEntry, parts: crate::multicol_l
 /// antialiasing at the clip edge and admits ink in an adjacent track.
 #[derive(Clone,Copy)]
 struct ColumnClip {
+    insets: [f32; 2],
     frames: crate::multicol_layout::ColumnBoxSlices,
     left: f32,
     top: f32,
@@ -3304,8 +3324,12 @@ impl ColumnClip {
         let step = self.frames.stride * 0.75;
         let index = ((x-self.left)/step).floor().clamp(0.,(self.frames.count-1) as f32) as usize;
         let Some((dx,dy,h)) = self.frames.parts().nth(index) else {return false;};
+        // Track selection uses the border box. Overflow clips to the
+        // padding box, including on a continuation with sliced block edges.
+        let [left, right] = self.insets;
         let Some(rect) = krilla::geom::Rect::from_xywh(
-            self.left + dx * 0.75, self.top + dy * 0.75, self.width, h * 0.75,
+            self.left + dx * 0.75 + left, self.top + dy * 0.75,
+            self.width - left - right, h * 0.75,
         ) else { return false; };
         let mut path = krilla::geom::PathBuilder::new();
         path.push_rect(rect);
@@ -3458,13 +3482,11 @@ fn draw_block_inner_paint(
     if entry.visible {
         crate::background::draw_box_shadows(canvas, &entry.style, x, y, total_width, total_height);
         crate::background::draw_background(canvas, &entry.style, x, y, total_width, total_height);
-        crate::draw_primitives::draw_block_border(
-            canvas,
-            &entry.style,
-            x,
-            y,
-            total_width,
-            total_height,
+        let end = entry.style.repeat_close_after
+            .filter(|&(first,_)| frag.page_index > first)
+            .map(|(_,y)| y - frag.y.to_f32());
+        crate::draw_primitives::draw_fragment_border(
+            canvas, &entry.style, x, y, total_width, total_height, end,
         );
     }
 }
@@ -3967,40 +3989,6 @@ fn draw_list_item_marker(
                     pb.move_to(cx+radius,cy);
                     (dx,dy,0.75)
                 };
-                // Bisect a rational quadratic at t=1/2. Chrome's print
-                // path weights the middle control before normalizing.
-                // Premultiplying all three terms moves tangent endpoints
-                // by one float step on late pages.
-                fn bisect(p: f32, q: f32, r: f32, w: f32, scale: f32) -> [f32; 3] {
-                    let weighted = w*q;
-                    [(p+weighted)*scale, (p+2.*weighted+r)*scale*0.5, (weighted+r)*scale]
-                }
-                fn arc(path: &mut krilla::geom::PathBuilder, offset: (f32, f32, f32),
-                       a:(f32,f32), b:(f32,f32), c:(f32,f32), w:f32, depth:u32) {
-                    if depth == 0 {
-                        let (dx,dy,unit) = offset;
-                        let control = |a:f32,b:f32| a + (b-a)*(2./3.);
-                        path.cubic_to((control(a.0,b.0)-dx)*unit,(control(a.1,b.1)-dy)*unit,
-                                      (control(c.0,b.0)-dx)*unit,(control(c.1,b.1)-dy)*unit,
-                                      (c.0-dx)*unit,(c.1-dy)*unit);
-                        return;
-                    }
-                    let scale = 1./(1.+w);
-                    let x = bisect(a.0,b.0,c.0,w,scale);
-                    // Skia subdivides monotone conics without letting a
-                    // rounded control point overshoot either Y endpoint.
-                    let mut y = bisect(a.1,b.1,c.1,w,scale);
-                    let between = |v: f32, lo: f32, hi: f32| v >= lo.min(hi) && v <= lo.max(hi);
-                    if !between(y[1],a.1,c.1) {
-                        y[1] = if (y[1]-a.1).abs() < (y[1]-c.1).abs() { a.1 } else { c.1 };
-                    }
-                    if !between(y[0],a.1,y[1]) { y[0] = a.1; }
-                    if !between(y[2],y[1],c.1) { y[2] = c.1; }
-                    let next = (0.5 + w * 0.5).sqrt();
-                    let mid = (x[1],y[1]);
-                    arc(path,offset,a,(x[0],y[0]),mid,next,depth-1);
-                    arc(path,offset,mid,(x[2],y[2]),c,next,depth-1);
-                }
                 let weight = std::f32::consts::FRAC_1_SQRT_2;
                 let mut error = (1.-weight)/(4.*(1.+weight))*r.hypot(r);
                 let mut depth = 0;
@@ -8166,4 +8154,39 @@ mod tests {
             .expect("render");
         assert!(pdf.starts_with(b"%PDF"));
     }
+}
+
+// Bisect a rational quadratic at t=1/2. Chrome's print
+// path weights the middle control before normalizing.
+// Premultiplying all three terms moves tangent endpoints
+// by one float step on late pages.
+fn bisect(p: f32, q: f32, r: f32, w: f32, scale: f32) -> [f32; 3] {
+    let weighted = w*q;
+    [(p+weighted)*scale, (p+2.*weighted+r)*scale*0.5, (weighted+r)*scale]
+}
+pub(crate) fn arc(path: &mut krilla::geom::PathBuilder, offset: (f32, f32, f32),
+       a:(f32,f32), b:(f32,f32), c:(f32,f32), w:f32, depth:u32) {
+    if depth == 0 {
+        let (dx,dy,unit) = offset;
+        let control = |a:f32,b:f32| a + (b-a)*(2./3.);
+        path.cubic_to((control(a.0,b.0)-dx)*unit,(control(a.1,b.1)-dy)*unit,
+                      (control(c.0,b.0)-dx)*unit,(control(c.1,b.1)-dy)*unit,
+                      (c.0-dx)*unit,(c.1-dy)*unit);
+        return;
+    }
+    let scale = 1./(1.+w);
+    let x = bisect(a.0,b.0,c.0,w,scale);
+    // Skia subdivides monotone conics without letting a
+    // rounded control point overshoot either Y endpoint.
+    let mut y = bisect(a.1,b.1,c.1,w,scale);
+    let between = |v: f32, lo: f32, hi: f32| v >= lo.min(hi) && v <= lo.max(hi);
+    if !between(y[1],a.1,c.1) {
+        y[1] = if (y[1]-a.1).abs() < (y[1]-c.1).abs() { a.1 } else { c.1 };
+    }
+    if !between(y[0],a.1,y[1]) { y[0] = a.1; }
+    if !between(y[2],y[1],c.1) { y[2] = c.1; }
+    let next = (0.5 + w * 0.5).sqrt();
+    let mid = (x[1],y[1]);
+    arc(path,offset,a,(x[0],y[0]),mid,next,depth-1);
+    arc(path,offset,mid,(x[2],y[2]),c,next,depth-1);
 }

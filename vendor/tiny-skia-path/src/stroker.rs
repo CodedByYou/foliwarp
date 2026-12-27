@@ -193,12 +193,21 @@ impl Path {
     pub fn stroke(&self, stroke: &Stroke, resolution_scale: f32) -> Option<Path> {
         PathStroker::new().stroke(self, stroke, resolution_scale)
     }
+
+    /// Keep tangents as vectors for small print glyphs far from the origin.
+    pub fn stroke_glyph(&self, stroke: &Stroke, resolution_scale: f32) -> Option<Path> {
+        let mut stroker=PathStroker::new();
+        stroker.vector_tangents=true;
+        stroker.stroke(self, stroke, resolution_scale)
+    }
+
 }
 
 /// A path stroker.
 #[allow(missing_debug_implementations)]
 #[derive(Clone)]
 pub struct PathStroker {
+    vector_tangents: bool,
     radius: f32,
     inv_miter_limit: f32,
     res_scale: f32,
@@ -244,6 +253,7 @@ impl PathStroker {
     /// Creates a new PathStroker.
     pub fn new() -> Self {
         PathStroker {
+            vector_tangents:false,
             radius: 0.0,
             inv_miter_limit: 0.0,
             res_scale: 1.0,
@@ -1099,6 +1109,10 @@ impl PathStroker {
         on_p.y = tp.y - axis_flip * dxy.x;
 
         if let Some(ref mut tangent) = tangent {
+            if self.vector_tangents {
+                **tangent=*dxy;
+                return;
+            }
             tangent.x = on_p.x + dxy.x;
             tangent.y = on_p.y + dxy.y;
         }
@@ -1191,8 +1205,9 @@ impl PathStroker {
     ) -> ResultType {
         let start = quad_points.quad[0];
         let end = quad_points.quad[2];
-        let a_len = quad_points.tangent_start - start;
-        let b_len = quad_points.tangent_end - end;
+        let (a_len,b_len)=if self.vector_tangents {
+            (quad_points.tangent_start,quad_points.tangent_end)
+        } else { (quad_points.tangent_start-start,quad_points.tangent_end-end) };
 
         // Slopes match when denom goes to zero:
         //                   axLen / ayLen ==                   bxLen / byLen
@@ -1214,8 +1229,14 @@ impl PathStroker {
 
             // if the perpendicular distances from the quad points to the opposite tangent line
             // are small, a straight line is good enough
-            let dist1 = pt_to_line(start, end, quad_points.tangent_end);
-            let dist2 = pt_to_line(end, start, quad_points.tangent_start);
+            let distance=|p: Point, origin: Point, tangent:Point| {
+                if !self.vector_tangents {return pt_to_line(p,origin,tangent);}
+                let t=tangent.dot(p-origin)/tangent.dot(tangent);
+                let hit=if (0.0..=1.0).contains(&t) {origin+Point::from_xy(tangent.x*t,tangent.y*t)} else {origin};
+                hit.distance_to_sqd(p)
+            };
+            let dist1 = distance(start,end,quad_points.tangent_end);
+            let dist2 = distance(end,start,quad_points.tangent_start);
             if dist1.max(dist2) <= self.inv_res_scale_squared {
                 return ResultType::Degenerate;
             }
@@ -1231,6 +1252,10 @@ impl PathStroker {
             if intersect_ray_type == IntersectRayType::CtrlPt {
                 // the intersection of the tangents need not be on the tangent segment
                 // so 0 <= numerA <= 1 is not necessarily true
+                if self.vector_tangents {
+                    quad_points.quad[1]=start+Point::from_xy(a_len.x*numer_a,a_len.y*numer_a);
+                    return ResultType::Quad;
+                }
                 quad_points.quad[1].x =
                     start.x * (1.0 - numer_a) + quad_points.tangent_start.x * numer_a;
                 quad_points.quad[1].y =

@@ -670,9 +670,11 @@ impl SerializeContext {
             let borrowed = font_container.borrow();
 
             if !borrowed.type3_mapper().is_empty() {
+                // Never reuse a glyph reference across documents or faces.
+                let mut programs = Default::default();
                 for t3_font in borrowed.type3_mapper().fonts() {
                     let f = self.register_font_identifier(t3_font.identifier());
-                    let chunk = t3_font.serialize(self, f.get_ref());
+                    let chunk = t3_font.serialize(self, f.get_ref(), &mut programs);
                     self.chunk_container.fonts.push(chunk);
                 }
             }

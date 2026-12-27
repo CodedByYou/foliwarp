@@ -109,6 +109,8 @@ pub struct LineMetrics {
     pub offset: f32,
     /// Full advance of the line, including trailing whitespace.
     pub advance: f32,
+    /// Advance restored when shaping the last word without its wrapping space.
+    pub hanging_delta: f32,
     /// Advance of trailing whitespace.
     pub trailing_whitespace: f32,
     /// Minimum coordinate in the direction orthogonal to line

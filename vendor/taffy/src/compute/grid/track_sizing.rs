@@ -76,6 +76,11 @@ where
     /// A function that computes an estimate of an other-axis track's size which is passed to
     /// the child size measurement functions
     get_track_size_estimate: EstimateFunction,
+    // Track functions are fixed for this pass even as base sizes grow.
+    // Compute the two axis-wide tests at most once, on demand. Never reuse
+    // the results across axes or across sizing passes.
+    auto_min: Option<bool>,
+    flexible_max: Option<bool>,
     /// The axis we are currently sizing
     axis: AbstractAxis,
     /// The available grid space
@@ -146,7 +151,10 @@ where
         let available_space = self.available_space(item);
         let margin_axis_sums = self.margins_axis_sums_with_baseline_shims(item);
         let contribution =
-            item.minimum_contribution_cached(self.tree, self.axis, axis_tracks, available_space, self.inner_node_size);
+            item.minimum_contribution_cached(
+                self.tree, self.axis, axis_tracks, available_space, self.inner_node_size,
+                &mut self.auto_min, &mut self.flexible_max,
+            );
         contribution + margin_axis_sums.get(self.axis)
     }
 }
@@ -587,7 +595,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     let axis_inner_node_size = inner_node_size.get(axis);
     let flex_factor_sum = axis_tracks.iter().map(|track| track.flex_factor()).sum::<f32>();
     let mut item_sizer =
-        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
+        IntrinsicSizeMeasurer { auto_min: None, flexible_max: None, tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
 
     let mut batched_item_iterator = ItemBatcher::new(axis);
     while let Some((batch, is_flex)) = batched_item_iterator.next(items) {

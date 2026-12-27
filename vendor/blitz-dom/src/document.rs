@@ -95,7 +95,39 @@ pub trait Document: Deref<Target = BaseDocument> + DerefMut + 'static {
     }
 }
 
+// Scoped to a single thread and the same Stylo lock, only across
+// sequential print documents. The full source is the key. No computed
+// style, node, layout, image, font selection or per-document media state.
+#[derive(Default)]
+struct PrintStyles {
+    entries: std::collections::VecDeque<(Box<str>, DocumentStyleSheet, usize)>,
+    bytes: usize,
+}
+
+impl PrintStyles {
+    fn lookup(&mut self, css: &str, doc: usize) -> Option<DocumentStyleSheet> {
+        let i = self.entries.iter().position(|(key, _, _)| key.as_ref() == css)?;
+        let mut entry = self.entries.remove(i)?;
+        // Duplicated tags within one document require independent rule trees.
+        let hit = (entry.2 != doc).then(|| entry.1.clone());
+        entry.2 = doc;
+        self.entries.push_front(entry);
+        hit
+    }
+
+    fn remember(&mut self, css: &str, sheet: &DocumentStyleSheet, doc: usize) {
+        if self.entries.iter().any(|(key, _, _)| key.as_ref() == css) { return; }
+        while self.entries.len() >= 12 || self.bytes + css.len() > 256 * 1024 {
+            let Some((old, _, _)) = self.entries.pop_back() else { return };
+            self.bytes -= old.len();
+        }
+        self.bytes += css.len();
+        self.entries.push_front((css.into(), sheet.clone(), doc));
+    }
+}
+
 pub struct BaseDocument {
+    print_styles: Option<Arc<Mutex<PrintStyles>>>,
     /// ID of the document
     id: usize,
 
@@ -307,24 +339,27 @@ impl BaseDocument {
             .unwrap_or_else(|| Arc::new(DummyHtmlParserProvider));
 
         // The print worker builds sequential documents. Parse the built-in
-        // sheet once per thread for a matching base URL. No author styles,
-        // images, fonts, computed values or rendered pages enter this cache.
+        // sheet once per thread for a matching base URL. Inline print
+        // sheets use a separate bounded store under the same lock lease.
         // A custom UA, overlapping lifetime or different URL uses a fresh lock.
-        type CachedUa = (DocumentUrl, SharedRwLock, DocumentStyleSheet, std::sync::Weak<()>);
+        type CachedUa = (DocumentUrl, SharedRwLock, DocumentStyleSheet, std::sync::Weak<()>, Option<Arc<Mutex<PrintStyles>>>);
         thread_local! {
             static PRINT_UA: std::cell::RefCell<Option<CachedUa>> = const { std::cell::RefCell::new(None) };
         }
         let lease = config.ua_stylesheets.is_none().then(|| Arc::new(()));
         let cached = lease.as_ref().and_then(|_| PRINT_UA.with_borrow(|slot| {
-            let (url, lock, sheet, live) = slot.as_ref()?;
+            let (url, lock, sheet, live, styles) = slot.as_ref()?;
             (live.strong_count() == 0 && url.as_str() == base_url.as_str())
-                .then(|| (lock.clone(), sheet.clone()))
+                .then(|| (lock.clone(), sheet.clone(), styles.clone()))
         }));
-        let (guard, built_in) = match cached {
-            Some((lock, sheet)) => (lock, Some(sheet)),
-            None => (SharedRwLock::new(), None),
+        let (guard, built_in, styles) = match cached {
+            Some((lock, sheet, styles)) => (lock, Some(sheet), styles),
+            None => (SharedRwLock::new(), None, None),
         };
+        let print_styles = (config.reuse_print_styles && lease.is_some())
+            .then(|| styles.unwrap_or_default());
         let mut doc = Self {
+            print_styles,
             _ua_lease: lease,
             id,
             guard,
@@ -371,7 +406,7 @@ impl BaseDocument {
                 let sheet = built_in.unwrap_or_else(|| doc.make_stylesheet(DEFAULT_CSS, Origin::UserAgent));
                 if let Some(lease) = doc._ua_lease.as_ref() {
                     PRINT_UA.with_borrow_mut(|slot| {
-                        *slot = Some((doc.url.clone(), doc.guard.clone(), sheet.clone(), Arc::downgrade(lease)));
+                        *slot = Some((doc.url.clone(), doc.guard.clone(), sheet.clone(), Arc::downgrade(lease), doc.print_styles.clone()));
                     });
                 }
                 doc.ua_stylesheets.insert(DEFAULT_CSS.to_owned(), sheet.clone());
@@ -674,7 +709,28 @@ impl BaseDocument {
     pub fn process_style_element(&mut self, target_id: usize) {
         let css = self.nodes[target_id].text_content();
         let css = html_escape::decode_html_entities(&css);
-        let sheet = self.make_stylesheet(&css, Origin::Author);
+        // Imports depend on the current document loader. Escaped names
+        // may spell @import too. Keep both on the ordinary parsing path.
+        let cache = self.print_styles.as_ref().filter(|_| {
+            (512..=160 * 1024).contains(&css.len()) && !css.contains('\\')
+                && !css.match_indices('@').any(|(i, _)| css.as_bytes().get(i+1..i+7)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"import")))
+        });
+        let existing = cache.and_then(|c| c.lock().ok()?.lookup(&css, self.id));
+        let sheet = if let Some(saved) = existing {
+            DocumentStyleSheet(ServoArc::new(Stylesheet {
+                contents: saved.0.contents.clone(),
+                shared_lock: self.guard.clone(),
+                media: ServoArc::new(self.guard.wrap(MediaList::empty())),
+                disabled: false.into(),
+            }))
+        } else {
+            let sheet = self.make_stylesheet(&css, Origin::Author);
+            if let Some(cache) = cache && let Ok(mut entries) = cache.lock() {
+                entries.remember(&css, &sheet, self.id);
+            }
+            sheet
+        };
         self.add_stylesheet_for_node(sheet, target_id);
     }
 
@@ -1212,7 +1268,7 @@ impl BaseDocument {
 
         // Scope shaping reuse to one resolve, one set of fonts and one scale.
         #[cfg(not(feature = "parallel-construct"))]
-        let mut plain = (iter.len() > 1).then(std::collections::HashMap::new);
+        let mut plain = (iter.len() > 1).then(Default::default);
         let results: Vec<ConstructionTaskResult> = iter
             .map(|task: ConstructionTask| match task.data {
                 ConstructionTaskData::InlineLayout(mut layout) => {

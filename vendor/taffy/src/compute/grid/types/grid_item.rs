@@ -474,6 +474,8 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         known_dimensions: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        auto_min: &mut Option<bool>,
+        flexible_max: &mut Option<bool>,
     ) -> f32 {
         let mut inner_node_size = inner_node_size;
         if axis == AbstractAxis::Inline && tree.percentage_table(self.node) {
@@ -523,17 +525,13 @@ impl GridItem {
                 // TODO: support overflow property
 
                 // it spans at least one track in that axis whose min track sizing function is auto
-                let spans_auto_min_track = axis_tracks
-                    .iter()
-                    // TODO: should this be 'behaves as auto' rather than just literal auto?
-                    .any(|track| track.min_track_sizing_function.is_auto());
-
-                // if it spans more than one track in that axis, none of those tracks are flexible
-                let only_span_one_track = item_axis_tracks.len() == 1;
-                let spans_a_flexible_track = axis_tracks.iter().any(|track| track.max_track_sizing_function.is_fr());
-
-                let use_content_based_minimum =
-                    spans_auto_min_track && (only_span_one_track || !spans_a_flexible_track);
+                // Keep the existing whole-axis predicates. The single-track
+                // exception is item-specific and requires no flex scan.
+                let use_content_based_minimum = *auto_min.get_or_insert_with(|| {
+                    axis_tracks.iter().any(|track| track.min_track_sizing_function.is_auto())
+                }) && (item_axis_tracks.len() == 1 || !*flexible_max.get_or_insert_with(|| {
+                    axis_tracks.iter().any(|track| track.max_track_sizing_function.is_fr())
+                }));
 
                 // Otherwise, the automatic minimum size is zero, as usual.
                 if use_content_based_minimum {
@@ -574,9 +572,13 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         known_dimensions: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        auto_min: &mut Option<bool>,
+        flexible_max: &mut Option<bool>,
     ) -> f32 {
         self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
-            let size = self.minimum_contribution(tree, axis, axis_tracks, known_dimensions, inner_node_size);
+            let size = self.minimum_contribution(
+                tree, axis, axis_tracks, known_dimensions, inner_node_size, auto_min, flexible_max,
+            );
             self.minimum_contribution_cache.set(axis, Some(size));
             size
         })
