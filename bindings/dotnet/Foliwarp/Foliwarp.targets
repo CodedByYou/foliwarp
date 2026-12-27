@@ -1,0 +1,11 @@
+<Project>
+  <!-- Desktop CLR resolves P/Invoke beside the application, without a .deps.json. -->
+  <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
+    <None Include="$(MSBuildThisFileDirectory)..\..\runtimes\win-x64\native\foliwarp_native.dll">
+      <Link>foliwarp_native.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+    </None>
+  </ItemGroup>
+</Project>

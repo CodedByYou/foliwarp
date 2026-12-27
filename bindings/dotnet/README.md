@@ -1,14 +1,24 @@
 # Foliwarp for .NET
 
-Preview for .NET 10 on Apple silicon (osx-arm64). The package bundles the native renderer. It requires no Chrome process or PDF server.
+Render self-contained HTML directly to PDF. The renderer runs in your process and uses the same Rust engine as the CLI.
+
+| Target | Native runtime in the release package |
+| --- | --- |
+| .NET Framework 4.8 | Windows x64 |
+| .NET 10 | Windows x64, macOS arm64 |
+
+Use PackageReference. For .NET Framework, set the application platform to x64 and turn off Prefer 32-bit. Make sure the application deploys `foliwarp_native.dll` beside the executable. Windows requires the Microsoft Visual C++ x64 runtime. Local source builds include only the native libraries supplied at pack time.
 
 ```csharp
 using Foliwarp;
 
-using var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf");
-byte[] pdf = renderer.Render(html);
+// Load fonts once and reuse the renderer across requests.
+using (var renderer = new FoliwarpRenderer("Regular.ttf", "Bold.ttf"))
+{
+    byte[] pdf = renderer.Render(html);
+}
 ```
 
-Supply trusted, self-contained HTML and paths to your fonts. Construct a renderer once per font set and reuse it across calls. Dispose it at shutdown. Each PDF is a managed copy. The native library runs inside your process, so use process isolation if a native fault must not affect the host.
+Use trusted HTML and local font files. Input is limited to 15 MiB of UTF-8. Each PDF is a managed copy. Dispose the renderer after all requests finish. Use process isolation if a native fault must not affect the host.
 
-See [the repository](https://github.com/CodedByYou/foliwarp/tree/main/bindings) for build, local installation and verification steps.
+See [the binding guide](https://github.com/CodedByYou/foliwarp/tree/main/bindings) for installation and verification.

@@ -1,0 +1,56 @@
+name: Test .NET on Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/windows-x64]
+    paths: ['bindings/dotnet/**', '.github/workflows/windows-bindings.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Get the native build with matching sources
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $runs = gh run list --workflow windows-native.yml --branch release/windows-x64 --limit 20 --json headSha,databaseId,status,conclusion | ConvertFrom-Json
+          foreach ($run in $runs) {
+            if ($run.status -eq 'completed' -and $run.conclusion -ne 'success') { continue }
+            git merge-base --is-ancestor $run.headSha HEAD
+            if ($LASTEXITCODE) { continue }
+            git diff --quiet $run.headSha HEAD -- src vendor Cargo.toml Cargo.lock bindings/native
+            if ($LASTEXITCODE) { continue }
+            if ($run.status -ne 'completed') {
+              gh run watch $run.databaseId --exit-status --interval 30
+              if ($LASTEXITCODE) { throw 'Native build failed' }
+            }
+            gh run download $run.databaseId --name windows-x64 --dir target
+            if ($LASTEXITCODE) { throw 'Download failed' }
+            break
+          }
+          if (!(Test-Path target/release/foliwarp_native.dll)) { throw 'Build the current Windows native sources first' }
+      - name: Pack and exercise the installed package
+        shell: pwsh
+        run: |
+          dotnet pack bindings/dotnet/Foliwarp -c Release -o packages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          bindings/dotnet/FrameworkSmoke/bin/Release/net48/FrameworkSmoke.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-Item invoice.pdf).Length -lt 100) { throw "Missing PDF output" }

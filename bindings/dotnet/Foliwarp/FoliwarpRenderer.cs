@@ -1,7 +1,11 @@
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Text;
+#if NETFRAMEWORK
+using System.Runtime.Serialization.Json;
+#else
 using System.Text.Json;
+#endif
 
 namespace Foliwarp;
 
@@ -49,12 +53,24 @@ public sealed class FoliwarpRenderer : IDisposable
     /// <summary>Load local fonts once. The renderer can serve concurrent calls.</summary>
     public FoliwarpRenderer(params string[] fontPaths)
     {
-        ArgumentNullException.ThrowIfNull(fontPaths);
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
-            throw new PlatformNotSupportedException("This Foliwarp preview supports macOS arm64.");
+        if (fontPaths is null) throw new ArgumentNullException(nameof(fontPaths));
+#if NETFRAMEWORK
+        if (IntPtr.Size != 8)
+            throw new PlatformNotSupportedException("Foliwarp requires an x64 process on Windows.");
+#else
+        if (!(OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64) &&
+            !(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64))
+            throw new PlatformNotSupportedException("Foliwarp requires macOS arm64 or Windows x64.");
+#endif
         if (fw_abi_version() != 1)
             throw new InvalidOperationException("Unsupported Foliwarp native ABI.");
+#if NETFRAMEWORK
+        using var stream = new MemoryStream();
+        new DataContractJsonSerializer(typeof(string[])).WriteObject(stream, fontPaths);
+        byte[] paths = stream.ToArray();
+#else
         byte[] paths = JsonSerializer.SerializeToUtf8Bytes(fontPaths);
+#endif
         int status = fw_create(paths, (nuint)paths.Length, out var pointer, out var result);
         handle.Initialize(pointer);
         CopyAndFree(status, result);
@@ -63,13 +79,27 @@ public sealed class FoliwarpRenderer : IDisposable
     /// <summary>Return a managed PDF byte array. Input is limited to 15 MiB of UTF-8.</summary>
     public byte[] Render(string html)
     {
-        ArgumentNullException.ThrowIfNull(html);
-        ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-        if (Utf8.GetByteCount(html) > 15 * 1024 * 1024)
+        if (html is null) throw new ArgumentNullException(nameof(html));
+        if (handle.IsClosed) throw new ObjectDisposedException(nameof(FoliwarpRenderer));
+        const int limit = 15 * 1024 * 1024;
+        // Every UTF-16 code unit needs at least one UTF-8 byte. Bound the
+        // byte count before allocating, then encode into that exact buffer.
+        int length = html.Length > limit ? html.Length : Utf8.GetByteCount(html);
+        if (length > limit)
             throw new ArgumentException("HTML exceeds 15 MiB", nameof(html));
-        byte[] input = Utf8.GetBytes(html);
+        byte[] input = Allocate(length);
+        Utf8.GetBytes(html, 0, html.Length, input, 0);
         int status = fw_render(handle, input, (nuint)input.Length, out var result);
         return CopyAndFree(status, result);
+    }
+
+    private static byte[] Allocate(int length)
+    {
+#if NETFRAMEWORK
+        return new byte[length];
+#else
+        return GC.AllocateUninitializedArray<byte>(length);
+#endif
     }
 
     private static byte[] CopyAndFree(int status, NativeBuffer result)
@@ -77,7 +107,7 @@ public sealed class FoliwarpRenderer : IDisposable
         try
         {
             int length = checked((int)result.Length);
-            byte[] bytes = GC.AllocateUninitializedArray<byte>(length);
+            byte[] bytes = Allocate(length);
             if (length > 0) Marshal.Copy(result.Data, bytes, 0, length);
             if (status != 0) throw new InvalidOperationException(Encoding.UTF8.GetString(bytes));
             return bytes;
