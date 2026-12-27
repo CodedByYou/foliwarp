@@ -18,10 +18,11 @@ fn print(assets: &AssetBundle, text: &str) -> Vec<u8> {
 fn workers_sharing_a_font_keep_glyph_order_and_pdf_mappings_independent() {
     // Separately allocated source bytes keep each reference out of the
     // shared bundle's identity-based program cache.
-    let cases = ["•▪◦", "▪•◦", "◦▪•", "◦•▪", "•▪•", "•▪"];
+    let cases = ["•▪◦", "▪•◦", "◦▪•", "◦•▪", "•▪•", "•▪", "•▪▸▾◂◦", "• ▪▸▾◂◦"];
     let expected = cases.map(|text| print(&fonts(), text));
     for (i, pdf) in expected.iter().enumerate() {
         assert!(pdf.windows(9).any(|part| part == b"/FontFile"));
+        assert!(pdf.windows(7).any(|part| part == b"/CIDSet"));
         assert!(!expected[..i].contains(pdf));
     }
 

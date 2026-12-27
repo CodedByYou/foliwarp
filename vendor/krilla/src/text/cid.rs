@@ -235,7 +235,6 @@ impl CIDFont {
         }
 
         let program = subset_font(self.font.clone(), glyph_remapper)?;
-        let num_glyphs = program.glyphs;
         let global_bbox = program.bbox;
         let font_stream = FilterStreamBuilder::new_from_deflated(&program.deflated)
             .finish(&sc.serialize_settings());
@@ -289,20 +288,7 @@ impl CIDFont {
         // The only reason we write this in the first place is that PDF/A-1b requires
         // a CIDSet.
         if !sc.serialize_settings().pdf_version().deprecates_cid_set() {
-            let cid_stream_data = {
-                // It's always guaranteed by the subsetter that CIDs start from 0 and are
-                // consecutive, so this encoding is very straight-forward.
-                let mut bytes = vec![];
-                bytes.extend([0xFFu8].repeat((num_glyphs / 8) as usize));
-                let padding = num_glyphs % 8;
-                if padding != 0 {
-                    bytes.push(!(0xFF >> padding))
-                }
-
-                bytes
-            };
-
-            let cid_stream = FilterStreamBuilder::new_from_binary_data(&cid_stream_data)
+            let cid_stream = FilterStreamBuilder::new_from_deflated(program.cid_set())
                 .finish(&sc.serialize_settings());
             let mut cid_set = chunk.stream(cid_set_ref, cid_stream.encoded_data());
             cid_stream.write_filters(cid_set.deref_mut());
@@ -418,12 +404,28 @@ pub(crate) fn base_font_name<T: Hash>(font: &Font, data: &T) -> String {
 // Store the final immutable program instead of an uncompressed
 // parsed face. Resource ids, encoding filters, ToUnicode and CIDs
 // are still produced by the requesting PDF.
-#[derive(Clone)]
 struct FontProgram {
-    deflated: Arc<Vec<u8>>,
+    deflated: Vec<u8>,
+    cid_set: std::sync::OnceLock<Box<[u8]>>,
     glyphs: u32,
     bbox: Rect,
     source_len: usize,
+}
+
+impl FontProgram {
+    // The subsetter assigns consecutive CIDs starting at zero. This bitset
+    // belongs to the subset. PDF object IDs, ASCII wrapping and ToUnicode
+    // remain document-local. PDF versions that omit CIDSet never build it.
+    fn cid_set(&self) -> &[u8] {
+        self.cid_set.get_or_init(|| {
+            let mut bits = vec![0xff; self.glyphs.div_ceil(8) as usize];
+            let remainder = self.glyphs % 8;
+            if remainder != 0 {
+                bits[(self.glyphs / 8) as usize] = !(0xff >> remainder);
+            }
+            crate::stream::deflate_encode(&bits).into_boxed_slice()
+        })
+    }
 }
 
 // Only immutable font programs can cross workers. Each local cache owns
@@ -431,7 +433,7 @@ struct FontProgram {
 struct CachedSubset {
     font: Font,
     ids: Vec<u16>,
-    value: FontProgram,
+    value: Arc<FontProgram>,
 }
 
 impl CachedSubset {
@@ -482,7 +484,7 @@ fn lookup_subset(
 }
 
 #[cfg_attr(feature = "comemo", comemo::memoize)]
-fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<FontProgram> {
+fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<FontProgram>> {
     thread_local! {
         static PROGRAMS: std::cell::RefCell<Vec<Arc<CachedSubset>>> =
             const { std::cell::RefCell::new(Vec::new()) };
@@ -550,7 +552,7 @@ fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<FontP
     Ok(value)
 }
 
-fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<FontProgram> {
+fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<FontProgram>> {
     let mut bbox: Option<Rect> = None;
 
     let variation_coordinates = font
@@ -591,12 +593,13 @@ fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Font
         KrillaError::Font(font.clone(), "failed to read font subset".to_string())
     })?;
     let embedded = face.data_for_tag(Cff::TAG).map_or(data, |cff| cff.as_bytes());
-    Ok(FontProgram {
-        deflated: Arc::new(crate::stream::deflate_encode(embedded)),
+    Ok(Arc::new(FontProgram {
+        deflated: crate::stream::deflate_encode(embedded),
+        cid_set: Default::default(),
         glyphs: font.num_glyphs(),
         bbox: bbox.unwrap_or(global_bbox),
         source_len: data.len(),
-    })
+    }))
 }
 
 #[cfg_attr(feature = "comemo", comemo::memoize)]
