@@ -93,7 +93,22 @@ impl SourceCache {
             if let Some(owned) = file.bytes.upgrade() {
                 return std::ptr::eq(owned.as_slice(), blob.data()).then_some(owned);
             }
-            let owned = Arc::new(blob.data().to_vec());
+            // A new worker can map the same system font at another address.
+            // Share immutable PDF bytes on this cold path only. Keep mapping
+            // identities thread-local and never pin a font after its last use.
+            type Bytes = alloc::vec::Vec<u8>;
+            static SHARED: Mutex<alloc::vec::Vec<std::sync::Weak<Bytes>>> =
+                Mutex::new(alloc::vec::Vec::new());
+            let mut shared = SHARED.lock().unwrap_or_else(|err| err.into_inner());
+            let owned = shared.iter().filter_map(std::sync::Weak::upgrade)
+                .find(|bytes| bytes.as_slice() == blob.data())
+                .unwrap_or_else(|| {
+                    let bytes = Arc::new(blob.data().to_vec());
+                    shared.retain(|entry| entry.strong_count() > 0);
+                    if shared.len() >= 8 { shared.remove(0); }
+                    shared.push(Arc::downgrade(&bytes));
+                    bytes
+                });
             file.bytes = Arc::downgrade(&owned);
             Some(owned)
         })
