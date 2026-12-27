@@ -37,6 +37,8 @@ The .NET benchmark used a local build of [the 0.1.1-preview.3 package](https://w
 | [leftovers8](https://github.com/rassul-red/napkin-canvas/blob/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages/leftovers8.html) | 11 | 2.599 | 2.722 | 6.192 | 6.753 |
 | **All documents** | 91 | 2.801 | 14.517 | 4.491 | 14.939 |
 
+**Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching. We ran each document 30 times in shuffled order. A parent process timed each launch until the console app signaled that the byte array was ready. We then checked the PDF against the reference bytes. All 210 matched. The test excludes writing the PDF and shutting down the process.
+
 ### Native API · development build
 
 This run used the native C API directly. Its Apple silicon development binary had SHA-256 `e1da5b85a2db296d9f0525b000e9fd052b9aae0b7a2218c81e6dc2c10a067641`. The timings here apply to that build.

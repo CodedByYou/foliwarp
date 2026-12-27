@@ -117,6 +117,8 @@ We timed `FoliwarpRenderer.Render(html)` with the `0.1.1-preview.3` release cand
 
 The second row includes constructing the renderer and loading four local Arial fonts. Both rows include returning the PDF as a byte array. Process startup, disposal and disk output are excluded.
 
+**Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching.
+
 The seven public [Napkin Canvas fixtures](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) matched Chrome 159.0.8154.113 in all 1,820 page comparisons. We checked RGB pixels with PDFium in three configurations, Poppler and Apple Quartz. These results cover the tested documents, fonts and platform. Check your own templates on your deployment target.
 
 [Source and binding guide](https://github.com/CodedByYou/foliwarp/tree/main/bindings)
