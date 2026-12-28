@@ -48,6 +48,24 @@ class BindingTests(unittest.TestCase):
             )
         self.assertTrue(caption("caption") == caption("table.prices > caption"))
 
+    def test_caption_cascade_across_stylesheets(self):
+        def render(styles):
+            return self.renderer.render(
+                "<!doctype html>" + styles
+                + '<table class="prices"><caption>Heading</caption>'
+                '<tr><td>Product</td></tr></table>'
+            )
+
+        base = "<style>caption{text-align:right}</style>"
+        override = "<style>table.prices > caption{text-align:left}</style>"
+        decor = "<style>table > caption{background-color:#fac878;padding-left:10px}</style>"
+        reference = render(
+            "<style>caption{text-align:left;background-color:#fac878;padding-left:10px}</style>"
+        )
+        self.assertTrue(render(override + base + decor) == reference)
+        self.assertTrue(render(base + override + decor) == reference)
+        self.assertTrue(render(base + override) != reference)
+
     def test_float_margin_does_not_move_paragraphs(self):
         def text(margin):
             return self.renderer.render(

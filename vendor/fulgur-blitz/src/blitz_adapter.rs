@@ -2478,6 +2478,9 @@ impl DomPass for CaptionRestructurePass {
                 ("font-family", L::FontFamily), ("line-height", L::LineHeight),
                 ("color", L::Color), ("margin-top", L::MarginTop),
                 ("margin-bottom", L::MarginBottom),
+                ("background-color", L::BackgroundColor),
+                ("padding-top", L::PaddingTop), ("padding-right", L::PaddingRight),
+                ("padding-bottom", L::PaddingBottom), ("padding-left", L::PaddingLeft),
             ]);
             // The outer table margins surround both the grid and caption.
             let margins = values(table_id, &[("margin-top", L::MarginTop), ("margin-bottom", L::MarginBottom)]);
