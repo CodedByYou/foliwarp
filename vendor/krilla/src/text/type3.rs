@@ -398,7 +398,15 @@ impl Type3Font {
         };
 
         let cmap_stream = cmap.finish();
-        let mut cmap = chunk.cmap(cmap_ref, &cmap_stream);
+        // CMap programs are PDF streams too. Only their transport encoding
+        // changes. Preserve the Unicode sequences and writing mode verbatim.
+        let encoded = if cfg!(feature = "compact-pdf") && sc.serialize_settings().compress_content_streams {
+            FilterStreamBuilder::new_auto_compressed(&cmap_stream)
+        } else {
+            FilterStreamBuilder::new_from_uncompressed(&cmap_stream)
+        }.finish(&sc.serialize_settings());
+        let mut cmap = chunk.cmap(cmap_ref, encoded.encoded_data());
+        encoded.write_filters(cmap.deref_mut().deref_mut());
         cmap.writing_mode(WMode::Horizontal);
         cmap.finish();
 

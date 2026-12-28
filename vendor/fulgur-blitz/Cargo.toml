@@ -11,6 +11,7 @@ keywords = ["pdf", "html", "css", "converter"]
 categories = ["text-processing"]
 
 [features]
+compact-pdf = ["krilla/compact-pdf"]
 chrome-print = ["blitz-dom/headless-pdf", "krilla/chrome-print"]
 ## Enable rayon-based thread parallelism in `Engine::render_batch`.
 parallel = ["dep:rayon"]

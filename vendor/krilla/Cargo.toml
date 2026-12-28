@@ -33,6 +33,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/LaurenzV/krilla"
 
 [features]
+compact-pdf = []
 chrome-print = []
 comemo = ["dep:comemo"]
 default = [

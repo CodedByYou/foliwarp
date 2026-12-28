@@ -314,7 +314,28 @@ impl FilterStream<'_> {
 
 #[cfg_attr(feature = "comemo", comemo::memoize)]
 fn deflate_encode_memoized(data: &[u8]) -> Vec<u8> {
+    // Large drawing streams have repeated paths, graphics states and text
+    // operators. Keep the fast path for short streams and image payloads.
+    #[cfg(feature = "compact-pdf")]
+    if data.len() >= 16384 {
+        use libdeflater::{CompressionLvl, Compressor};
+        thread_local! {
+            static CONTENT: std::cell::RefCell<Compressor> = std::cell::RefCell::new(
+                Compressor::new(CompressionLvl::new(3).unwrap())
+            );
+        }
+        if let Some(output) = CONTENT.with_borrow_mut(|c| compress_member(c, data)) {
+            return output;
+        }
+    }
     deflate_encode(data)
+}
+
+fn compress_member(engine: &mut libdeflater::Compressor, data: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = vec![0; engine.zlib_compress_bound(data.len())];
+    let len = engine.zlib_compress(data, &mut buf).ok()?;
+    buf.truncate(len);
+    Some(buf)
 }
 
 pub(crate) fn deflate_encode(data: &[u8]) -> Vec<u8> {
@@ -329,12 +350,7 @@ pub(crate) fn deflate_encode(data: &[u8]) -> Vec<u8> {
                 Compressor::new(CompressionLvl::new(1).unwrap())
             );
         }
-        if let Some(encoded) = DEFLATER.with_borrow_mut(|engine| {
-            let mut buf = vec![0; engine.zlib_compress_bound(data.len())];
-            let len = engine.zlib_compress(data, &mut buf).ok()?;
-            buf.truncate(len);
-            Some(buf)
-        }) {
+        if let Some(encoded) = DEFLATER.with_borrow_mut(|c| compress_member(c, data)) {
             return encoded;
         }
     }
