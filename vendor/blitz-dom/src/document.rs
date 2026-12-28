@@ -173,6 +173,8 @@ pub struct BaseDocument {
 
     // Parley contexts
     /// A Parley font context
+    #[cfg(all(feature = "headless-pdf", feature = "svg"))]
+    pub(crate) svg_fonts: crate::svg_fonts::Sources,
     pub(crate) font_ctx: Arc<Mutex<parley::FontContext>>,
     /// A Parley layout context
     pub(crate) layout_ctx: parley::LayoutContext<TextBrush>,
@@ -413,6 +415,8 @@ impl BaseDocument {
             }))));
         let mut doc = Self {
             print_styles,
+            #[cfg(all(feature = "headless-pdf", feature = "svg"))]
+            svg_fonts: Default::default(),
             embedded_font_bytes: 0,
             print_inline_size: None,
             print_block_size: None,

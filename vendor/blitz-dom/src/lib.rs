@@ -38,6 +38,8 @@ const NON_INCREMENTAL: bool = !INCREMENTAL;
 mod document;
 #[cfg(feature = "headless-pdf")]
 mod print_media;
+#[cfg(all(feature = "headless-pdf", feature = "svg"))]
+mod svg_fonts;
 
 /// The nodes themsleves, and their data.
 pub mod node;

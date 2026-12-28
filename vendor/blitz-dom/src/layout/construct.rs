@@ -125,7 +125,11 @@ pub(crate) fn collect_layout_children(
                 doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
 
-            match crate::util::parse_svg(outer_html.as_bytes()) {
+            #[cfg(feature = "headless-pdf")]
+            let image = doc.svg_fonts.parse(outer_html.as_bytes());
+            #[cfg(not(feature = "headless-pdf"))]
+            let image = crate::util::parse_svg(outer_html.as_bytes());
+            match image {
                 Ok(svg) => {
                     doc.get_node_mut(container_node_id)
                         .unwrap()
