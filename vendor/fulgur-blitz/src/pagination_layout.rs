@@ -3076,7 +3076,7 @@ fn fragment_repeating_table(
             (gap > 0.0 && gap <= half.ceil()).then_some(gap)
         }).unwrap_or(0.0);
     let mut table_pages = BTreeMap::<u32, f32>::new();
-    for (node_id, mut source) in body_geometry {
+    for (&node_id, source) in &mut body_geometry {
         source.fragments.sort_by_key(|fragment| fragment.page_index);
         if node_id == header.table_id {
             // Keep a zero-height slice only where body content shares the page
@@ -3110,9 +3110,31 @@ fn fragment_repeating_table(
                 fragment.y = (fragment.y.to_f32() + header.band_height_px + extra).as_px();
             }
         }
-        let target = geometry.entry(node_id).or_default();
-        target.is_repeat |= source.is_repeat;
-        target.fragments.extend(source.fragments);
+        // Only fragments and repetition cross this boundary. Phase and
+        // resume metadata belong to the parent pagination pass.
+        source.local_y = f32::NAN;
+        source.physical = false;
+        source.resume_units = 0;
+    }
+    // Keep the larger tree in place. In particular, a long table near the
+    // start of a document already owns the final fragment buffers.
+    let prefix_is_smaller = geometry.len() < body_geometry.len();
+    if prefix_is_smaller {
+        std::mem::swap(geometry, &mut body_geometry);
+    }
+    for (id, mut incoming) in body_geometry {
+        use std::collections::btree_map::Entry;
+        match geometry.entry(id) {
+            Entry::Vacant(slot) => { slot.insert(incoming); }
+            Entry::Occupied(mut slot) => {
+                let prefix = slot.get_mut();
+                if prefix_is_smaller {
+                    std::mem::swap(prefix, &mut incoming);
+                }
+                prefix.is_repeat |= incoming.is_repeat;
+                prefix.fragments.extend(incoming.fragments);
+            }
+        }
     }
 
     table_pages.entry(first_page).or_insert_with(|| {
