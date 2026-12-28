@@ -76,3 +76,63 @@ fn nested_print_styles_do_not_leak_between_documents() {
         assert_eq!(b,paint("yellow"));
     }
 }
+
+#[test]
+fn repeated_heading_respects_middle_and_last_sheet_padding() {
+    // The source heading is 24.296875px tall. Its edges snap separately.
+    // Keep the reservation fractional until the resumed item's final snap.
+    let paint = |middle: &str, last: &str| {
+        let html = format!(
+            r#"<!doctype html><style>
+            @page {{size:400px 400px;margin:40px}}
+            body {{margin:0}} .intro {{height:55.5px}}
+            .heading {{height:24.296875px;background:red}}
+            .item {{height:216px;margin-top:4px;background:blue;break-inside:avoid}}
+            .pagedjs_page:not(:first-child) .pagedjs_page_content > div {{padding-top:{middle}px}}
+            .pagedjs_page:last-child .pagedjs_page_content > div {{padding-top:{last}px}}
+            </style><div class="intro"></div><section data-repeat-container="true">
+            <div class="heading" data-repeat-element="true"></div>
+            <div class="item"></div><div class="item"></div><div class="item"></div></section>"#
+        );
+        render_with_options(&html, AssetBundle::new(), RenderOptions { paged_js: true }).unwrap()
+    };
+    let original = paint("0", "0");
+    assert_ne!(original, paint("1", "0"));
+    assert_ne!(original, paint("0", "1"));
+    // 24.296875 + 4 + .25 rounds to 29, and with 2.5 it rounds to 31.
+    assert_eq!(paint("0.25", "2.5"), paint("1", "3"));
+    assert_eq!(original, paint("0.125", "0.125"));
+}
+
+#[test]
+fn bottom_aligned_text_keeps_its_sheet_origin_across_upstream_changes() {
+    let mut fonts = AssetBundle::new();
+    fonts
+        .add_font_bytes(include_bytes!("../vendor/blitz-dom/assets/moz-bullet-font.otf").to_vec())
+        .unwrap();
+    let print = |height: f32| {
+        let html = format!(
+            r#"<!doctype html><style>
+            @page {{size:400px 400px;margin:40.34375px 40px 40.296875px}}
+            @page:first {{margin-top:40px}}
+            body {{margin:0;font:10px/13px Bullet}}
+            .cover {{height:260px}}
+            .item {{height:{height}px;break-inside:avoid}}
+            .pagedjs_page:last-child article {{
+                display:flex;flex-direction:column;height:calc(100% - 5.625px)
+            }}
+            footer {{margin-top:auto;display:grid;padding-top:16px}}
+            .empty {{height:15.59375px}}
+            </style><article><div class="cover"></div><div class="item"></div>
+            <footer><div><div class="empty"></div><div>•</div></div></footer></article>"#
+        );
+        render_with_options(&html, fonts.clone(), RenderOptions { paged_js: true }).unwrap()
+    };
+    // The auto margin absorbs the difference. On the second sheet the
+    // text origin is 301.375px, which only snaps to 302 with its page phase.
+    let expected = print(110.);
+    assert!(expected.windows(9).any(|p| p == b"/FontFile"));
+    for h in [110.5, 110.625, 110.75, 110.875] {
+        assert!(print(h) == expected, "footer moved at {h}px");
+    }
+}

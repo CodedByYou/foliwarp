@@ -1073,21 +1073,22 @@ impl Engine {
                 origin - (m.top / 0.75).round()
             }).collect();
         }
+        let mut sheet_insets = crate::pagination_layout::SheetInsets::default();
         if self.paged_js && total_pages > 1 && page_counters.is_none() && !needs_anchor_map_for_pass_two {
             if gcpm.cleaned_css.contains(".pagedjs_page:first-child") {
                 crate::blitz_adapter::resolve_first_sheet(&mut doc, &mut pagination_geometry,&column_styles,
                     resolved_content_width_pt/0.75,resolved_content_height_pt/0.75,&gcpm.cleaned_css,fonts,self.system_fonts);
             }
-            crate::blitz_adapter::finish_last_column(&doc, &mut pagination_geometry, total_pages-1,
+            crate::blitz_adapter::resolve_continuation_sheets(&doc, &mut pagination_geometry, total_pages-1,
                 resolved_content_width_px,running_store.sheet_names.get(&(total_pages as usize - 1))
                     .and_then(|name| running_store.named_heights.get(name).copied())
                     .or(running_store.continuation_height).unwrap_or(resolved_content_height_px),
                 &running_store.baseline_phase,
-                &gcpm.cleaned_css,fonts,self.system_fonts);
+                &gcpm.cleaned_css,fonts,self.system_fonts, &mut sheet_insets);
         }
         if self.paged_js && total_pages > 1 && !running_store.baseline_phase.is_empty() {
             crate::pagination_layout::rebase_sheet_groups(
-                &doc, &mut pagination_geometry, &column_styles, &running_store.baseline_phase,
+                &doc, &mut pagination_geometry, &column_styles, &running_store.baseline_phase, sheet_insets,
             );
         }
         let collected_anchor_map = if needs_anchor_map_for_pass_two {

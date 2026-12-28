@@ -9990,31 +9990,40 @@ fn sheet_sibling_css(css: &str) -> String {
     out
 }
 
-pub(crate) fn finish_last_column(
+pub(crate) fn resolve_continuation_sheets(
     doc: &HtmlDocument,
     table: &mut crate::pagination_layout::PaginationGeometryTable,
     page: u32, width: f32, height: f32, phases: &[f32], css: &str, fonts: &[Arc<Vec<u8>>], system_fonts: bool,
+    insets: &mut crate::pagination_layout::SheetInsets,
 ) {
     use crate::units::F32Units;
-    if !css.contains(".pagedjs_page:last-child") { return; }
     let phase = phases.get(page as usize).copied().unwrap_or_default();
-    let Some(mut id) = find_element_by_tag(doc,"body") else {return};
-    let mut chain = Vec::new();
-    for _ in 0..crate::MAX_DOM_DEPTH {
-        let Some(parent) = doc.get_node(id) else {return};
-        let Some(child) = parent.children.iter().rev().filter_map(|&i|doc.get_node(i))
-            .find(|n| n.final_layout.size.height > 0. && n.element_data().is_some()) else {return};
-        chain.push(child);
-        id = child.id;
-        if child.style.margin.top.is_auto() {break;}
-    }
-    let Some(item) = chain.last() else {return};
-    if !item.style.margin.top.is_auto() || item.style.margin.bottom.is_auto() {return;}
-    let Some(g) = table.get(&id) else {return};
-    let [piece] = g.fragments.as_slice() else {return};
-    if piece.page_index != page || piece.height.to_f32() <= 0. {return;}
-    let h = item.unrounded_layout.size.height;
-    let top = piece.y.to_f32();
+    // The generated wrapper owns its padding even on sheets without a
+    // bottom-aligned item. Share the style/layout pass with the footer.
+    let footer = (|| {
+        if !css.contains(".pagedjs_page:last-child") { return None; }
+        let Some(mut id) = find_element_by_tag(doc,"body") else {return None};
+        let mut chain = Vec::new();
+        for _ in 0..crate::MAX_DOM_DEPTH {
+            let Some(parent) = doc.get_node(id) else {return None};
+            let Some(child) = parent.children.iter().rev().filter_map(|&i|doc.get_node(i))
+                .find(|n| n.final_layout.size.height > 0. && n.element_data().is_some()) else {return None};
+            chain.push(child);
+            id = child.id;
+            if child.style.margin.top.is_auto() {break;}
+        }
+        let Some(item) = chain.last() else {return None};
+        if !item.style.margin.top.is_auto() || item.style.margin.bottom.is_auto() {return None;}
+        let Some(g) = table.get(&id) else {return None};
+        let [piece] = g.fragments.as_slice() else {return None};
+        if piece.page_index != page || piece.height.to_f32() <= 0. {return None;}
+        let h = item.unrounded_layout.size.height;
+        let top = piece.y.to_f32();
+        Some((chain, id, h, top))
+    })();
+    let measure_wrapper = css.contains(".pagedjs_page_content") && table.values().any(|g| g.is_repeat);
+    if footer.is_none() && !measure_wrapper { return; }
+    let h = footer.as_ref().map_or(0., |(_, _, h, _)| *h);
     let band = table.iter().find_map(|(&nid,g)| {
         if !g.is_repeat || !g.fragments.iter().any(|f| f.page_index==page && f.y.to_f32()==0.) {
             return None;
@@ -10029,12 +10038,17 @@ pub(crate) fn finish_last_column(
         lowered = sheet_sibling_css(css);
         lowered.as_str()
     } else {css};
+    // A :last-child rule must not affect the middle-sheet measurement.
+    let middle = if measure_wrapper && page > 1 {
+        r#"<div class="pagedjs_page"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-middle"></div></div></div></div></div></div>"#
+    } else { "" };
     let markup = format!(r#"<!doctype html><html><head><style>{css}
       :where(html,body,.pagedjs_pages,.pagedjs_page,.pagedjs_sheet,.pagedjs_pagebox,.pagedjs_area,.pagedjs_page_content,.pagedjs_page_content>div){{height:100%}}
       [data-fw-measure]{{box-sizing:border-box!important;height:{h}px!important;flex-shrink:0!important}}
-      </style></head><body style="margin:0"><div class="pagedjs_pages" style="height:{height}px"><div class="pagedjs_page"></div><div class="pagedjs_page"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-end"></div></div></div></div></div></div></div></body></html>"#);
+      </style></head><body style="margin:0"><div class="pagedjs_pages" style="height:{height}px"><div class="pagedjs_page"></div>{middle}<div class="pagedjs_page" id="fw-last"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-end"></div></div></div></div></div></div></div></body></html>"#);
     let mut probe = parse_inner(&markup,width,height as u32,fonts,system_fonts,None,None);
-    let Some(mut cursor) = probe.get_element_by_id("fw-end") else {return};
+    let Some(wrapper) = probe.get_element_by_id("fw-end") else {return};
+    let mut cursor = wrapper;
     let mut copies = Vec::new();
     {
         let mut dom = probe.mutate();
@@ -10071,19 +10085,30 @@ pub(crate) fn finish_last_column(
                 }
             }
         }
-        for node in chain {
-            let Some(el) = node.element_data() else {return};
-            let mut attrs: Vec<_> = el.attrs().iter().filter(|a|
-                matches!(a.name.local.as_ref(),"id"|"dir"|"style"|"class")).cloned().collect();
-            if node.id == id {
-                attrs.push(blitz_dom::Attribute{name:make_qual_name("data-fw-measure"),value:String::new()});
+        if let Some((chain, id, _, _)) = &footer {
+            for node in chain {
+                let Some(el) = node.element_data() else {return};
+                let mut attrs: Vec<_> = el.attrs().iter().filter(|a|
+                    matches!(a.name.local.as_ref(),"id"|"dir"|"style"|"class")).cloned().collect();
+                if node.id == *id {
+                    attrs.push(blitz_dom::Attribute{name:make_qual_name("data-fw-measure"),value:String::new()});
+                }
+                let child = dom.create_element(el.name.clone(),attrs);
+                dom.append_children(cursor,&[child]);
+                cursor = child;
             }
-            let child = dom.create_element(el.name.clone(),attrs);
-            dom.append_children(cursor,&[child]);
-            cursor = child;
         }
     }
     resolve(&mut probe);
+    if measure_wrapper {
+        let inset = |id| probe.get_node(id).map_or(0., |n| {
+            let raw = &n.unrounded_layout;
+            raw.padding.top + raw.border.top
+        });
+        insets.last = inset(wrapper);
+        insets.middle = probe.get_element_by_id("fw-middle").map_or(0., inset);
+    }
+    let Some((_, id, _, top)) = footer else { return };
     for &(source, copy) in &copies {
         let Some(measurement) = probe.get_node(copy) else {continue};
         let Some(g) = table.get_mut(&source) else {continue};
@@ -10106,8 +10131,11 @@ pub(crate) fn finish_last_column(
     if parent.style.display != taffy::Display::Flex || parent.style.flex_direction != taffy::FlexDirection::Column
         || !measured.style.margin.top.is_auto() {return;}
     let mut target = 0.;
+    // Ancestors above the last sheet include any preceding probe pages.
+    let last = probe.get_element_by_id("fw-last");
     let mut node = Some(measured);
     while let Some(n) = node {
+        if Some(n.id) == last { break; }
         target += n.unrounded_layout.location.y;
         node = n.parent.and_then(|p|probe.get_node(p));
     }
@@ -10121,6 +10149,10 @@ pub(crate) fn finish_last_column(
     while let Some((next,y)) = stack.pop() {
         if let Some(record) = table.get_mut(&next) {
             for f in record.fragments.iter_mut().filter(|f|f.page_index == page) {
+                // The auto margin has been resolved against this sheet. A
+                // phase crossing a pixel boundary must not restore the old
+                // stitched text origin inside the relocated subtree.
+                record.physical = true;
                 record.local_y = y;
                 f.y = (y + phase).round().as_px();
             }

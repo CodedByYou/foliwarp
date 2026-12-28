@@ -12344,6 +12344,12 @@ fn place_column_item(
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct SheetInsets {
+    pub middle: f32,
+    pub last: f32,
+}
+
 /// A new sheet starts a new pixel grid. Preserve the measured inter-item
 /// distances within a serial flow and snap both edges against that sheet.
 /// Break decisions and the extents of split boxes remain with pagination.
@@ -12352,6 +12358,7 @@ pub(crate) fn rebase_sheet_groups(
     parts: &mut PaginationGeometryTable,
     styles: &crate::column_css::ColumnStyleTable,
     phases: &[f32],
+    insets: SheetInsets,
 ) {
     // Only containers with a break can introduce a new local origin.
     // Scan the existing fragment records once instead of looking up
@@ -12426,10 +12433,16 @@ pub(crate) fn rebase_sheet_groups(
                         {
                             continue;
                         }
-                        // The reservation already includes the rounded band.
-                        // Recover its fractional contribution exactly once.
-                        let h = header.unrounded_layout.size.height;
-                        start += h - h.round();
+                        // Replace the actual snapped reservation. Its height
+                        // is the difference of two snapped edges, which can
+                        // differ from rounding the height in isolation.
+                        let inset = if page as usize + 1 == phases.len() {
+                            insets.last
+                        } else {
+                            insets.middle
+                        };
+                        start += header.unrounded_layout.size.height
+                            - header.final_layout.size.height + inset;
                     }
                     let base = raw - start;
                     anchor = Some((page, base));
