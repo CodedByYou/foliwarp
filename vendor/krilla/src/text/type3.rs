@@ -400,7 +400,7 @@ impl Type3Font {
         let cmap_stream = cmap.finish();
         // CMap programs are PDF streams too. Only their transport encoding
         // changes. Preserve the Unicode sequences and writing mode verbatim.
-        let encoded = if cfg!(feature = "compact-pdf") && sc.serialize_settings().compress_content_streams {
+        let encoded = if cfg!(feature = "compact-streams") && sc.serialize_settings().compress_content_streams {
             FilterStreamBuilder::new_auto_compressed(&cmap_stream)
         } else {
             FilterStreamBuilder::new_from_uncompressed(&cmap_stream)

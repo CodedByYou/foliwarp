@@ -9,7 +9,8 @@ repository = "https://github.com/CodedByYou/foliwarp"
 publish = false
 
 [features]
-compact-pdf = ["fulgur-blitz/compact-pdf"]
+compact-streams = ["fulgur-blitz/compact-streams"]
+compact-pdf = ["compact-streams", "fulgur-blitz/compact-pdf"]
 
 [dependencies]
 fulgur-blitz = { path = "vendor/fulgur-blitz", features = ["chrome-print"] }

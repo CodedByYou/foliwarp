@@ -321,7 +321,7 @@ fn deflate_encode_memoized(data: &[u8]) -> Vec<u8> {
         use libdeflater::{CompressionLvl, Compressor};
         thread_local! {
             static CONTENT: std::cell::RefCell<Compressor> = std::cell::RefCell::new(
-                Compressor::new(CompressionLvl::new(3).unwrap())
+                Compressor::new(CompressionLvl::new(4).unwrap())
             );
         }
         if let Some(output) = CONTENT.with_borrow_mut(|c| compress_member(c, data)) {

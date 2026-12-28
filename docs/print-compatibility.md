@@ -59,11 +59,17 @@ paragraphs and intrinsic SVG sizing.
 
 ## Optional compression
 
-For a local CLI build, use `cargo build --release --features compact-pdf`.
-For the C library, use
-`cargo build --release -p foliwarp-native --features foliwarp/compact-pdf`.
+| Cargo feature | What changes |
+| --- | --- |
+| Default build | Standard PDF stream compression |
+| `compact-streams` | Share repeated page transforms, encode two-byte glyph strings as hexadecimal, and compress eligible Unicode maps |
+| `compact-pdf` | Apply the same changes and use stronger deflate for large drawing streams |
 
-This build compresses eligible Unicode maps and increases the deflate level
-for large drawing streams. It keeps image data and text mappings intact.
-PDF bytes and document identifiers can change. Check the CPU cost on your
-documents before enabling it. The default build prioritizes render latency.
+For the CLI, run `cargo build --release --features compact-streams`.
+For the C library, run
+`cargo build --release -p foliwarp-native --features foliwarp/compact-streams`.
+Substitute `compact-pdf` when reducing file size takes priority over CPU time.
+
+Both options preserve transform order and glyph positions. They leave image
+samples intact. Each option changes PDF bytes and can change document IDs.
+Benchmark your own documents, especially when latency matters.

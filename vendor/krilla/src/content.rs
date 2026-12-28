@@ -39,6 +39,19 @@ use crate::text::{Font, FontContainer, FontIdentifier, PdfFont, PDF_UNITS_PER_EM
 use crate::text::{Glyph, GlyphId};
 use crate::util::{calculate_stroke_bbox, NameExt};
 
+#[cfg(feature = "compact-streams")]
+struct HexPair([u8; 2]);
+
+#[cfg(feature = "compact-streams")]
+impl pdf_writer::Primitive for HexPair {
+    fn write(self, buf: &mut pdf_writer::Buf) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let [a, b] = self.0;
+        buf.extend([b'<', HEX[(a >> 4) as usize], HEX[(a & 15) as usize],
+            HEX[(b >> 4) as usize], HEX[(b & 15) as usize], b'>']);
+    }
+}
+
 pub(crate) struct Decimal<'a>(pub(crate) &'a str);
 
 // Skia emits DeviceRGB operands at four decimal places. Some readers
@@ -113,6 +126,8 @@ pub(crate) struct ContentBuilder {
     validation_errors: HashSet<ValidationError>,
     root_transform: Transform,
     sheet_flip: Option<String>,
+    #[cfg(feature = "compact-streams")]
+    device_scope: bool,
     grid: Option<Box<PrintGrid>>,
     pub(crate) print_inline_origin: f32,
     pub(crate) page_text_origin: Option<(f32,f32)>,
@@ -160,6 +175,8 @@ impl ContentBuilder {
             },
             print_scale: None,
             grid: None,
+            #[cfg(feature = "compact-streams")]
+            device_scope: false,
             print_inline_origin: 0.,
             page_text_origin: None,
             print_viewport: None,
@@ -175,6 +192,48 @@ impl ContentBuilder {
             scratch: Vec::new(),
             active_marked_content: false,
         }
+    }
+
+    // Reuse the exact page flip and device scale across adjacent top-level
+    // operations. Local transforms and paint parameters still get their own
+    // q/Q pair. Never cross a clip, a marked-content span or a point-space op.
+    #[cfg(feature = "compact-streams")]
+    fn device_space(&mut self, units: PaintUnits) -> bool {
+        if units == PaintUnits::Points || self.sheet_flip.is_none()
+            || self.print_viewport.is_some() || self.active_marked_content
+            || self.content.state_nesting_depth() != usize::from(self.device_scope)
+        {
+            self.end_device_space();
+            return false;
+        }
+        if !self.device_scope {
+            self.content.save_state();
+            self.emit_root();
+            self.content.op("cm").operand(Decimal("0.23999999 0 0 0.23999999 0 0"));
+            self.device_scope = true;
+        }
+        true
+    }
+
+    #[inline]
+    fn end_device_space(&mut self) {
+        #[cfg(feature = "compact-streams")]
+        if self.device_scope {
+            self.content.restore_state();
+            self.device_scope = false;
+        }
+    }
+
+    #[inline]
+    fn show_glyph_bytes(&mut self) {
+        // The common CID case is one big-endian two-byte id. Serialize it
+        // directly, avoiding PDF string balancing and octal escapes.
+        #[cfg(feature = "compact-streams")]
+        if let [a,b] = self.scratch.as_slice() {
+            self.content.op("Tj").operand(HexPair([*a,*b]));
+            return;
+        }
+        self.content.show(Str(&self.scratch));
     }
 
     fn emit_root(&mut self) {
@@ -375,7 +434,8 @@ impl ContentBuilder {
         }
     }
 
-    pub(crate) fn finish(self, sc: &mut SerializeContext) -> Stream {
+    pub(crate) fn finish(mut self, sc: &mut SerializeContext) -> Stream {
+        self.end_device_space();
         let buf = self.content.finish();
         sc.register_limits(buf.limits());
 
@@ -390,6 +450,7 @@ impl ContentBuilder {
     }
 
     fn start_marked_content_prelude(&mut self) {
+        self.end_device_space();
         if self.active_marked_content {
             panic!("can't start marked content twice");
         }
@@ -738,6 +799,7 @@ impl ContentBuilder {
     }
 
     pub(crate) fn push_clip_path(&mut self, path: &Path, clip_rule: &FillRule) {
+        self.end_device_space();
         self.content_save_state();
         let root = self.root_transform.to_pdf_transform();
         // Never subtract a fractional clip edge from the full sheet height
@@ -773,6 +835,7 @@ impl ContentBuilder {
     }
 
     pub(crate) fn push_ink_clip(&mut self, path: &Path) {
+        self.end_device_space();
         let flip = self.root_transform.to_pdf_transform();
         if self.grid.is_some() && self.print_scale.is_none()
             && path.verbs().chunks(5).all(|v| matches!(v, [PathVerb::Move, PathVerb::Line,
@@ -824,6 +887,7 @@ impl ContentBuilder {
     }
 
     pub(crate) fn push_mask_clip(&mut self, path: &Path) {
+        self.end_device_space();
         // The page flip is its own inverse. Emit it separately so small
         // local edges retain their precision, as for the fills they clip.
         let flip = self.root_transform;
@@ -1168,14 +1232,14 @@ impl ContentBuilder {
                         || (before.text_range() != g.text_range()
                             && (!mapped(before.glyph_id(), before.text_range())
                                 || !mapped(g.glyph_id(), g.text_range()))) {
-                        self.content.show(Str(&self.scratch));
+                        self.show_glyph_bytes();
                         self.scratch.clear();
                     }
                 }
 
                 if !keep {
                     if !self.scratch.is_empty() {
-                        self.content.show(Str(&self.scratch));
+                        self.show_glyph_bytes();
                         self.scratch.clear();
                     }
                     if let Some((previous,y)) = state.previous {
@@ -1207,7 +1271,7 @@ impl ContentBuilder {
                 id.encode_into(&mut self.scratch);
                 *cur_x += g.x_advance(size);
             }
-            if !self.scratch.is_empty() { self.content.show(Str(&self.scratch)); }
+            if !self.scratch.is_empty() { self.show_glyph_bytes(); }
             return;
         }
 
@@ -1229,7 +1293,7 @@ impl ContentBuilder {
             for g in glyphs {
                 let id = pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap();
                 if reset {
-                    self.content.show(Str(&self.scratch));
+                    self.show_glyph_bytes();
                     self.scratch.clear();
                     let now = pen as f32 / 65536.;
                     self.content.op("Td").operand(now - previous).operand(0);
@@ -1262,7 +1326,7 @@ impl ContentBuilder {
                 pen += (advance * 65536.) as i64;
                 *cur_x += g.x_advance(size);
             }
-            self.content.show(Str(&self.scratch));
+            self.show_glyph_bytes();
             return;
         }
 
@@ -1904,6 +1968,10 @@ impl ContentBuilder {
         op: impl FnOnce(&mut Self, &mut SerializeContext),
         sc: &mut SerializeContext,
     ) {
+        #[cfg(feature = "compact-streams")]
+        let shared = self.device_space(units);
+        #[cfg(not(feature = "compact-streams"))]
+        let shared = false;
         self.save_graphics_state();
         self.content_save_state();
 
@@ -1913,11 +1981,19 @@ impl ContentBuilder {
         // would otherwise be subtracted from a much larger page height in f32.
         if units == PaintUnits::Stitched {
             let grid = self.grid.as_ref().unwrap();
-            self.content.op("cm").operand(Decimal(if self.inner_clip.last()==Some(&true) {&grid.inner_matrix} else {&grid.matrix}));
+            let matrix = if shared {
+                // The last cm retains the exact fractional stitched offset.
+                grid.matrix.rsplit_once('\n').unwrap().1
+            } else if self.inner_clip.last() == Some(&true) {
+                &grid.inner_matrix
+            } else {
+                &grid.matrix
+            };
+            self.content.op("cm").operand(Decimal(matrix));
         } else if units != PaintUnits::Points {
             if let Some(clip) = self.print_viewport.as_ref().filter(|_|self.inner_clip.last()!=Some(&true)) {
                 self.content.op("n").operand(Decimal(clip));
-            } else {
+            } else if !shared {
                 if self.root_transform != Transform::identity() { self.emit_root(); }
                 self.content.op("cm").operand(Decimal("0.23999999 0 0 0.23999999 0 0"));
             }
