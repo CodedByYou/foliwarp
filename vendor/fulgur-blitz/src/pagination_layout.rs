@@ -851,8 +851,11 @@ impl<'a> PaginationLayoutTree<'a> {
                 && layout.padding.top + layout.padding.bottom + layout.border.top + layout.border.bottom > 0.
                 && child.style.size.height.is_auto() && child.style.max_size.height.is_auto()
                 && cursor_y + child_h <= self.page_height_px
-                && l.layout.height() + layout.padding.top + layout.padding.bottom
-                    + layout.border.top + layout.border.bottom <= child_h);
+                // A snapped box can be shorter than its fractional text + insets
+                // by construction. Test logical overflow before snapping, or the
+                // line-only path will drop both insets from the next sibling's y.
+                && l.layout.height() + raw.padding.top + raw.padding.bottom
+                    + raw.border.top + raw.border.bottom <= raw.size.height);
             if !decorated_fit && lines.is_some_and(|l| l.layout.len() > 1) {
                 let line_metrics = collect_inline_line_metrics(child);
                 // fulgur-s67g Phase 2.2: if the paragraph cannot fit

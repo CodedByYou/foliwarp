@@ -1,0 +1,31 @@
+//! Independent geometry probes for Chrome 159 print layout.
+use foliwarp::{AssetBundle, render};
+
+fn page(html: &str) -> Vec<u8> {
+    render(html, AssetBundle::new()).unwrap()
+}
+
+#[test]
+fn fractional_margins_do_not_shrink_the_print_area_twice() {
+    let probe = |width: &str| {
+        page(&format!(
+            "<!doctype html><style>@page{{size:A4;margin:15mm 12mm}}body{{margin:0}}div{{height:10px;background:green;width:{width}}}</style><div></div>"
+        ))
+    };
+    let full = probe("100%");
+    assert!(full == probe("704px"));
+    assert!(full != probe("703px"));
+}
+
+#[test]
+fn auto_svg_in_a_wider_block_preserves_its_intrinsic_size() {
+    let probe = |width: &str| {
+        page(&format!(
+            r#"<!doctype html><style>svg{{display:block;max-width:100%;height:auto;{width}}}</style>
+        <div style="width:300px"><svg width="180" height="90" viewBox="0 0 180 90"><rect width="180" height="90" fill="red"/></svg><div style="height:10px;background:blue"></div></div>"#
+        ))
+    };
+    let auto = probe("");
+    assert!(auto == probe("width:180px"));
+    assert!(auto != probe("width:300px"));
+}
