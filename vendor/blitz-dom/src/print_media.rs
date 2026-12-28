@@ -1,4 +1,4 @@
-//! Print queries use the requested paper before CSS @page resolution. The
+//! Print queries use the default printer area before CSS @page resolution. The
 //! containing block and viewport units still use the resolved content area.
 //! Evaluate just the sheet-size features on a stylesheet cache miss. Leave
 //! media types, boolean combinations and cascade ordering to Stylo.
@@ -13,7 +13,7 @@ use style::{
 };
 use style_traits::ParsingMode;
 
-// Default paper in the Chrome printToPDF profile used by the renderer.
+// Letter with zero printer margins at scale 1 in our Playwright profile.
 // This input is independent of the author's @page size and margins.
 const PAPER: (u32, u32) = (816, 1056);
 

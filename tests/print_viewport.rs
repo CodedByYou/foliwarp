@@ -1,5 +1,5 @@
-//! Chrome 159 printToPDF with preferCSSPageSize and default printer settings.
-//! The device reports the requested paper, while vw and vh use the page area.
+//! Chrome 159 printToPDF with preferCSSPageSize and Playwright defaults.
+//! The device reports Letter with zero printer margins. vw and vh use the CSS page area.
 use foliwarp::{AssetBundle, render};
 
 fn sheet(css: &str) -> Vec<u8> {

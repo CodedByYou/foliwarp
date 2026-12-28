@@ -24,3 +24,21 @@ A zero difference describes the tested inputs and viewer settings. It does not i
 Ordinary font files need no extra configuration. For a trusted pipeline that prepares fonts with an `Fsrc` table, `FOLIWARP_FONT_SOURCE_DIR` can point to an absolute directory of corresponding original fonts. The first two bytes of the table give a big-endian unsigned ID. A nonzero ID selects `<id>.ttf` in that directory for outline generation. The files must share the prepared fonts' glyph numbering. Without a usable source the renderer keeps the supplied font.
 
 Set the directory before starting the process and keep the mapping immutable. Restart to change it. See [glyph outline generation](../vendor/krilla/src/text/type3.rs).
+
+## Responsive print widths
+
+Chrome 159 evaluates width and height queries against the printer's default
+page area. It subtracts the printer margins and divides by the print scale
+before the author's `@page` size or margins apply. See
+[Blink's LayoutView implementation](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/layout_view.cc#L976-L1005).
+
+The current [print media implementation](../vendor/blitz-dom/src/print_media.rs)
+models Playwright's default Letter sheet, zero printer margins and scale 1.
+This gives `@media` a width of 816 CSS pixels even when CSS sets the output
+paper to A4. The resolved CSS page area still determines `vw` and `vh`.
+[The regression test](../tests/print_viewport.rs) checks those values separately.
+
+For example, `@media (max-width: 195mm)` is false under those defaults.
+Chrome with A4 printer settings and 10 mm printer margins makes it true.
+A4 with zero printer margins makes it false again. Foliwarp does not yet
+expose a separate printer profile for these alternate settings.
