@@ -27,6 +27,7 @@ resolver = "2"
 exclude = ["vendor"]
 
 [profile.release]
+codegen-units = 1
 lto = "fat"
 strip = "symbols"
 
