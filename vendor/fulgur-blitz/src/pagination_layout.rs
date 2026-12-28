@@ -508,7 +508,7 @@ impl<'a> PaginationLayoutTree<'a> {
         let mut page_index: u32 = 0;
         let mut cursor_y: f32 = 0.0;
         let mut emitted = 0usize;
-        let page_flow = self.running_store.filter(|s|s.paged_js || !s.named_heights.is_empty());
+        let page_flow = self.running_store.filter(|s| s.paged_js || s.continuation_height.is_some() || !s.named_heights.is_empty());
         let mut remaining_repeat_budget = crate::MAX_SUBTREE_PAGE_FRAGMENTS;
         // Avoid a DOM walk for every in-flow child if the stylesheet
         // contains no forced breaks. Named pages are checked separately.
@@ -3122,13 +3122,20 @@ fn fragment_repeating_table(
         depth,
     );
 
-    let body_page_height = page_height_px - header.band_height_px - footer_height;
+    // A caption and the repeated bands may occupy the cover on
+    // their own. The first body row then uses the next sheet's capacity.
+    let next_height = page_flow.filter(|flow| !flow.paged_js && flow.named_heights.is_empty())
+        .and_then(|flow| flow.continuation_height).unwrap_or(page_height_px);
+    let capacity = |page| if page == 0 { page_height_px } else { next_height };
+    let bands = header.band_height_px + footer_height;
+    let body_page_height = capacity(first_page) - bands;
     // A continued table can be inside a separate repeating section.
     // The first sheet already includes the section in normal flow.
     let outside = page_flow.filter(|f|f.paged_js)
         .and_then(|_|enclosing_repeat_band(doc,header.table_id))
         .filter(|n|n.final_layout.size.height + first_row_reserve <= page_height_px);
     let reserve = outside.map_or(0.,|n| n.final_layout.size.height);
+    let next_body_height = next_height - bands - reserve;
     let mut body_geometry = PaginationGeometryTable::new();
     let (body_end_page, body_end_cursor) = fragment_block_subtree_inner(
         &mut body_geometry,
@@ -3142,7 +3149,7 @@ fn fragment_repeating_table(
         first_table_top,
         body_page_height,
         depth,
-        Some((footer.as_ref().map_or(header.body_cell_ids.as_slice(), |f| f.body), reserve)),
+        Some((footer.as_ref().map_or(header.body_cell_ids.as_slice(), |f| f.body), next_body_height)),
         header.body_origin_px,
         true,
         first_table_top > 0.0,
@@ -3216,7 +3223,7 @@ fn fragment_repeating_table(
                     // fragmentainer end if body content overflows.
                     let natural = table_top + fragment.height.to_f32();
                     let top = if fragment.page_index == body_end_page { natural }
-                        else { natural.min(page_height_px - footer_height) };
+                        else { natural.min(capacity(fragment.page_index) - footer_height) };
                     fragment.height = (top + footer_height - table_top).as_px();
                     footer_pages.push((fragment.page_index, top));
                 }
@@ -3392,7 +3399,7 @@ fn fragment_block_subtree_inner(
 
     // Share the same checked band reservation for breaking and placement.
     let continuation_height = match children_override {
-        Some((_, reserve)) => (reserve > 0.).then_some(page_height_px - reserve),
+        Some((_, height)) => (height > 0. && height != page_height_px).then_some(height),
         None => page_flow.and_then(|f|f.continuation_height),
     };
     let page_height_px = page_flow.and_then(|flow| {

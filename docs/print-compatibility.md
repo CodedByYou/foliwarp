@@ -74,6 +74,31 @@ onto the next page, so they retain the previous pagination path.
 See [Blink's repetition conditions](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/table/table_layout_algorithm.cc#L1143-L1186)
 and [footer placement](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/table/table_layout_algorithm.cc#L1494-L1541).
 
+When `@page :first` changes the top or bottom margin, a repeating table
+uses the next sheet’s available height for subsequent rows. Header and
+footer reservations come out of that sheet’s height. A top caption that
+moves with its table starts a new rounding origin on the fresh page.
+See [Blink’s per-page style resolution](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/page_container_layout_algorithm.cc#L275)
+and [space reserved for repeating groups](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/table/table_layout_algorithm.cc#L1081-L1084).
+
+## Inline layout and form controls
+
+For `vertical-align: sub` and `super`, the parent font size determines
+the shift. Both the glyph position and the space needed above or below
+the line change. This also applies to paragraphs split across columns.
+See [Blink’s inline baseline calculation](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/inline/inline_box_state.cc#L1381-L1397).
+
+For reproducible print layouts, declare font families on form controls and
+code elements as well as the body. Registering a font makes it available
+for selection. It does not override a browser’s default control font.
+
+The default checkbox and radio dimensions follow the Chrome 159 macOS
+print measurements. A closed single-select with direct option children
+shows the last selected option, or the first when none is selected.
+The intrinsic width of longer hidden options, grouped menus, and native
+control painting can still differ. Use explicit widths when placement of
+adjacent text matters.
+
 ## Optional compression
 
 | Cargo feature | What changes |

@@ -89,6 +89,29 @@ pub(crate) fn collect_layout_children(
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
+        // A closed menu exposes one option in the box tree. Do not
+        // change the DOM or suppress siblings in a list box.
+        if tag_name == "select" && el.attr(local_name!("multiple")).is_none()
+            && matches!(el.attr(local_name!("size")), None | Some("0" | "1"))
+        {
+            let mut selected = None;
+            for &id in &doc.nodes[container_node_id].children {
+                let Some(option) = doc.nodes[id].element_data() else { continue };
+                if option.name.local.as_ref() == "optgroup" {
+                    selected = None;
+                    break;
+                }
+                if option.name.local.as_ref() == "option"
+                    && (selected.is_none() || option.attr(local_name!("selected")).is_some())
+                {
+                    selected = Some(id);
+                }
+            }
+            if let Some(id) = selected {
+                layout_children.push(id);
+                return;
+            }
+        }
         if matches!(tag_name, "input" | "textarea") {
             let type_attr: Option<&str> = doc.nodes[container_node_id]
                 .data
@@ -953,6 +976,7 @@ pub(crate) fn build_inline_layout_into(
         }
     };
 
+    let mut shifts = None;
     if let Some(before_id) = root_node.before {
         build_inline_layout_recursive(
             &mut builder,
@@ -960,7 +984,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             before_id,
             collapse_mode,
-            root_line_height,
+            root_line_height, (parley_style.font_size, 0.), &mut shifts,
         );
     }
     // A closed empty inline is absent from the glyph stream. Record its
@@ -1111,7 +1135,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             child_id,
             collapse_mode,
-            root_line_height,
+            root_line_height, (parley_style.font_size, 0.), &mut shifts,
         );
         if idx + 1 < root_node.children.len() && direction == Some(false)
             && (idx > 0 || nodes[root_node.children[idx+1]].text_data().is_some())
@@ -1129,7 +1153,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             after_id,
             collapse_mode,
-            root_line_height,
+            root_line_height, (parley_style.font_size, 0.), &mut shifts,
         );
     }
 
@@ -1204,7 +1228,12 @@ pub(crate) fn build_inline_layout_into(
                         style::values::generics::box_::VerticalAlignKeyword::Baseline))
             })
         });
-    if baseline_boxes || (text_layout.layout.inline_boxes().is_empty()
+    if let Some(shifts) = &shifts {
+        text_layout.layout.set_baseline_shifts(|brush| {
+            shifts.get(&brush.id).copied().unwrap_or(0.) * scale
+        });
+    }
+    if baseline_boxes || shifts.is_some() || (text_layout.layout.inline_boxes().is_empty()
         && (text_layout.layout.has_uniform_fallback() ||
             (text_layout.layout.styles().len() == 1
                 && root_node.parent.is_some_and(|id| nodes[id].style.display == taffy::Display::Flex
@@ -1264,6 +1293,8 @@ pub(crate) fn build_inline_layout_into(
         node_id: usize,
         collapse_mode: WhiteSpaceCollapse,
         root_line_height: f32,
+        parent_baseline: (f32, f32),
+        shifts: &mut Option<std::collections::HashMap<usize, f32>>,
     ) {
         let node = &nodes[node_id];
 
@@ -1302,7 +1333,7 @@ pub(crate) fn build_inline_layout_into(
                                 parent_id,
                                 child_id,
                                 collapse_mode,
-                                root_line_height,
+                                root_line_height, parent_baseline, shifts,
                             );
                         }
                     }
@@ -1341,9 +1372,24 @@ pub(crate) fn build_inline_layout_into(
 
                             let font_size = style.font_size;
 
+                            // Blink InlineBoxState moves the entire inline subtree.
+                            // Division truncates in CSS LayoutUnits before scaling.
+                            use style::values::generics::box_::{VerticalAlign, VerticalAlignKeyword};
+                            let (parent_size, inherited) = parent_baseline;
+                            let shift = inherited + match node.primary_styles().map(|s| s.clone_vertical_align()) {
+                                Some(VerticalAlign::Keyword(VerticalAlignKeyword::Sub)) =>
+                                    ((parent_size * 64.).round() / 5.).trunc() / 64. + 1.,
+                                Some(VerticalAlign::Keyword(VerticalAlignKeyword::Super)) =>
+                                    -(((parent_size * 64.).round() / 3.).trunc() / 64. + 1.),
+                                _ => 0.,
+                            };
+                            if shift != 0. {
+                                shifts.get_or_insert_with(Default::default).insert(node.id, shift);
+                            }
+
                             // Floor the line-height of the span by the line-height of the inline context
                             // See https://www.w3.org/TR/CSS21/visudet.html#line-height
-                            if !matches!(style.line_height, parley::LineHeight::MetricsRelative(_)) {
+                            if shift == 0. && !matches!(style.line_height, parley::LineHeight::MetricsRelative(_)) {
                                 style.line_height = parley::LineHeight::Absolute(
                                     resolve_line_height(style.line_height, font_size)
                                         .max(root_line_height),
@@ -1378,7 +1424,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     before_id,
                                     collapse_mode,
-                                    root_line_height,
+                                    root_line_height, (font_size, shift), shifts,
                                 );
                             }
 
@@ -1389,7 +1435,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     child_id,
                                     collapse_mode,
-                                    root_line_height,
+                                    root_line_height, (font_size, shift), shifts,
                                 );
                             }
                             if let Some(after_id) = node.after {
@@ -1399,7 +1445,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     after_id,
                                     collapse_mode,
-                                    root_line_height,
+                                    root_line_height, (font_size, shift), shifts,
                                 );
                             }
 

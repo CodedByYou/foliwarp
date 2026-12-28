@@ -54,18 +54,36 @@ input {
     display: inline-block;
 }
 
-input[type="checkbox"] {
-    width: 14px;
-    height: 14px;
+/* Single-line, non-list controls use the small control font. Author
+   font and sizing rules still take precedence over these defaults. */
+select:where(:not([multiple]):is(:not([size]), [size="1"], [size="0"])) {
+    display: inline-block;
+    font: 10pt Arial, sans-serif;
+    line-height: normal;
+    box-sizing: border-box;
+    padding: 1px 17px 1px 4px;
+    border: 1px solid #767676;
+    background: white;
+    white-space: pre;
+}
+
+select:where(:not([multiple]):is(:not([size]), [size="1"], [size="0"])) > option {
+    display: block;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+    box-sizing: border-box;
+    width: 13px;
+    height: 13px;
+    padding: 0;
+    border: initial;
     margin: 3px 3px 3px 4px;
 }
 
 input[type="radio"] {
-    width: 14px;
-    height: 14px;
-    border-radius: 14px;
-    border: none;
-    margin: 3px 3px 3px 4px;
+    border-radius: 50%;
+    margin: 3px 3px 0 5px;
 }
 
 input,

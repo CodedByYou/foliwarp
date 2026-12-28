@@ -163,7 +163,15 @@ impl<B: Brush> Layout<B> {
         self.data.css_line_formation = true;
     }
 
-    /// Experimental CSS baseline strut, in scaled layout pixels.
+    /// Assign scaled, downward-positive shifts to inline styles before breaking lines.
+    pub fn set_baseline_shifts(&mut self, mut shift: impl FnMut(&B) -> f32) {
+        for style in &mut self.data.styles {
+            style.baseline_shift = shift(&style.brush);
+        }
+        self.data.shifted_spans = true;
+    }
+
+    /// Set the minimum ascent and descent of the containing block.
     pub fn set_baseline_strut(&mut self, above: f32, below: f32) {
         self.data.baseline_strut = Some((above, below));
     }
@@ -697,6 +705,8 @@ pub struct Style<B: Brush> {
     pub strikethrough: Option<Decoration<B>>,
     /// Partially resolved line height, either in in layout units or dependent on metrics
     pub(crate) line_height: LayoutLineHeight,
+    /// Distance below the containing line baseline in layout coordinates.
+    pub baseline_shift: f32,
     /// Per-cluster overflow-wrap setting
     pub(crate) overflow_wrap: OverflowWrap,
 }

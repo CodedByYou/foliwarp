@@ -368,13 +368,13 @@ impl Engine {
         // Blink resolves the CSS sheet and each inset as LayoutUnits, then
         // takes the ceiling of the available area in PageBorderBoxLayoutAlgorithm.
         let chrome_a4 = crate::gcpm::page_settings::chrome_a4(resolved_page_size);
+        let extent = |mm: f32, a: f32, b: f32| {
+            let sheet = (mm * (96. / 25.4) * 64.).round();
+            let inset = |pt: f32| (pt / 0.75 * 64.).trunc();
+            ((sheet - inset(a) - inset(b)) / 64.).ceil().max(0.)
+        };
         let (resolved_content_width_px, resolved_content_height_px) =
             if chrome_a4 && !self.paged_js {
-                let extent = |mm: f32, a: f32, b: f32| {
-                    let sheet = (mm * (96. / 25.4) * 64.).round();
-                    let inset = |pt: f32| (pt / 0.75 * 64.).trunc();
-                    ((sheet - inset(a) - inset(b)) / 64.).ceil().max(0.)
-                };
                 let m = resolved_page_margin;
                 (extent(210., m.left, m.right), extent(297., m.top, m.bottom))
             } else if chrome_a4 {
@@ -927,6 +927,20 @@ impl Engine {
                 &gcpm.page_settings, 2, 0, &self.config, false);
             let height = (resolved_page_size.height - m.top - m.bottom) / 0.75;
             if height.is_finite() && height > 0. {
+                running_store.continuation_height = Some(height);
+            }
+        } else if !self.paged_js && gcpm.page_settings.iter().any(|r| r.page_selector.as_deref() == Some(":first")) {
+            // Only the first sheet gets its special margins. Keep the same
+            // content-box rounding used by the initial print viewport.
+            let (paper, m, landscape) = crate::gcpm::page_settings::resolve_page_settings(
+                &gcpm.page_settings, 2, 0, &self.config, false);
+            let paper = if landscape { paper.landscape() } else { paper };
+            let height = if crate::gcpm::page_settings::chrome_a4(paper) {
+                extent(297., m.top, m.bottom)
+            } else {
+                (paper.height - m.top - m.bottom) / 0.75
+            };
+            if height.is_finite() && height > 0. && height != resolved_content_height_px {
                 running_store.continuation_height = Some(height);
             }
         }

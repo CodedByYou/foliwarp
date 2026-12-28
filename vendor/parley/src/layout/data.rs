@@ -213,6 +213,14 @@ impl LineItemData {
             LayoutItemKind::TextRun => {
                 let mut line_height = 0_f32;
                 let run = &layout.runs[self.index];
+                // All clusters of a single-style paragraph have the same
+                // line height within this run. Avoid rescanning the run for
+                // every wrapped line.
+                if let [style] = layout.styles.as_slice() {
+                    if !run.cluster_range.is_empty() {
+                        return style.line_height.resolve(run).max(0.);
+                    }
+                }
                 let glyph_start = run.glyph_start;
                 for cluster in &layout.clusters[run.cluster_range.clone()] {
                     if cluster.glyph_len != 0xFF && cluster.has_divergent_styles() {
@@ -275,6 +283,7 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) styles: Vec<Style<B>>,
     pub(crate) rtl_edges: Vec<(usize, usize, f32, f32)>,
     pub(crate) inline_boxes: Vec<InlineBox>,
+    pub(crate) shifted_spans: bool,
     pub(crate) baseline_strut: Option<(f32, f32)>,
     pub(crate) inline_box_baselines: Vec<Option<f32>>,
 
@@ -313,6 +322,7 @@ impl<B: Brush> Default for LayoutData<B> {
             styles: Vec::new(),
             rtl_edges: Vec::new(),
             inline_boxes: Vec::new(),
+            shifted_spans: false,
             baseline_strut: None,
             inline_box_baselines: Vec::new(),
             runs: Vec::new(),
@@ -344,6 +354,7 @@ impl<B: Brush> LayoutData<B> {
         self.rtl_edges.clear();
         self.inline_boxes.clear();
         self.terminal_placeholder = false;
+        self.shifted_spans = false;
         self.baseline_strut = None;
         self.inline_box_baselines.clear();
         self.runs.clear();

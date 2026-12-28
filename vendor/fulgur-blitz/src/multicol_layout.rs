@@ -1763,7 +1763,9 @@ fn balanced_tail(
                 }
             }
             if let Some(line) = inline.layout.lines().last() {
-                occupied += line.metrics().max_coord;
+                // max_coord includes snapping of the final baseline. The
+                // unused fraction below that baseline is not a legal break.
+                occupied += line.metrics().max_coord.max(inline.layout.height());
             }
         } else {
             let children = node.layout_children.borrow();

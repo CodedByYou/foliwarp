@@ -65,7 +65,9 @@ fn image_attribute(uri: &str) -> std::borrow::Cow<'_, str> {
 fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let decoded = image_attribute(uri);
     let uri = decoded.as_ref();
-    if let Some(text) = uri.strip_prefix("data:image/png;base64,") {
+    if let Some(text) = uri.strip_prefix("data:image/png;base64,")
+        .or_else(|| uri.strip_prefix("data:image/jpeg;base64,"))
+    {
         if let Ok(bytes) = STANDARD.decode(text) {
             return Ok(bytes);
         }

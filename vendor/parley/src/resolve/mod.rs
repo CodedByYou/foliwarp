@@ -477,6 +477,7 @@ impl<B: Brush> ResolvedStyle<B> {
             underline: self.underline.as_layout_decoration(&self.brush),
             strikethrough: self.strikethrough.as_layout_decoration(&self.brush),
             line_height: self.line_height.resolve(self.font_size),
+            baseline_shift: 0.,
             overflow_wrap: self.overflow_wrap,
         }
     }

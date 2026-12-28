@@ -7,6 +7,7 @@
 use core::mem;
 use core::ops::RangeInclusive;
 
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use super::layout::Layout;
@@ -252,7 +253,7 @@ fn shape_item<'a, B: Brush>(
         return; // No clusters to process
     }
 
-    let mut current_font = font_selector.select_font(&mut cluster);
+    let mut current_font = font_selector.select_font(&mut cluster, None).map(Cow::into_owned);
 
     // Main segmentation loop (based on swash shape_clusters) - only within current item
     while let Some(font) = current_font.take() {
@@ -266,8 +267,8 @@ fn shape_item<'a, B: Brush>(
                 break;
             }
 
-            if let Some(next_font) = font_selector.select_font(&mut cluster) {
-                if next_font != font {
+            if let Some(next_font) = font_selector.select_font(&mut cluster, Some(&font)) {
+                if let Cow::Owned(next_font) = next_font {
                     current_font = Some(next_font);
                     break;
                 } else {
@@ -289,24 +290,24 @@ fn shape_item<'a, B: Brush>(
 
         // TODO: How do we want to handle errors like this?
         let font_ref =
-            harfrust::FontRef::from_index(font.font.blob.as_ref(), font.font.index).unwrap();
+            harfrust::FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
 
         // Create harfrust shaper
         let shaper_data = scx.shape_data_cache.entry(
-            cache::ShapeDataKey::new(font.font.blob.id(), font.font.index),
+            cache::ShapeDataKey::new(font.blob.id(), font.index),
             || harfrust::ShaperData::new(&font_ref),
         );
         let instance = scx.shape_instance_cache.entry(
             cache::ShapeInstanceKey::new(
-                font.font.blob.id(),
-                font.font.index,
-                &font.font.synthesis,
+                font.blob.id(),
+                font.index,
+                &font.synthesis,
                 rcx.variations(item.variations),
             ),
             || {
                 harfrust::ShaperInstance::from_variations(
                     &font_ref,
-                    variations_iter(&font.font.synthesis, rcx.variations(item.variations)),
+                    variations_iter(&font.synthesis, rcx.variations(item.variations)),
                 )
             },
         );
@@ -335,9 +336,9 @@ fn shape_item<'a, B: Brush>(
             .build();
         let shaper_plan = scx.shape_plan_cache.entry(
             cache::ShapePlanKey::new(
-                font.font.blob.id(),
-                font.font.index,
-                &font.font.synthesis,
+                font.blob.id(),
+                font.index,
+                &font.synthesis,
                 direction,
                 script,
                 language.clone(),
@@ -391,10 +392,10 @@ fn shape_item<'a, B: Brush>(
 
         // Push harfrust-shaped run for the entire segment
         layout.data.push_run(
-            FontData::new(font.font.blob.clone(), font.font.index),
+            FontData::new(font.blob.clone(), font.index),
             item.size,
-            font.font.synthesis,
-            font.font.mac_web_ascent && web_metrics,
+            font.synthesis,
+            font.mac_web_ascent && web_metrics,
             &glyph_buffer,
             item.level,
             item.word_spacing,
@@ -484,7 +485,11 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
         }
     }
 
-    fn select_font(&mut self, cluster: &mut CharCluster) -> Option<SelectedFont> {
+    fn select_font<'f>(
+        &mut self,
+        cluster: &mut CharCluster,
+        current: Option<&'f QueryFont>,
+    ) -> Option<Cow<'f, QueryFont>> {
         let style_index = cluster.user_data() as u16;
         let is_emoji = cluster.info().is_emoji();
         if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
@@ -533,6 +538,14 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             self.variations = self.rcx.variations(style.font_variations).unwrap_or(&[]);
             self.features = self.rcx.features(style.font_features).unwrap_or(&[]);
         }
+        // Keep the same segment identity test after coverage and fallback
+        // selection. Consecutive clusters can borrow the active face rather
+        // than cloning its blob and immediately releasing it again.
+        let select = |candidate: &QueryFont| match current {
+            Some(active) if active.family == candidate.family
+                && active.synthesis == candidate.synthesis => Cow::Borrowed(active),
+            _ => Cow::Owned(candidate.clone()),
+        };
         let mut selected_font = None;
         self.query.matches_with(|font| {
             use swash::text::cluster::Status as MapStatus;
@@ -558,37 +571,21 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
 
             match map_status {
                 MapStatus::Complete => {
-                    selected_font = Some(font.into());
+                    selected_font = Some(select(font));
                     fontique::QueryStatus::Stop
                 }
                 MapStatus::Keep => {
-                    selected_font = Some(font.into());
+                    selected_font = Some(select(font));
                     fontique::QueryStatus::Continue
                 }
                 MapStatus::Discard => {
                     if selected_font.is_none() {
-                        selected_font = Some(font.into());
+                        selected_font = Some(select(font));
                     }
                     fontique::QueryStatus::Continue
                 }
             }
         });
         selected_font
-    }
-}
-
-struct SelectedFont {
-    font: QueryFont,
-}
-
-impl From<&QueryFont> for SelectedFont {
-    fn from(font: &QueryFont) -> Self {
-        Self { font: font.clone() }
-    }
-}
-
-impl PartialEq for SelectedFont {
-    fn eq(&self, other: &Self) -> bool {
-        self.font.family == other.font.family && self.font.synthesis == other.font.synthesis
     }
 }

@@ -388,7 +388,12 @@ impl BaseDocument {
                         // Clip alone does not create a scroll container. For a
                         // scrollable flex/grid box constrain its exported baseline
                         // before adding margins. Inline-block falls back to its end.
+                        // Checkable controls export the bottom border edge as
+                        // their baseline. The bottom margin belongs below it.
+                        let checkable = self.nodes[ibox.id as usize].element_data()
+                            .is_some_and(|e| e.checkbox_input_checked().is_some());
                         let baseline = match (scrolls, exports_first) {
+                            _ if checkable => Some(output.size.height),
                             (true, true) => output.first_baselines.y.map(|b| b.max(0.).min(output.size.height)),
                             (true, false) => None,
                             (false, _) => output.first_baselines.y,

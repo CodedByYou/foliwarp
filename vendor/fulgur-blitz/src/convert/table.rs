@@ -162,9 +162,28 @@ fn convert_table(
             let phase = doc.print_offset.1 - doc.print_offset.1.round();
             repeated_end = repeated_end.map(|end| end + outer + phase);
         }
+        // A top caption can move with the first fragment of a table.
+        // Its previous sibling's fractional end then belongs to the old
+        // sheet. Preserve only the caption-to-grid distance on the new one.
+        let fresh_grid = first.page_index > 0 && !generated_grid
+            && node.layout_parent.get().and_then(|id| doc.get_node(id)).is_some_and(|wrapper| {
+                wrapper.flags.contains(blitz_dom::node::NodeFlags::CAPTION_WRAPPER)
+                    && wrapper.children.last() == Some(&node.id)
+                    && wrapper.children.first().and_then(|id| ctx.pagination_geometry.get(id))
+                        .and_then(|g| g.fragments.first())
+                        .is_some_and(|caption| caption.page_index == first.page_index
+                            && caption.y.to_f32() == 0.)
+            });
         for &id in ids {
             let Some(cell) = doc.get_node(id) else { continue };
             let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if fresh_grid && let Some(f) = geom.fragments.first()
+                && f.page_index == first.page_index && cell.collapsed_borders.is_some()
+            {
+                let y = node.unrounded_layout.location.y + cell.unrounded_layout.location.y;
+                let phase = y - f.y.to_f32();
+                if phase.abs() <= 1. { out.cell_y.insert(id, phase); }
+            }
             if geom.is_repeat || geom.fragments.len() != 1 { continue; }
             let f = &geom.fragments[0];
             if f.page_index <= first.page_index { continue; }

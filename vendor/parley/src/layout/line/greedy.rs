@@ -649,7 +649,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     line.metrics.descent = below;
                 }
             }
-            let strut = self.layout.data.baseline_strut.filter(|_| has_inline_box);
+            let strut = self.layout.data.baseline_strut.filter(|_| has_inline_box || self.layout.data.shifted_spans);
             if let Some((above, below)) = strut {
                 let mut above = above;
                 let mut below = below;
@@ -663,10 +663,28 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         }
                         LayoutItemKind::TextRun => {
                             let run = &self.layout.data.runs[item.index];
-                            let height = item.compute_line_height(&self.layout.data);
                             let (ascent, descent) = if quantize {
                                 (run.metrics.ascent.round(), run.metrics.descent.round())
                             } else { (run.metrics.ascent, run.metrics.descent) };
+                            if self.layout.data.shifted_spans {
+                                // A single shape run can contain several differently
+                                // aligned styles. Measure just this line's portion.
+                                let data = &self.layout.data;
+                                let mut previous = None;
+                                for cluster in &data.clusters[item.cluster_range.clone()] {
+                                    if previous == Some(cluster.style_index) { continue; }
+                                    previous = Some(cluster.style_index);
+                                    let style = &data.styles[cluster.style_index as usize];
+                                    let h = style.line_height.resolve(run);
+                                    let half = (h - ascent - descent) * 0.5;
+                                    let base = ascent + if quantize { half.floor() } else { half };
+                                    let local = base - style.baseline_shift;
+                                    above = above.max(local);
+                                    below = below.max(h - local);
+                                }
+                                continue;
+                            }
+                            let height = item.compute_line_height(&self.layout.data);
                             let half_leading = (height - ascent - descent) * 0.5;
                             let leading_above = if quantize { half_leading.floor() } else { half_leading };
                             let baseline = ascent + leading_above;
@@ -712,7 +730,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             };
 
             line.metrics.baseline =
-                ascent + leading_above + if quantize { y.round() as f32 } else { y as f32 };
+                ascent + leading_above + if quantize || self.layout.data.shifted_spans { y.round() as f32 } else { y as f32 };
 
             // Small line heights will cause leading to be negative.
             // Negative leadings are correct for baseline calculation, but not for min/max coords.

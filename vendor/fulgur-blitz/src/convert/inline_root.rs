@@ -873,7 +873,9 @@ pub(super) fn extract_paragraph(
                                 font_size_parley,
                             ),
                             x_offset: ShapedGlyph::normalize_by_font_size(g.x, font_size_parley),
-                            y_offset: ShapedGlyph::normalize_by_font_size(g.y, font_size_parley),
+                            y_offset: ShapedGlyph::normalize_by_font_size(
+                                g.y - glyph_run.style().baseline_shift, font_size_parley,
+                            ),
                             text_range,
                         });
                     }
