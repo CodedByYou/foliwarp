@@ -322,7 +322,9 @@ pub(crate) fn build_table_context(
     let mut collapsed = Vec::new();
     let mut hints = Vec::new();
     let auto_layout = !is_fixed && items.iter().any(|i| i.kind == TableItemKind::Cell)
-        && (!collapse || (!rtl && doc.nodes[table_root_node_id].attr(local_name!("border")).is_some()) || (items.iter().all(|c| c.style.border == taffy::Rect::zero())
+        && (!collapse || items.iter().any(|i| i.kind == TableItemKind::Cell
+            && doc.nodes[i.node_id].attr(local_name!("rowspan")).is_some())
+            || (!rtl && doc.nodes[table_root_node_id].attr(local_name!("border")).is_some()) || (items.iter().all(|c| c.style.border == taffy::Rect::zero())
             && style.border == taffy::Rect::zero()));
     let fixed_spacing = is_fixed && !collapse && items.iter().any(|i|i.kind==TableItemKind::Cell);
     let mut spacing = None;
@@ -401,7 +403,8 @@ pub(crate) fn build_table_context(
 
     let auto_columns = spacing.is_none() && !is_fixed && column_sizes.iter().all(|v| v.tag() == taffy::CompactLength::AUTO_TAG)
         && items.iter().all(|i| i.span == 1);
-    let percentage_table_rtl = (is_fixed && (collapse || css_gap.width.px() == 0.) && !column_sizes.is_empty()
+    let percentage_table_rtl = ((is_fixed || (collapse && !auto_layout))
+        && !column_sizes.is_empty()
         && column_sizes.iter().all(|v| v.tag() == taffy::CompactLength::PERCENT_TAG)
         && (column_sizes.iter().map(|v| v.into_raw().value()).sum::<f32>() - 1.0).abs() < 1e-6)
         .then_some(rtl);

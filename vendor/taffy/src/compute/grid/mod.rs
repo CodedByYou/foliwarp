@@ -282,6 +282,10 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         },
         has_baseline_aligned_item,
     );
+    // Measure rows at the used column widths, including border spacing.
+    if let (Some(rtl), Some(width)) = (tree.percentage_table_rtl(), inner_node_size.width) {
+        size_percent_table(tree, &mut columns, width, rtl);
+    }
     let initial_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
     inner_node_size.width = inner_node_size.width.or_else(|| initial_column_sum.into());
 
@@ -522,18 +526,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     // 8. Track Alignment
 
-    // Truncate each percentage track to a layout unit. The last logical
-    // column absorbs the remainder, so the table keeps its outer width.
     if let Some(rtl) = tree.percentage_table_rtl() {
-        let last = if rtl { 1 } else { columns.len() - 2 };
-        let mut remainder = 0.0;
-        for (i, track) in columns.iter_mut().enumerate().skip(1).step_by(2) {
-            if i == last { continue; }
-            let width = (track.base_size * 64.0).floor() / 64.0;
-            remainder += track.base_size - width;
-            track.base_size = width;
-        }
-        columns[last].base_size += remainder;
+        size_percent_table(tree, &mut columns, container_content_box.width, rtl);
     }
     // Align columns
     align_tracks(
@@ -864,4 +858,25 @@ fn collapse_edges(columns: &mut [GridTrack], hidden: &[bool], rtl: bool, gap: f3
         }
     }
     cursor
+}
+
+/// The table adapter guarantees all column hints are percentages totaling
+/// 100%. The table has already reserved the two outside gaps as padding.
+fn size_percent_table<Tree: LayoutGridContainer>(
+    tree: &Tree, columns: &mut [GridTrack], width: f32, rtl: bool,
+) {
+    if columns.len() < 3 { return; }
+    let gaps: f32 = columns.iter().step_by(2).map(|track| track.base_size).sum();
+    let available = (width - gaps).max(0.);
+    let last = if rtl { 1 } else { columns.len() - 2 };
+    let mut remaining = available;
+    for (i, track) in columns.iter_mut().enumerate().skip(1).step_by(2) {
+        if i == last { continue; }
+        let size = track.min_track_sizing_function
+            .resolved_percentage_size(available, |val, basis| tree.calc(val, basis))
+            .unwrap_or(track.base_size);
+        track.base_size = ((size * 64.).floor() / 64.).min(remaining);
+        remaining -= track.base_size;
+    }
+    columns[last].base_size = remaining;
 }
