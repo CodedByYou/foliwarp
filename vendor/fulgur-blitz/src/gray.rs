@@ -4,7 +4,7 @@
 // each image. DC deltas still depend on every preceding block.
 use libjpeg_turbo_rs::{
     encode::{
-        huffman_encode::{BitWriter, HuffmanEncoder, build_huff_table},
+        huffman_encode::{BitWriter, HuffTable, HuffmanEncoder, build_huff_table},
         marker_writer as markers,
         pipeline::compute_reciprocal,
         tables::*,
@@ -37,17 +37,24 @@ static LUMA: LazyLock<QuantDivisors> = LazyLock::new(|| {
     }
 });
 
-fn blocks(pixels: &[u8], w: usize, h: usize, mut emit: impl FnMut(&[i16; 64]) -> bool) -> bool {
+fn blocks(
+    pixels: &[u8],
+    w: usize,
+    h: usize,
+    mut emit: impl FnMut(&[i16; 64], u32) -> bool,
+) -> bool {
     let transform = detect_encoder().fdct_quantize;
-    let mut above = vec![[0i16; 64]; w.div_ceil(8)];
+    let mut above = Vec::<([i16; 64], u32)>::with_capacity(w.div_ceil(8));
     let mut prior = [0u8; 64];
     let mut quantized = [0i16; 64];
     let mut first = true;
     for y in (0..h).step_by(8) {
         let same = y >= 8 && y + 8 <= h && pixels[(y - 8) * w..y * w] == pixels[y * w..(y + 8) * w];
-        for (i, coeff) in above.iter_mut().enumerate() {
-            if !same {
-                let x = i * 8;
+        // A repeated band has exactly the same runs. Keep them grouped
+        // until entropy coding, where the DC predictor crosses rows.
+        if !same {
+            above.clear();
+            for x in (0..w).step_by(8) {
                 let mut tile = [0u8; 64];
                 if x + 8 <= w && y + 8 <= h {
                     for (dy, row) in tile.chunks_exact_mut(8).enumerate() {
@@ -68,14 +75,59 @@ fn blocks(pixels: &[u8], w: usize, h: usize, mut emit: impl FnMut(&[i16; 64]) ->
                     prior = tile;
                     first = false;
                 }
-                *coeff = quantized;
+                if let Some((coeff, count)) = above.last_mut()
+                    && *coeff == quantized
+                {
+                    *count += 1;
+                } else {
+                    above.push((quantized, 1));
+                }
             }
-            if !emit(coeff) {
+        }
+        for (coeff, count) in &above {
+            if !emit(coeff, *count) {
                 return false;
             }
         }
     }
     true
+}
+
+// The first block depends on the preceding DC. For repeated flat blocks
+// only the zero-delta and end-of-block codes remain. Concatenate copies
+// of that pair within the bit writer’s 32-bit operand limit.
+fn write_run(
+    buffer: &mut BitWriter,
+    block: &[i16; 64],
+    count: u32,
+    last_dc: &mut i16,
+    dc: &HuffTable,
+    ac: &HuffTable,
+) {
+    HuffmanEncoder::encode_block(buffer, block, last_dc, dc, ac);
+    if count == 1 {
+        return;
+    }
+    if block[1..].iter().any(|&x| x != 0) {
+        for _ in 1..count {
+            HuffmanEncoder::encode_block(buffer, block, last_dc, dc, ac);
+        }
+        return;
+    }
+    let mut bits = dc.ehufsi[0] + ac.ehufsi[0];
+    let mut pair = (u32::from(dc.ehufco[0]) << ac.ehufsi[0]) | u32::from(ac.ehufco[0]);
+    let mut copies = count - 1;
+    while copies >= 2 && bits <= 16 {
+        if copies % 2 != 0 {
+            buffer.put_bits(pair, bits);
+        }
+        pair |= pair << bits;
+        bits *= 2;
+        copies /= 2;
+    }
+    for _ in 0..copies {
+        buffer.put_bits(pair, bits);
+    }
 }
 
 // Store equal adjacent tiles once. The cap keeps a noisy or unusually
@@ -87,15 +139,15 @@ fn optimized(pixels: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     };
     const MAX_RUNS: usize = 2048;
     let mut runs = Vec::<([i16; 64], u32)>::new();
-    let complete = blocks(pixels, w, h, |block| {
+    let complete = blocks(pixels, w, h, |block, repeat| {
         if let Some((prev, count)) = runs.last_mut()
             && prev == block
         {
-            *count += 1;
+            *count += repeat;
         } else if runs.len() == MAX_RUNS {
             return false;
         } else {
-            runs.push((*block, 1));
+            runs.push((*block, repeat));
         }
         true
     });
@@ -110,9 +162,14 @@ fn optimized(pixels: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
         last_dc = block[0];
         if block[1..].iter().all(|&x| x == 0) {
             af[0] += count;
+        } else if *count == 1 {
+            gather_ac_symbols(block, &mut af);
         } else {
-            for _ in 0..*count {
-                gather_ac_symbols(block, &mut af);
+            // AC symbols are independent of the previous block's DC.
+            let mut frequency = [0; 257];
+            gather_ac_symbols(block, &mut frequency);
+            for (total, n) in af.iter_mut().zip(frequency) {
+                *total += n * count;
             }
         }
     }
@@ -123,19 +180,7 @@ fn optimized(pixels: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     let mut buffer = BitWriter::new(pixels.len() / 48 + 512);
     last_dc = 0;
     for (block, count) in runs {
-        HuffmanEncoder::encode_block(&mut buffer, &block, &mut last_dc, &dc, &ac);
-        if count > 1 && block[1..].iter().all(|&x| x == 0) {
-            // A repeated flat block is just a zero DC delta and EOB.
-            let bits = dc.ehufsi[0] + ac.ehufsi[0];
-            let pair = (u32::from(dc.ehufco[0]) << ac.ehufsi[0]) | u32::from(ac.ehufco[0]);
-            for _ in 1..count {
-                buffer.put_bits(pair, bits);
-            }
-        } else {
-            for _ in 1..count {
-                HuffmanEncoder::encode_block(&mut buffer, &block, &mut last_dc, &dc, &ac);
-            }
-        }
+        write_run(&mut buffer, &block, count, &mut last_dc, &dc, &ac);
     }
     Some(finish(buffer, w, h, (&db, &dv), (&ab, &av)))
 }
@@ -149,8 +194,8 @@ pub(super) fn encode(pixels: &[u8], w: usize, h: usize) -> Vec<u8> {
     let ac = build_huff_table(&AC_LUMINANCE_BITS, &AC_LUMINANCE_VALUES);
     let mut buffer = BitWriter::new(pixels.len() / 12 + 512);
     let mut last_dc = 0;
-    blocks(pixels, w, h, |coeff| {
-        HuffmanEncoder::encode_block(&mut buffer, coeff, &mut last_dc, &dc, &ac);
+    blocks(pixels, w, h, |coeff, count| {
+        write_run(&mut buffer, coeff, count, &mut last_dc, &dc, &ac);
         true
     });
     finish(
@@ -187,6 +232,30 @@ fn finish(
 mod tests {
     use super::*;
     use libjpeg_turbo_rs::{PixelFormat, Subsampling, compress};
+
+    #[test]
+    fn flat_runs_match_individual_blocks_across_bit_and_dc_boundaries() {
+        let dc = build_huff_table(&DC_LUMINANCE_BITS, &DC_LUMINANCE_VALUES);
+        let ac = build_huff_table(&AC_LUMINANCE_BITS, &AC_LUMINANCE_VALUES);
+        let mut expected = BitWriter::new(16);
+        let mut actual = BitWriter::new(16);
+        let (mut prev, mut last) = (0, 0);
+        for count in 1..=257 {
+            let mut block = [0; 64];
+            block[0] = (count % 31) as i16 - 15;
+            if count % 13 == 0 {
+                block[17] = 2;
+            }
+            for _ in 0..count {
+                HuffmanEncoder::encode_block(&mut expected, &block, &mut prev, &dc, &ac);
+            }
+            write_run(&mut actual, &block, count, &mut last, &dc, &ac);
+            assert_eq!(prev, last);
+        }
+        expected.flush();
+        actual.flush();
+        assert_eq!(expected.data(), actual.data());
+    }
 
     #[test]
     fn grayscale_parity_on_edges_and_repeated_tiles() {
