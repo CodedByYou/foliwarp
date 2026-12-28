@@ -40,3 +40,21 @@ fn intact_paragraphs_keep_vertical_insets_between_siblings() {
     };
     assert!(probe("auto") == probe("avoid"));
 }
+
+#[test]
+fn oversized_radii_use_the_same_curves_as_their_constrained_values() {
+    for margin in ["0", "17px 21px"] {
+        let probe = |radius: &str| {
+            page(&format!(
+                "<!doctype html><style>@page{{size:A4;margin:{margin}}}\
+                 body{{margin:0;padding:183px 31px}}div{{width:144px;height:24px;\
+                 box-sizing:border-box;background:#187963;border:2px solid #002348;\
+                 border-radius:{radius}}}</style><div></div>"
+            ))
+        };
+        assert!(probe("999px") == probe("12px"));
+        assert!(probe("80px / 40px") == probe("24px / 12px"));
+        assert!(probe("12px") != probe("11px"));
+        assert!(probe("12px") != probe("24px / 12px"));
+    }
+}

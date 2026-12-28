@@ -538,8 +538,8 @@ fn draw_background_color(
         let shift = |i:usize| style.edge_delta[i] + if style.edge_phase[i] { 0.75 } else { 0. };
         (x + shift(3), w + shift(1) - shift(3))
     } else { (x,w) };
-    if style.has_radius() && let Some((path, local)) =
-        crate::draw_primitives::css_round_rect(canvas, style, x, y, w, h)
+    if style.has_radius() && let Some((path, local, _)) =
+        crate::draw_primitives::css_round_rect(canvas, style, x, y, w, h, false)
     {
         canvas.surface.set_fill(Some(krilla::paint::Fill {
             paint: krilla::color::rgb::Color::new(bg[0],bg[1],bg[2]).into(),

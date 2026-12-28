@@ -371,6 +371,16 @@ impl ContentBuilder {
     }
 
     pub(crate) fn local_paint_basis(&self) -> Option<((f32,f32), (f32,f32))> {
+        // Native page margins move the CSS paint origin for paths as well
+        // as text. Keep the translation in the device matrix so conic
+        // control points are subdivided in the original coordinate space.
+        if let Some(origin) = self.page_text_origin {
+            if !self.bbox_important && self.grid.is_none()
+                && self.cur_transform() == Transform::from_scale(0.99999994, 0.99999994)
+            {
+                return Some((origin, origin));
+            }
+        }
         let grid = self.grid.as_ref()?;
         let (left, top) = grid.translated?;
         let (dx, dy) = self.stitched_origin()?;
@@ -402,7 +412,10 @@ impl ContentBuilder {
             |sb, sc| {
                 sb.content_set_fill_properties(Rect::from_tsp(path.bounds()), fill, sc);
                 sb.css_curve(path);
-                sb.content.fill_nonzero();
+                match fill.rule {
+                    FillRule::NonZero => sb.content.fill_nonzero(),
+                    FillRule::EvenOdd => sb.content.fill_even_odd(),
+                };
             }, sc);
     }
 
