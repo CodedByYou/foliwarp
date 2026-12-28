@@ -22,6 +22,22 @@ class BindingTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(self.renderer.render, docs * 8)), expected * 8)
 
+    def test_cover_jpeg_keeps_viewer_sampling(self):
+        # An 8 by 8 grayscale ramp. Chrome 159 embeds the original JPEG and
+        # leaves interpolation at the PDF default even when enlarged.
+        src = (
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoM"
+            "DAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/wAALCAAIAAgBAREA/8QAFAAB"
+            "AAAAAAAAAAAAAAAAAAAABv/EABcQAAMBAAAAAAAAAAAAAAAAAAAJRYL/2gAIAQEAAD8AKLbl"
+            "5P/Z"
+        )
+        pdf = self.renderer.render(
+            f'<img style="width:160px;height:80px;object-fit:cover" '
+            f'src="data:image/jpeg;base64,{src}">'
+        )
+        self.assertIn(b"/DCTDecode", pdf)
+        self.assertNotRegex(pdf, rb"/Interpolate\s+true")
+
     def test_error_recovery(self):
         with self.assertRaises(foliwarp.RenderError):
             foliwarp.Renderer("missing-font-file.ttf", library=os.environ["FOLIWARP_LIBRARY"])

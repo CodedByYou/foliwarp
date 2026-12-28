@@ -3315,7 +3315,10 @@ fn decode_image_for_v2(entry: &crate::drawables::ImageEntry) -> Option<krilla::i
     }
     let image_result = match entry.format {
         ImageFormat::Png => Image::from_png(data, false),
-        ImageFormat::Jpeg => Image::from_jpeg(data, true),
+        // Chrome 159's SkPDFBitmap emits no Interpolate entry for DCT.
+        // Leave sampling of cropped images to the PDF viewer. Keep the
+        // legacy setting on the existing non-cover paths for now.
+        ImageFormat::Jpeg => Image::from_jpeg(data, !entry.cover),
         ImageFormat::Gif => Image::from_gif(data, true),
     };
     image_result.ok()
