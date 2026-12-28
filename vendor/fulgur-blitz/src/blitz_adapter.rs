@@ -2513,6 +2513,10 @@ impl DomPass for CaptionRestructurePass {
             } else {
                 mutator.append_children(wrapper_id, &[caption_id, table_id]);
             }
+            drop(mutator);
+            if let Some(wrapper) = doc.get_node_mut(wrapper_id) {
+                wrapper.flags.insert(blitz_dom::node::NodeFlags::CAPTION_WRAPPER);
+            }
         }
     }
 }

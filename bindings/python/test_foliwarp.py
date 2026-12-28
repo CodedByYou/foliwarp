@@ -66,6 +66,26 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(render(base + override + decor) == reference)
         self.assertTrue(render(base + override) != reference)
 
+    def test_page_breaks_include_table_captions(self):
+        def render(side, rule):
+            return self.renderer.render(
+                '<!doctype html><style>@page{size:320px 160px;margin:0}'
+                'body{margin:0;font:12px/16px Arial}table{border-spacing:0;width:100%}'
+                'caption{caption-side:' + side + '}td{padding:0;height:24px}'
+                + rule + '</style><div class="lead" style="height:28px">Lead</div>'
+                '<table><caption>Title</caption><tr><td>A</td></tr>'
+                '<tr><td>B</td></tr><tr><td>C</td></tr></table><div class="end">End</div>'
+            )
+
+        for side, table_rule, neighbor_rule in [
+            ("top", "table{break-before:page}", ".lead{break-after:page}"),
+            ("bottom", "table{break-after:page}", ".end{break-before:page}"),
+        ]:
+            with self.subTest(side=side):
+                pdf = render(side, table_rule)
+                self.assertTrue(pdf == render(side, neighbor_rule))
+                self.assertTrue(pdf != render(side, ""))
+
     def test_float_margin_does_not_move_paragraphs(self):
         def text(margin):
             return self.renderer.render(

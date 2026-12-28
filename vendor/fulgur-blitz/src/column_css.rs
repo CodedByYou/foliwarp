@@ -1237,6 +1237,30 @@ fn walk<'a>(
         }
     }
 
+    // A table's fragmentation properties govern the outer box, including
+    // captions. Move them after matching selectors on the original table,
+    // so the inner grid cannot trigger a second forced page break.
+    if node.flags.contains(blitz_dom::node::NodeFlags::CAPTION_WRAPPER) {
+        for child in &node.children {
+            if let Some(p) = table.get_mut(child)
+                && doc.get_node(*child).and_then(|c| c.element_data())
+                    .is_some_and(|el| el.name.local.as_ref() == "table")
+            {
+                let outer = ColumnStyleProps {
+                    break_before: p.break_before.take(),
+                    break_after: p.break_after.take(),
+                    break_inside: p.break_inside.take(),
+                    page: p.page.take(),
+                    ..Default::default()
+                };
+                if !outer.is_empty() {
+                    table.entry(node_id).or_default().merge(outer);
+                }
+                break;
+            }
+        }
+    }
+
     is_element
 }
 

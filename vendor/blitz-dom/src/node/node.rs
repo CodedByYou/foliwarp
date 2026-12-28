@@ -58,6 +58,8 @@ bitflags! {
         const JOIN_RIGHT = 1 << 12;
         const JOIN_TOP = 1 << 13;
         const COLLAPSED_CELL = 1 << 14;
+        // A generated box around the caption and table grid.
+        const CAPTION_WRAPPER = 1 << 15;
     }
 }
 
