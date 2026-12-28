@@ -115,6 +115,6 @@ Verify the effective setting with `System.Runtime.GCSettings.IsServerGC`. Use `t
 
 ## Input buffering
 
-Preview.4 reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
+Foliwarp reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
 
 For IIS tests, check the active GC mode inside the worker, use a separate application pool for each run, and repeat the tests in reverse order. Compare the same allocation strategy with both GC modes before adopting a host-wide change. In a short experiment, a reduced allocation rate can simply postpone the first collection.

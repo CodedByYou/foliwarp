@@ -17,7 +17,7 @@ This builds the CLI and `libfoliwarp_native.dylib`. All three wrappers check ABI
 
 ## Choose a .NET build
 
-Preview.4 includes byte arrays and synchronous stream delivery on .NET 8, .NET 10 and .NET Framework 4.8. Use asynchronous writes on .NET 8 and .NET 10 for ASP.NET Core.
+Foliwarp supports byte arrays and synchronous stream delivery on .NET 8, .NET 10 and .NET Framework 4.8. Use asynchronous writes on .NET 8 and .NET 10 for ASP.NET Core.
 
 ### Install preview.5
 

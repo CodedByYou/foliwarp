@@ -125,6 +125,8 @@ Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native re
 
 **Check your response logger.** Capturing a PDF in a growing `MemoryStream` can defeat streaming even if the logger later omits the body. Choose metadata-only logging before writing the response. [More ASP.NET Core integration pitfalls](https://github.com/CodedByYou/foliwarp/blob/main/docs/aspnet-core.md).
 
+**Check responsive print styles.** With page margins, a width media query can select a narrower layout in Foliwarp than in Chrome. Scope screen-only breakpoints to `@media screen and (max-width: 720px)` and verify the page count with your longest table.
+
 ## Console and batch jobs
 
 A `using` block disposes the renderer at the closing brace. Put it **around the whole batch** so every document uses the same loaded fonts. Avoid wrapping a shared server renderer in a per-request `using` block.
