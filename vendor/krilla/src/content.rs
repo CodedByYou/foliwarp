@@ -224,6 +224,21 @@ impl ContentBuilder {
         }
     }
 
+    // Angle brackets delimit hexadecimal strings in PDF, so the two
+    // operators can share one write without a separator on either side
+    // of the CID. Keep the exact Td operand and the line matrix updates.
+    #[inline]
+    fn show_horizontal_cid(&mut self, advance: f32, cid: u16) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let [a, b] = cid.to_be_bytes();
+        let mut op = *b"0 Td<0000>Tj";
+        op[5] = HEX[(a >> 4) as usize];
+        op[6] = HEX[(a & 15) as usize];
+        op[7] = HEX[(b >> 4) as usize];
+        op[8] = HEX[(b & 15) as usize];
+        self.content.op(std::str::from_utf8(&op).unwrap()).operand(GlyphNumber(advance));
+    }
+
     #[inline]
     fn show_glyph_bytes(&mut self) {
         // The common CID case is one big-endian two-byte id. Serialize it
@@ -1237,13 +1252,25 @@ impl ContentBuilder {
                     }
                 }
 
+                let mut emitted = false;
                 if !keep {
                     if !self.scratch.is_empty() {
                         self.show_glyph_bytes();
                         self.scratch.clear();
                     }
-                    if let Some((previous,y)) = state.previous {
-                        self.content.op("Td").operand(GlyphNumber(origin-previous)).operand(GlyphNumber(y-cur_y));
+                    if let Some((previous, y)) = state.previous {
+                        match id {
+                            crate::text::PDFGlyph::Cid(cid)
+                                if cfg!(feature = "compact-streams") && !group && y == cur_y =>
+                            {
+                                self.show_horizontal_cid(origin - previous, cid);
+                                emitted = true;
+                            }
+                            _ => {
+                                self.content.op("Td").operand(GlyphNumber(origin - previous))
+                                    .operand(GlyphNumber(y - cur_y));
+                            }
+                        }
                     } else if origin != 0. {
                         self.content.op("Td").operand(GlyphNumber(origin)).operand(0);
                     }
@@ -1268,7 +1295,9 @@ impl ContentBuilder {
                         step.trunc() as i64
                     }
                 };
-                id.encode_into(&mut self.scratch);
+                if !emitted {
+                    id.encode_into(&mut self.scratch);
+                }
                 *cur_x += g.x_advance(size);
             }
             if !self.scratch.is_empty() { self.show_glyph_bytes(); }
@@ -2008,7 +2037,7 @@ impl ContentBuilder {
                     }
                 }
                 PaintUnits::Sideways(tx,ty) => { self.content.transform([0.,3.125,-3.125,0.,tx,ty]); }
-                PaintUnits::Device | PaintUnits::Css => { self.content.transform([3.125,0.,0.,3.125,0.,0.]); }
+                PaintUnits::Device | PaintUnits::Css => { self.content.op("cm").operand(Decimal("3.125 0 0 3.125 0 0")); }
                 _ => unreachable!(),
             }
         }
@@ -2023,7 +2052,7 @@ impl ContentBuilder {
             // is 0.3199999808. In f32, 0.32 * 3.125 is exactly 1.0.
             self.content.op("cm").operand(Decimal("0.3199999808")).operand(0).operand(0)
                 .operand(Decimal("0.3199999808")).operand(0).operand(0);
-            self.content.transform([3.125,0.,0.,3.125,0.,0.]);
+            self.content.op("cm").operand(Decimal("3.125 0 0 3.125 0 0"));
         } else if self.cur_transform() != Transform::identity() {
             let matrix = self.cur_transform().to_pdf_transform();
             match (&self.print_scale, matrix) {
