@@ -1,6 +1,8 @@
 import base64
 import copy
 import os
+import shutil
+import subprocess
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -22,6 +24,19 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(all(pdf.startswith(b"%PDF-") for pdf in expected))
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(self.renderer.render, docs * 8)), expected * 8)
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "requires Poppler")
+    def test_unicode_maps_survive_reuse_and_eviction(self):
+        # Equal-length subsets can assign the same CIDs to different text.
+        # Cross the worker cache capacity, then revisit both ends.
+        alphabet = "ABCDEFGHIJKL"
+        for letter in alphabet + alphabet[::-1]:
+            text = "Code" + letter
+            pdf = self.renderer.render(f"<p>{text}</p>")
+            result = subprocess.run(
+                ["pdftotext", "-", "-"], input=pdf, capture_output=True, check=True
+            )
+            self.assertEqual(result.stdout.decode("utf-8").strip(), text)
 
     def test_system_catalog_keeps_document_faces_private(self):
         # A page-margin box constructs a second document on the same worker.

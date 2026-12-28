@@ -129,6 +129,11 @@ the original transforms, glyph positions and decoded image samples. The
 writer uses hexadecimal string delimiters to separate adjacent PDF
 operators, preserving the precision and order of each text advance.
 
+A compact build caches up to eight small ToUnicode programs per rendering
+thread. A hit requires an exact byte match on the complete mapping. The
+cache holds the original and compressed mapping data (about 56 KiB maximum
+per thread). Changing glyph sets can reduce the benefit.
+
 Shadow masks keep the original DCT coefficients and quantization tables.
 The encoder builds Huffman tables for each mask and reuses the encoded
 image on a shadow cache hit. If a mask exceeds 2,048 runs of adjacent

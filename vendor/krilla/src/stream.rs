@@ -237,6 +237,38 @@ impl<'a> FilterStreamBuilder<'a> {
         filter_stream
     }
 
+    // Repeated templates often produce the same small ToUnicode programs.
+    // Cache the transport encoding only, after all glyph mappings and
+    // validation have run. Neither font identity nor a glyph list is a
+    // sufficient key for ligatures or alternative Unicode sequences.
+    pub(crate) fn new_from_cmap(content: &'a [u8]) -> Self {
+        type Entry = (Box<[u8]>, Box<[u8]>);
+        thread_local! {
+            static MAPS: std::cell::RefCell<Vec<Entry>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // Eight entries of up to 4 KiB plus at most 75% compressed data.
+        if content.len() > 4096 {
+            return Self::new_auto_compressed(content);
+        }
+        MAPS.with_borrow_mut(|maps| {
+            if let Some((_, bytes)) = maps.iter().rev().find(|(raw, _)| raw.as_ref() == content) {
+                return Self {
+                    content: Cow::Owned(bytes.to_vec()),
+                    filters: StreamFilters::Single(StreamFilter::Flate),
+                };
+            }
+            let stream = Self::new_auto_compressed(content);
+            if let StreamFilters::Single(StreamFilter::Flate) = stream.filters {
+                if maps.len() == 8 {
+                    maps.remove(0);
+                }
+                maps.push((content.into(), stream.content.as_ref().into()));
+            }
+            stream
+        })
+    }
+
     pub(crate) fn new_auto_compressed(content: &'a [u8]) -> Self {
         let filter_stream = Self::new_from_binary_data(content);
 

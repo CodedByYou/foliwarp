@@ -365,7 +365,7 @@ impl CIDFont {
         // CMap programs are PDF streams too. Only their transport encoding
         // changes. Preserve the Unicode sequences and writing mode verbatim.
         let encoded = if cfg!(feature = "compact-streams") && sc.serialize_settings().compress_content_streams {
-            FilterStreamBuilder::new_auto_compressed(&cmap_stream)
+            FilterStreamBuilder::new_from_cmap(&cmap_stream)
         } else {
             FilterStreamBuilder::new_from_uncompressed(&cmap_stream)
         }.finish(&sc.serialize_settings());
