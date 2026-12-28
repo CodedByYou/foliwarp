@@ -184,6 +184,8 @@ impl std::fmt::Debug for ParagraphEntry {
 pub struct ImageEntry {
     /// Fit inside the resolved content box without stretching the raster.
     pub contain: bool,
+    /// Preserve the aspect ratio and clip the excess to the content box.
+    pub cover: bool,
     pub object_position: [f32; 2],
     pub origin_x: f32,
     /// CSS px lost to snapping the positioned box before object-fit.

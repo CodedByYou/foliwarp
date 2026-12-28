@@ -3248,14 +3248,23 @@ fn draw_image_inner_paint(
     let (mut w, mut h) = (entry.width.to_f32(), entry.height.to_f32());
     let (mut x, mut y) = (x, y);
     let origin_shift = entry.origin_x * 0.75;
-    if entry.contain {
+    let clip = if entry.cover {
+        let Some(rect) = krilla::geom::Rect::from_xywh(x + origin_shift, y, w, h)
+            else { return; };
+        let mut builder = krilla::geom::PathBuilder::new();
+        builder.push_rect(rect);
+        let Some(path) = builder.finish() else { return; };
+        Some(path)
+    } else { None };
+    if entry.contain || entry.cover {
         let [dx, dy, dw, dh] = entry.fit_delta;
         x += dx * 0.75;
         y += dy * 0.75;
         w += dw * 0.75;
         h += dh * 0.75;
         let (iw, ih) = image.size();
-        let scale = (w / iw as f32).min(h / ih as f32);
+        let (sx, sy) = (w / iw as f32, h / ih as f32);
+        let scale = if entry.cover { sx.max(sy) } else { sx.min(sy) };
         let (fw, fh) = (iw as f32 * scale, ih as f32 * scale);
         x += (w - fw) * entry.object_position[0];
         y += (h - fh) * entry.object_position[1];
@@ -3268,9 +3277,13 @@ fn draw_image_inner_paint(
         return;
     };
     let transform = krilla::geom::Transform::from_translate(x, y);
+    if let Some(path) = &clip {
+        canvas.surface.push_clip_path(path, &krilla::paint::FillRule::default());
+    }
     canvas.surface.push_transform(&transform);
     canvas.surface.draw_image(image, size);
     canvas.surface.pop();
+    if clip.is_some() { canvas.surface.pop(); }
 }
 
 fn decode_image_for_v2(entry: &crate::drawables::ImageEntry) -> Option<krilla::image::Image> {
@@ -6783,6 +6796,7 @@ mod tests {
     ) -> crate::drawables::ImageEntry {
         crate::drawables::ImageEntry {
             contain: false,
+            cover: false,
             object_position: [0.5; 2],
             origin_x: 0.0,
             fit_delta: [0.0; 4],

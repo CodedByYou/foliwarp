@@ -73,6 +73,7 @@ pub(super) fn resolve_list_marker(
             let (width, height) = size_raster_marker(data, format, line_height)?;
             let entry = crate::drawables::ImageEntry {
                 contain: false,
+                cover: false,
                 object_position: [0.5; 2],
                 origin_x: 0.0,
                 fit_delta: [0.0; 4],
