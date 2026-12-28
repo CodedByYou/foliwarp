@@ -134,7 +134,10 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
         _ => 1,
     };
     let vertical = cells.iter().any(|c| span_rows(c) > 1);
-    if vertical && doc.nodes[root].attr(local_name!("border")).is_none() { return; }
+    // A rowspan covers several physical segments along each vertical
+    // edge. Resolve them independently before assigning a single cell side.
+    let end_row = |c: &TableItem| c.row.saturating_add(span_rows(c).saturating_sub(1));
+    if vertical && cells.iter().any(|c| span_rows(c) == 0 || end_row(c) > rows) { return; }
     let cols = cells.iter().map(|c| c.col + c.span).max().unwrap();
     if cells.iter().map(|c| usize::from(c.span)*usize::from(span_rows(c))).sum::<usize>() != usize::from(rows) * usize::from(cols) { return; }
     // A uniform grid needs no conflict resolution across the segments of
@@ -150,8 +153,7 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
             items.iter().any(|i| border_edges(&doc.nodes[i.node_id]).iter().any(|e|
                 if i.kind == TableItemKind::Row { e.1 != B::None } else { *e != edge })) {
             // Avoid expanding an adversarial grid of very wide spans.
-            // A rowspan needs vertical conflict resolution as well.
-            if vertical || usize::from(cols)*usize::from(rows) > cells.len().saturating_mul(4) {
+            if usize::from(cols)*usize::from(rows) > cells.len().saturating_mul(4) {
                 return;
             }
         } else {
@@ -196,22 +198,25 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
     let mut uniform = first.0 == 1. && matches!(first.1,
         B::Solid | B::Inset | B::Outset | B::Groove | B::Ridge);
     let mut shared: HashMap<(bool,u16,u16),(Edge,u8,usize,u16)> = HashMap::new();
-    let keys = |r:u16,c:u16,span:u16| [(false,r-1,c),(true,c+span,r-1),(false,r,c),(true,c,r-1)];
+    let keys = |cell: &TableItem| {
+        let (r,c) = (cell.row-1,cell.col);
+        [(false,r,c),(true,c+cell.span,r),(false,end_row(cell),c),(true,c,r)]
+    };
     for (i,cell) in cells.iter().enumerate() {
         let edges = if i == 0 { first_edges } else { border_edges(&doc.nodes[cell.node_id]) };
         uniform &= edges.iter().all(|e| e.0 == first.0 && e.1 == first.1);
-        let row_edges = row_edges.get(&cell.row);
-        for (side,key) in keys(cell.row,cell.col,cell.span).into_iter().enumerate() {
-            let outer = [cell.row == 1,cell.col+cell.span == cols,cell.row == rows,cell.col == 0][side];
+        for (side,key) in keys(cell).into_iter().enumerate() {
+            let outer = [cell.row == 1,cell.col+cell.span == cols,end_row(cell) == rows,cell.col == 0][side];
             // At most three candidates per side. Keep the same order and
             // reuse one hash entry for the entire conflict.
-            let candidates = [
-                Some((edges[side],3)),
-                row_edges.filter(|_| side == 0 || side == 2 || outer).map(|e| (e[side],2)),
-                outer.then_some((table_edges[side],0)),
-            ];
-            let segments = if key.0 {1} else {cell.span};
+            let segments = if key.0 {span_rows(cell)} else {cell.span};
             for segment in 0..segments {
+                let row = if side == 2 { end_row(cell) } else if key.0 { cell.row + segment } else { cell.row };
+                let candidates = [
+                    Some((edges[side],3)),
+                    row_edges.get(&row).filter(|_| !key.0 || outer).map(|e| (e[side],2)),
+                    outer.then_some((table_edges[side],0)),
+                ];
                 let key = (key.0, key.1, key.2 + segment);
                 let entry = shared.entry(key).or_insert((edges[side],3,cell.node_id,cell.col));
                 entry.2 = cell.node_id;
@@ -227,12 +232,14 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
     }
     // A cell currently stores one winner and one paint owner per side.
     // Reject mixed winners before changing any layout styles.
-    if spanning {
-        for cell in cells.iter().filter(|c| c.span > 1) {
-            for row in [cell.row-1,cell.row] {
-                let Some(&(edge,_,owner,_)) = shared.get(&(false,row,cell.col)) else {return};
-                for segment in 1..cell.span {
-                    let Some(&(other,_,painter,_)) = shared.get(&(false,row,cell.col+segment)) else {return};
+    if vertical || spanning {
+        for cell in cells.iter().filter(|c| c.span > 1 || span_rows(c) > 1) {
+            for key in keys(cell) {
+                let count = if key.0 {span_rows(cell)} else {cell.span};
+                if count == 1 { continue; }
+                let (edge,_,owner,_) = shared[&key];
+                for segment in 1..count {
+                    let (other,_,painter,_) = shared[&(key.0,key.1,key.2+segment)];
                     if edge != other || (owner == cell.node_id) != (painter == cell.node_id) {return;}
                 }
             }
@@ -252,12 +259,12 @@ fn collapse_cell_borders(doc: &mut BaseDocument, root: usize,
             continue;
         }
         let edges = std::array::from_fn(|side| {
-            let (mut edge,_,owner,_) = shared[&keys(item.row,item.col,item.span)[side]];
+            let (mut edge,_,owner,_) = shared[&keys(item)[side]];
             if edge.1 == B::Hidden || edge.1 == B::None {edge.0=0.0;}
             edge.3 = owner == item.node_id;
             edge
         });
-        let outer = [item.row == 1,item.col+item.span == cols,item.row == rows,item.col == 0];
+        let outer = [item.row == 1,item.col+item.span == cols,end_row(item) == rows,item.col == 0];
         for side in 0..4 { if outer[side] {outside[side]=outside[side].max(edges[side].0*0.5);} }
         item.style.border = taffy::Rect {
             top:style_helpers::length(edges[0].0*0.5),right:style_helpers::length(edges[1].0*0.5),

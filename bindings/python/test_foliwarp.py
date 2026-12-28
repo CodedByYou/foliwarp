@@ -66,6 +66,22 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(render(base + override + decor) == reference)
         self.assertTrue(render(base + override) != reference)
 
+    def test_rowspan_does_not_double_shared_borders(self):
+        for border, sheet in [(1, 260), (2, 268), (3, 276)]:
+            html = (
+                f"<!doctype html><style>@page{{size:320px {sheet}px;margin:0}}"
+                "body{margin:0;font:12px/15.5px Arial}"
+                "table{border-collapse:collapse;width:100%}"
+                f"td{{padding:4.5px;border:{border}px solid #234}}"
+                "thead td{border-color:#036;background:#eee}</style>"
+                "<table><thead><tr><td colspan=2>Heading</td></tr></thead>"
+                "<tbody><tr><td rowspan=2>A</td><td>B</td></tr><tr><td>C</td></tr>"
+                + "<tr><td>D</td><td>E<br>F</td></tr>" * 4
+                + "</tbody></table>End"
+            )
+            with self.subTest(border=border):
+                self.assertRegex(self.renderer.render(html), rb"/Count\s+1\b")
+
     def test_page_breaks_include_table_captions(self):
         def render(side, rule):
             return self.renderer.render(
