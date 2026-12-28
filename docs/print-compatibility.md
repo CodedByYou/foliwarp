@@ -57,6 +57,23 @@ pages requires separate treatment of the trailing edge, as in
 [Standalone probes](../tests/print_geometry.rs) cover print width, fractional
 paragraphs and intrinsic SVG sizing.
 
+## Table fragmentation
+
+Foliwarp applies page breaks to the table wrapper so that a forced break
+moves the caption with the grid. For collapsed borders, a cell spanning
+multiple rows ends at the last row it covers. Each side uses half the
+winning border width. The current painter can represent only one winner
+and owner per side. Mixed segments still use the fallback layout.
+See [Blink's border resolution](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/table/table_borders.cc#L489-L502).
+
+In tables with a repeated header and naturally sized body rows, a short
+trailing footer can repeat on each fragment. The footer must fit within
+one quarter of the printable height. Set `tfoot { break-inside: auto }`
+to disable this behavior. Explicitly sized rows can carry unused height
+onto the next page, so they retain the previous pagination path.
+See [Blink's repetition conditions](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/table/table_layout_algorithm.cc#L1143-L1186)
+and [footer placement](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/table/table_layout_algorithm.cc#L1494-L1541).
+
 ## Optional compression
 
 | Cargo feature | What changes |

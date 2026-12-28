@@ -82,6 +82,22 @@ class BindingTests(unittest.TestCase):
             with self.subTest(border=border):
                 self.assertRegex(self.renderer.render(html), rb"/Count\s+1\b")
 
+    def test_repeated_footer_reserves_row_space(self):
+        def render(footer_rule):
+            return self.renderer.render(
+                "<!doctype html><style>@page{size:320px 160px;margin:0}"
+                "body{margin:0;font:12px/16px Arial}table{border-spacing:0}"
+                "td{padding:0;line-height:28px}thead td,tfoot td{line-height:20px}"
+                + footer_rule + "</style><table><thead><tr><td>Heading</td></tr></thead>"
+                "<tbody>" + "".join(f"<tr><td>Row {i}</td></tr>" for i in range(13))
+                + "</tbody><tfoot><tr><td>Sum</td></tr></tfoot></table>End"
+            )
+
+        # With both bands, only four full rows fit. Resetting the footer
+        # to auto leaves room for a fifth row on each preceding page.
+        self.assertRegex(render(""), rb"/Count\s+4\b")
+        self.assertRegex(render("tfoot{break-inside:auto}"), rb"/Count\s+3\b")
+
     def test_page_breaks_include_table_captions(self):
         def render(side, rule):
             return self.renderer.render(
