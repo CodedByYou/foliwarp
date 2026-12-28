@@ -248,40 +248,63 @@ fn shape_item<'a, B: Brush>(
     let mut parser = swash::text::cluster::Parser::new(item.script, tokens);
     let mut cluster = CharCluster::new();
 
-    // Reimplement swash's shape_clusters algorithm - but only for current item
-    if !parser.next(&mut cluster) {
-        return; // No clusters to process
+    // Single-style printable ASCII has no combining marks or variation
+    // selectors. If the first candidate covers every character, the entire
+    // item is one segment. Keep HarfRust shaping and cluster indices intact.
+    let mut single_face = None;
+    if item_text.len() > 1 && item_text.is_ascii()
+        && item_infos.iter().all(|info| info.1 == first_style_index)
+        && item_text.bytes().all(|b| (b' '..=b'~').contains(&b))
+    {
+        font_selector.query.matches_with(|font| {
+            if let Some(map) = font.charmap() {
+                if item_text.bytes().all(|b| map.map(b).unwrap_or(0) != 0) {
+                    single_face = Some(font.clone());
+                }
+            }
+            // A later candidate may cover the item but lose individual
+            // characters to an earlier face. Always segment on a miss.
+            fontique::QueryStatus::Stop
+        });
     }
+    let whole_item = single_face.is_some();
+    let mut current_font = if whole_item {
+        single_face
+    } else if parser.next(&mut cluster) {
+        font_selector.select_font(&mut cluster, None).map(Cow::into_owned)
+    } else {
+        return;
+    };
 
-    let mut current_font = font_selector.select_font(&mut cluster, None).map(Cow::into_owned);
-
-    // Main segmentation loop (based on swash shape_clusters) - only within current item
     while let Some(font) = current_font.take() {
-        // Collect all clusters for this font segment
-        let segment_start_offset = cluster.range().start as usize - text_range.start;
-        let mut segment_end_offset = cluster.range().end as usize - text_range.start;
-
-        loop {
-            if !parser.next(&mut cluster) {
-                // End of current item - process final segment
-                break;
-            }
-
-            if let Some(next_font) = font_selector.select_font(&mut cluster, Some(&font)) {
-                if let Cow::Owned(next_font) = next_font {
-                    current_font = Some(next_font);
-                    break;
-                } else {
-                    // Same font - add to current segment
-                    segment_end_offset = cluster.range().end as usize - text_range.start;
-                }
-            } else {
-                // No font found - skip this cluster
+        let (segment_start_offset, segment_end_offset) = if whole_item {
+            (0, item_text.len())
+        } else {
+            let start = cluster.range().start as usize - text_range.start;
+            let mut segment_end_offset = cluster.range().end as usize - text_range.start;
+            loop {
                 if !parser.next(&mut cluster) {
+                    // End of current item - process final segment
                     break;
                 }
+
+                if let Some(next_font) = font_selector.select_font(&mut cluster, Some(&font)) {
+                    if let Cow::Owned(next_font) = next_font {
+                        current_font = Some(next_font);
+                        break;
+                    } else {
+                        // Same font - add to current segment
+                        segment_end_offset = cluster.range().end as usize - text_range.start;
+                    }
+                } else {
+                    // No font found - skip this cluster
+                    if !parser.next(&mut cluster) {
+                        break;
+                    }
+                }
             }
-        }
+            (start, segment_end_offset)
+        };
 
         // Shape this font segment with harfrust
         let segment_text = &item_text[segment_start_offset..segment_end_offset];

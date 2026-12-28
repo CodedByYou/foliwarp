@@ -350,7 +350,7 @@ fn load_font<'a>(
             *status = Entry::Ok(QueryFont {
                 mac_web_ascent: cfg!(target_os = "macos") && matches!(family.name(), "Times" | "Helvetica" | "Courier"),
                 family: (family.id(), family_index),
-                blob: blob.clone(),
+                blob,
                 index: blob_index,
                 synthesis,
                 charmap_index: font_info.charmap_index(),
