@@ -14,12 +14,14 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 | Write to a file or a classic ASP.NET response | `RenderTo` | All three targets |
 | Write an ASP.NET Core response | `await RenderToAsync` | .NET 8 and .NET 10 |
 
-**New in preview.5** — Repeated headings and bottom-aligned text retain fractional positions on later pages. Overflowing right-to-left lines keep their right edge. PNG images honor sRGB metadata. Running elements reuse parsed styles. The .NET API is unchanged.
+**New in preview.6** — Smaller native libraries, faster font selection and improved print layout. Foliwarp now accounts for repeated headers and footers when fitting table rows on a page. It also handles responsive print styles, captions and rounded borders more accurately.
 
-## Install preview.5 from NuGet.org
+**Upgrading from preview.5** — The .NET API is unchanged. Compare page breaks on long tables and responsive templates. For consistent output across machines, supply your font files. Workers that use system fonts cache the font catalog, so restart them after installing fonts.
+
+## Install preview.6 from NuGet.org
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.5
+dotnet add package Foliwarp --version 0.1.1-preview.6
 ```
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.

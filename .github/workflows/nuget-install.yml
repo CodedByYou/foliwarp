@@ -51,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $env:NUGET_PACKAGES += '-stream'
-          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.5
+          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.6
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($tfm in 'net8.0','net10.0') {
             dotnet "bindings/dotnet/StreamSmoke/bin/Release/$tfm/StreamSmoke.dll" "$env:WINDIR/Fonts/arial.ttf"
@@ -60,7 +60,7 @@ jobs:
       - name: Exercise the Python wrapper with the installed Windows DLL
         shell: pwsh
         run: |
-          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/foliwarp/0.1.1-preview.5/runtimes/win-x64/native/foliwarp_native.dll"
+          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/foliwarp/0.1.1-preview.6/runtimes/win-x64/native/foliwarp_native.dll"
           $env:FOLIWARP_FONT = "$env:WINDIR/Fonts/arial.ttf"
           python -m unittest discover -s bindings/python
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

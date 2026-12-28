@@ -4,7 +4,7 @@ Render trusted HTML in process with Python’s standard `ctypes` module. Copy [f
 
 ## Get the library
 
-From the repository root, run `cargo build --release --locked -p foliwarp-native` and look in `target/release`. You can also extract the matching native binary from the [Foliwarp preview.5 NuGet archive](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) without installing .NET. Download the package, open it as a ZIP and use the file for your Python process architecture.
+From the repository root, run `cargo build --release --locked -p foliwarp-native` and look in `target/release`. You can also extract the matching native binary from the [Foliwarp preview.6 NuGet archive](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.6) without installing .NET. Download the package, open it as a ZIP and use the file for your Python process architecture.
 
 | Platform | File in the package |
 | --- | --- |
