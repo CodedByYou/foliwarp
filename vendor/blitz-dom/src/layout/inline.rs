@@ -479,11 +479,19 @@ impl BaseDocument {
                             .maybe_resolve(inputs.parent_size.width, resolve_calc_value)
                             .map(|w| w * scale);
 
-                        (style_width)
-                            .unwrap_or(computed_width + pbw)
+                        let intrinsic_outer = computed_width + pbw;
+                        let outer = style_width
+                            .unwrap_or(intrinsic_outer)
                             .max(computed_width)
-                            .maybe_clamp(min_width, max_width)
-                            - pbw
+                            .maybe_clamp(min_width, max_width);
+                        // Keep the original advance when an intrinsic box is
+                        // unconstrained. Adding and subtracting padding can
+                        // otherwise lose one float ULP and force a line break.
+                        if style_width.is_none() && outer == intrinsic_outer {
+                            computed_width
+                        } else {
+                            outer - pbw
+                        }
                     });
 
                 // Line breaking uses the used content size, including the

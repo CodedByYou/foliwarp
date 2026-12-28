@@ -487,6 +487,13 @@ impl BaseDocument {
                 node.style.align_self = Some(taffy::AlignItems::End);
             }
             quantize_padding(&mut node.style.padding);
+            if node.style.display == taffy::Display::Flex {
+                // Blink converts each fixed gap to LayoutUnit before distributing
+                // items. Keep percentages and calc expressions for resolution.
+                let gap = &mut node.style.gap;
+                quantize_length(&mut gap.width);
+                quantize_length(&mut gap.height);
+            }
             let width = node.style.size.width.into_raw();
             if width.tag() == taffy::CompactLength::LENGTH_TAG {
                 node.style.size.width = taffy::style_helpers::length((width.value() * 64.0).trunc() / 64.0);
@@ -663,9 +670,13 @@ impl BaseDocument {
 
 pub(super) fn quantize_padding(padding: &mut taffy::Rect<taffy::LengthPercentage>) {
     for edge in [&mut padding.left, &mut padding.right, &mut padding.top, &mut padding.bottom] {
-        let raw = edge.into_raw();
-        if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-            *edge = taffy::style_helpers::length((raw.value() * 64.0).trunc() / 64.0);
-        }
+        quantize_length(edge);
+    }
+}
+
+fn quantize_length(edge: &mut taffy::LengthPercentage) {
+    let raw = edge.into_raw();
+    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+        *edge = taffy::style_helpers::length((raw.value() * 64.0).trunc() / 64.0);
     }
 }
