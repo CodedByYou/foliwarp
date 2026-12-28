@@ -29,3 +29,14 @@ fn auto_svg_in_a_wider_block_preserves_its_intrinsic_size() {
     assert!(auto == probe("width:180px"));
     assert!(auto != probe("width:300px"));
 }
+
+#[test]
+fn intact_paragraphs_keep_vertical_insets_between_siblings() {
+    let probe = |inside: &str| {
+        page(&format!(
+            "<!doctype html><style>@page{{size:A4;margin:10mm}}body{{margin:0;font:13px/19.328125px serif}}div{{margin-bottom:8px;padding:6px 10px;background:#ffa;break-inside:{inside}}}</style>{}",
+            "<div><br><br></div>".repeat(10)
+        ))
+    };
+    assert!(probe("auto") == probe("avoid"));
+}
