@@ -823,6 +823,8 @@ impl BaseDocument {
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
         let css = synthesis_style_css(css.as_ref());
+        #[cfg(feature = "headless-pdf")]
+        let css = crate::print_media::resolve(self, &css);
         let data = Stylesheet::from_str(
             &css,
             self.url.url_extra_data(),

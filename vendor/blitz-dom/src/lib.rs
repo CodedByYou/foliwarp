@@ -36,6 +36,8 @@ const NON_INCREMENTAL: bool = !INCREMENTAL;
 ///
 /// This is the primary entry point for this crate.
 mod document;
+#[cfg(feature = "headless-pdf")]
+mod print_media;
 
 /// The nodes themsleves, and their data.
 pub mod node;
