@@ -917,6 +917,13 @@ fn style_text<'a>(doc: &'a HtmlDocument, children: &[usize]) -> std::borrow::Cow
     css
 }
 
+// The initial page-rule pass and the document-order pass see the same
+// inline sheets. Reuse only the syntactic result, keyed by the complete
+// source. Each pass still owns its mappings and resolves imports separately.
+fn inline_gcpm(css: &str) -> crate::gcpm::GcpmContext {
+    INLINE_PARSER.with_borrow_mut(|p| p.parse(css, crate::gcpm::parser::parse_gcpm))
+}
+
 fn walk_for_inline_styles(
     doc: &HtmlDocument,
     node_id: usize,
@@ -934,8 +941,7 @@ fn walk_for_inline_styles(
     {
         let css = style_text(doc, &node.children);
         if !css.is_empty() {
-            let ctx = INLINE_PARSER.with_borrow_mut(|p| p.parse(&css, crate::gcpm::parser::parse_gcpm));
-            out.extend_from(ctx);
+            out.extend_from(inline_gcpm(&css));
         }
         // `<style>` element children are text nodes only — no need to
         // recurse into them.
@@ -1127,25 +1133,18 @@ const MAX_STYLE_IMPORT_TOTAL_READS: usize = 64;
 /// `FulgurNetProvider::resolve_local_path`'s own behavior of rejecting
 /// every fetch when no base path is configured.
 fn parse_gcpm_with_style_imports(css: &str, base_path: Option<&Path>) -> crate::gcpm::GcpmContext {
+    let direct = inline_gcpm(css);
+    let Some(base) = base_path.and_then(|path| path.canonicalize().ok()) else {
+        return direct;
+    };
     let mut ctx = crate::gcpm::GcpmContext::default();
-    if let Some(base) = base_path
-        && let Ok(canonical_base) = base.canonicalize()
-    {
-        let mut state = ImportResolutionState {
-            in_progress: std::collections::HashSet::new(),
-            cache: std::collections::HashMap::new(),
-            remaining_reads: MAX_STYLE_IMPORT_TOTAL_READS,
-        };
-        resolve_style_imports(
-            css,
-            &canonical_base,
-            &canonical_base,
-            &mut ctx,
-            0,
-            &mut state,
-        );
-    }
-    ctx.extend_from(crate::gcpm::parser::parse_gcpm(css));
+    let mut state = ImportResolutionState {
+        in_progress: std::collections::HashSet::new(),
+        cache: std::collections::HashMap::new(),
+        remaining_reads: MAX_STYLE_IMPORT_TOTAL_READS,
+    };
+    resolve_style_imports(css, &base, &base, &mut ctx, 0, &mut state);
+    ctx.extend_from(direct);
     ctx
 }
 
@@ -10042,16 +10041,23 @@ pub(crate) fn resolve_continuation_sheets(
     let middle = if measure_wrapper && page > 1 {
         r#"<div class="pagedjs_page"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-middle"></div></div></div></div></div></div>"#
     } else { "" };
-    let markup = format!(r#"<!doctype html><html><head><style>{css}
+    // Keep CSS out of the HTML tokenizer. Like a margin document,
+    // populate the existing style element through one DOM mutation so
+    // the normal print stylesheet path can reuse its parsed rules.
+    let sheet = format!(r#"{css}
       :where(html,body,.pagedjs_pages,.pagedjs_page,.pagedjs_sheet,.pagedjs_pagebox,.pagedjs_area,.pagedjs_page_content,.pagedjs_page_content>div){{height:100%}}
       [data-fw-measure]{{box-sizing:border-box!important;height:{h}px!important;flex-shrink:0!important}}
-      </style></head><body style="margin:0"><div class="pagedjs_pages" style="height:{height}px"><div class="pagedjs_page"></div>{middle}<div class="pagedjs_page" id="fw-last"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-end"></div></div></div></div></div></div></div></body></html>"#);
+      "#);
+    let markup = format!(r#"<!doctype html><html><head><style></style></head><body style="margin:0"><div class="pagedjs_pages" style="height:{height}px"><div class="pagedjs_page"></div>{middle}<div class="pagedjs_page" id="fw-last"><div class="pagedjs_sheet"><div class="pagedjs_pagebox"><div class="pagedjs_area"><div class="pagedjs_page_content"><div id="fw-end"></div></div></div></div></div></div></div></body></html>"#);
     let mut probe = parse_inner(&markup,width,height as u32,fonts,system_fonts,None,None);
+    let Some(style_id) = find_element_by_tag(&probe, "style") else { return };
     let Some(wrapper) = probe.get_element_by_id("fw-end") else {return};
     let mut cursor = wrapper;
     let mut copies = Vec::new();
     {
         let mut dom = probe.mutate();
+        let text = dom.create_text_node(&sheet);
+        dom.append_children(style_id, &[text]);
         // A wrapper clone loses its original ancestors. Measure plain
         // flex titles in the existing sheet probe, out of normal flow.
         // Their original height still reserves space for the break.

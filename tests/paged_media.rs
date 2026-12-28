@@ -152,3 +152,29 @@ fn bottom_aligned_text_keeps_its_sheet_origin_across_upstream_changes() {
         assert!(print(h) == expected, "footer moved at {h}px");
     }
 }
+
+#[test]
+fn reused_inline_rules_still_follow_each_documents_source_order() {
+    let rule = |name| format!(
+        "<style>/*{}*/header{{position:running({name})}}</style>",
+        "style ".repeat(100)
+    );
+    let banner = rule("banner");
+    let other = rule("other");
+    let paint = |first: &str, second: &str| {
+        let html = format!(
+            "<!doctype html><style>@page{{size:400px 400px;margin:40px;\
+             @top-center{{content:element(banner)}}}}body{{margin:0}}\
+             header{{height:16px;width:48px;background:blue}}</style>\
+             {first}{second}<header></header><main style='height:80px'></main>"
+        );
+        render_with_options(&html, AssetBundle::new(), RenderOptions { paged_js: true }).unwrap()
+    };
+    let visible = paint("", &banner);
+    let absent = paint("", &other);
+    assert!(visible != absent);
+    for _ in 0..3 {
+        assert!(paint(&other, &banner) == visible);
+        assert!(paint(&banner, &other) == absent);
+    }
+}
