@@ -154,18 +154,17 @@ byte[] pdf = renderer.RenderPagedJs(html);
 
 This method handles a subset of Paged.js CSS conventions natively. It does not execute JavaScript or Paged.js hooks. Generate any script-dependent content before passing the HTML to Foliwarp.
 
-## Rendering performance
+## Time to a PDF in memory
 
-We timed `FoliwarpRenderer.Render(html)` with the `0.1.1-preview.3` release candidate on .NET 10 and macOS on Apple silicon. Each time covers a complete document of 4 to 20 pages.
+**2.80 ms median with a reused renderer** across seven documents of 4–20 pages. These are elapsed times on Apple silicon with macOS, .NET 10 and Foliwarp `0.1.1-preview.3`.
 
-| Renderer lifetime | Renders | Median | p95 |
+| What the timer includes | Samples | Median | p95 |
 | --- | ---: | ---: | ---: |
-| Reused across calls | 5,040 | 2.80 ms | 14.52 ms |
-| Created for each call | 2,520 | 4.49 ms | 14.94 ms |
+| Render HTML with fonts already loaded | 5,040 | 2.80 ms | 14.52 ms |
+| Create a renderer, load four fonts and render | 2,520 | 4.49 ms | 14.94 ms |
+| Launch a new process, read HTML, load fonts and render | 210 | 39.64 ms | 52.03 ms |
 
-The second row includes constructing the renderer and loading four local Arial fonts. Both rows include returning the PDF as a byte array. Process startup, disposal and disk output are excluded.
-
-**Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching.
+The first two tests ran inside a running process. All three ended when the PDF bytes were available. For server capacity planning, measure request latency and CPU time per completed request separately. Template generation, queueing and response delivery add work outside `Render(html)`.
 
 The seven public [Napkin Canvas fixtures](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) matched Chrome 159.0.8154.113 in all 1,820 page comparisons. We checked RGB pixels with PDFium in three configurations, Poppler and Apple Quartz. These results cover the tested documents, fonts and platform. Check your own templates on your deployment target.
 

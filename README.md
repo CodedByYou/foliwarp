@@ -125,18 +125,17 @@ We printed seven [Napkin Canvas documents](https://github.com/rassul-red/napkin-
 
 We compared the two PDFs from each input at four resolutions using PDFium 152 in viewing and print-preview modes, PDFium 153 with default settings, Poppler and Apple Quartz. A change in any RGB channel counted. Each renderer compared the two PDFs independently. Other templates, fonts and viewers can produce different results.
 
-### Rendering time
+### Time to a PDF in memory
 
-Milliseconds per complete document, from 4 to 20 pages each. Each row summarizes a separate run of the same seven inputs on macOS.
+**2.80 ms median with a reused renderer** across seven documents of 4–20 pages. These are elapsed times on Apple silicon with macOS, .NET 10 and Foliwarp `0.1.1-preview.3`.
 
-| Renderer | Reused median | Reused p95 | Fresh median | Fresh p95 |
-| --- | ---: | ---: | ---: | ---: |
-| .NET 10 · NuGet `0.1.1-preview.3` | 2.80 | 14.52 | 4.49 | 14.94 |
-| Native API · development build | 2.97 | 15.00 | 4.88 | 15.73 |
+| What the timer includes | Samples | Median | p95 |
+| --- | ---: | ---: | ---: |
+| Render HTML with fonts already loaded | 5,040 | 2.80 ms | 14.52 ms |
+| Create a renderer, load four fonts and render | 2,520 | 4.49 ms | 14.94 ms |
+| Launch a new process, read HTML, load fonts and render | 210 | 39.64 ms | 52.03 ms |
 
-Each run timed 7,560 renders. A fresh renderer loads four local font files inside a running process. A reused renderer already has the fonts loaded. The timings exclude process startup and file output. Chrome supplied the visual reference only.
-
-**Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching.
+The first two tests ran inside a running process. All three ended when the PDF bytes were available. For server capacity planning, measure request latency and CPU time per completed request separately. Template generation, queueing and response delivery add work outside `Render(html)`.
 
 [ASP.NET Core streaming and integration pitfalls](docs/aspnet-core.md) · [Per-document results and methodology](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
 
