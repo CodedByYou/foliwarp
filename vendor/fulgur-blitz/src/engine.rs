@@ -365,20 +365,25 @@ impl Engine {
         // it needs for its layout cache.
         let resolved_content_width_px = resolved_content_width_pt.as_pt().in_px().to_f32();
         let resolved_content_height_px = resolved_content_height_pt.as_pt().in_px().to_f32();
-        // A print viewport has whole CSS pixels. Resolve the size before
-        // subtracting fractional margins, then round the available extent.
-        // The PDF device grid is independent of this fragmentainer.
+        // Blink resolves the CSS sheet and each inset as LayoutUnits, then
+        // takes the ceiling of the available area in PageBorderBoxLayoutAlgorithm.
         let chrome_a4 = crate::gcpm::page_settings::chrome_a4(resolved_page_size);
         let (resolved_content_width_px, resolved_content_height_px) =
-            if chrome_a4 {
+            if chrome_a4 && !self.paged_js {
+                let extent = |mm: f32, a: f32, b: f32| {
+                    let sheet = (mm * (96. / 25.4) * 64.).round();
+                    let inset = |pt: f32| (pt / 0.75 * 64.).trunc();
+                    ((sheet - inset(a) - inset(b)) / 64.).ceil().max(0.)
+                };
+                let m = resolved_page_margin;
+                (extent(210., m.left, m.right), extent(297., m.top, m.bottom))
+            } else if chrome_a4 {
                 let available = |pt: f32, a: f32, b: f32| {
                     ((pt / 0.75).round() - (a + b) / 0.75).round().max(0.0)
                 };
                 let m = resolved_page_margin;
-                (
-                    available(resolved_page_size.width, m.left, m.right),
-                    available(resolved_page_size.height, m.top, m.bottom),
-                )
+                (available(resolved_page_size.width, m.left, m.right),
+                 available(resolved_page_size.height, m.top, m.bottom))
             } else {
                 (resolved_content_width_px, resolved_content_height_px)
             };
@@ -768,6 +773,10 @@ impl Engine {
             let root = doc.root_element().unrounded_layout;
             let right = (root.location.x + root.size.width.max(root.content_size.width))
                 .max(crate::multicol_layout::column_right(&doc, &multicol_geometry));
+            // The scrollable overflow edge and page width are both LayoutUnits.
+            // A fractional floating-point sum below a unit must not cause a
+            // second layout and a nearly-identity PDF transform.
+            let right = if self.paged_js { right } else { (right * 64.).trunc() / 64. };
             if right > page_width
                 && right.is_finite()
                 // Page-specific sizes and margins require per-fragment overflow.

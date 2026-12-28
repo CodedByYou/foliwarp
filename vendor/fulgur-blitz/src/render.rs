@@ -4571,10 +4571,9 @@ impl<'a> MarginBoxRenderer<'a> {
             .map(String::as_str);
         // The page-margin declarations belong to the strip itself. Only the
         // generated text is centered inside it, after the strip is sized.
-        let is_native_center = |pos: MarginBoxPosition| {
+        let is_native_horizontal = |pos: MarginBoxPosition| {
             !self.running_store.paged_js
-                && matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter)
-                && effective_boxes.keys().filter(|other| other.edge() == pos.edge()).count() == 1
+                && pos.edge().is_some_and(|edge| edge.is_horizontal())
                 && !effective_boxes[&pos].content.iter().any(|item| {
                     matches!(item, crate::gcpm::ContentItem::Element { .. })
                 })
@@ -4594,7 +4593,7 @@ impl<'a> MarginBoxRenderer<'a> {
             );
             if !content_html.is_empty() || (self.running_store.paged_js && self.margin_css.contains("pagedjs_margin-")
                 && matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter)) {
-                let html = if rule.declarations.is_empty() || is_native_center(pos) {
+                let html = if rule.declarations.is_empty() || is_native_horizontal(pos) {
                     content_html
                 } else {
                     format!(
@@ -4644,7 +4643,7 @@ impl<'a> MarginBoxRenderer<'a> {
             if !pos.edge().is_some_and(|e| e.is_horizontal()) {
                 continue;
             }
-            if matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter)
+            if (is_native_horizontal(pos) || matches!(pos, MarginBoxPosition::TopCenter | MarginBoxPosition::BottomCenter))
                 && resolved_htmls.keys().filter(|other| other.edge() == pos.edge()).count() == 1
                 && (!self.running_store.paged_js || strips.contains(&pos) || effective_boxes[&pos].content.iter().any(|item| matches!(item, crate::gcpm::ContentItem::Element { .. })))
             {
@@ -4661,12 +4660,18 @@ impl<'a> MarginBoxRenderer<'a> {
             // per-page parameter and a stale cache entry could
             // misalign margin boxes on pages with overridden margins
             // (PR #309 Devin).
+            // The same string may be measured in different faces on opposite edges.
+            let styled = if is_native_horizontal(pos) {
+                let declarations = escape_attr(&effective_boxes[&pos].declarations);
+                format!(r#"<span style="{declarations}">{html}</span>"#)
+            } else { html.clone() };
             let measure_key = (
-                html.clone(),
+                styled,
                 width_key(page_size.height),
                 width_key(content_width),
             );
-            let size = *self.measure_cache.entry(measure_key).or_insert_with(|| {
+            let size = *self.measure_cache.entry(measure_key).or_insert_with_key(|key| {
+                let html = &key.0;
                 let measure_html = format!(
                     "<!doctype html><html><head><style>{}</style></head><body style=\"margin:0;padding:0;\"><div style=\"display:inline-block\">{}</div></body></html>",
                     self.margin_css, html
@@ -4743,8 +4748,8 @@ impl<'a> MarginBoxRenderer<'a> {
             }
             let mut phase = (0.,0.);
             let mut html = html;
-            let native_center = is_native_center(pos);
-            if native_center {
+            let native_horizontal = is_native_horizontal(pos);
+            if native_horizontal {
                 // Blink intersects the CSS margins with the space around
                 // the snapped page border box before placing margin text.
                 let edge = |length:f32, start:f32, end:f32| {
@@ -4757,14 +4762,32 @@ impl<'a> MarginBoxRenderer<'a> {
                 };
                 let (x,right,_) = edge(page_size.width,resolved_margin.left,resolved_margin.right);
                 let (top,bottom,size) = edge(page_size.height,resolved_margin.top,resolved_margin.bottom);
-                let (y,h) = if pos==MarginBoxPosition::TopCenter {(0.,top)} else {(bottom,size-bottom)};
+                let (y,h) = if pos.edge() == Some(Edge::Top) {(0.,top)} else {(bottom,size-bottom)};
+                // LayoutEdgeMarginNode anchors end boxes to the trailing edge.
+                // Preserve the distributed slot width when an edge has siblings.
+                use MarginBoxPosition::*;
+                let align = match pos {
+                    TopRight | BottomRight => "right",
+                    TopLeft | BottomLeft => "left",
+                    _ => "center",
+                };
+                let width = if edge_defined.get(&pos.edge().unwrap()).is_none_or(|slots| slots.len() == 1) {
+                    right - x
+                } else {
+                    (rect.width.in_px().to_f32() * 64.).round() / 64.
+                };
+                let x = match align {
+                    "right" => right - width,
+                    "center" => x + (right - x - width) * 0.5,
+                    _ => x,
+                };
                 rect.x = (x.round()*0.75).as_pt();
                 rect.y = (y.round()*0.75).as_pt();
-                rect.width = ((right-x)*0.75).as_pt();
+                rect.width = (width * 0.75).as_pt();
                 rect.height = (h*0.75).as_pt();
                 phase=(x.fract(),y.fract());
                 let declarations = escape_attr(&effective_boxes[&pos].declarations);
-                html = format!(r#"<div style="height:{h}px;display:flex;align-items:center;text-align:center;{declarations}"><div style="width:100%">{html}</div></div>"#);
+                html = format!(r#"<div style="height:{h}px;display:flex;align-items:center;text-align:{align};{declarations}"><div style="width:100%">{html}</div></div>"#);
             }
             if self.running_store.paged_js {
                 let css=|pt:crate::units::Pt| (pt.to_f32()/0.75*64.).floor()/64.;
@@ -4801,7 +4824,7 @@ impl<'a> MarginBoxRenderer<'a> {
                     self.font_data,
                     self.system_fonts,
                     self.assets,
-                    self.running_store.paged_js || native_center,phase,Some(&self.margin_css),
+                    self.running_store.paged_js || native_horizontal,phase,Some(&self.margin_css),
                 );
                 let empty_column_styles = crate::column_css::ColumnStyleTable::new();
                 let geometry = crate::pagination_layout::run_pass_with_break_styles(
@@ -4810,7 +4833,7 @@ impl<'a> MarginBoxRenderer<'a> {
                     &empty_column_styles,
                 );
                 let mut dummy_store = RunningElementStore::new();
-                dummy_store.generated_margin = native_center || (self.running_store.paged_js
+                dummy_store.generated_margin = native_horizontal || (self.running_store.paged_js
                     && effective_boxes[&pos].content.iter().any(|item| matches!(item, crate::gcpm::ContentItem::Counter {..})));
                 if phase.1 != 0. {dummy_store.baseline_phase.push(phase.1-phase.1.round());}
                 let mut dummy_ctx = crate::convert::ConvertContext {
