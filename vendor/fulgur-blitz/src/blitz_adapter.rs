@@ -2458,6 +2458,30 @@ impl DomPass for CaptionRestructurePass {
             // so the caption keeps source order (before the table) — hence the
             // gate on `force_block`.
             let on_bottom = force_block && caption_side_is_bottom(doc, caption_id);
+            // Preserve the original cascade before detaching the caption.
+            // Selectors such as table > caption stop matching after the move.
+            use ::style::properties::{LonghandId as L, PropertyDeclarationId as D};
+            let values = |id: usize, props: &[(&'static str, L)]| {
+                let mut result = Vec::new();
+                if let Some(style) = doc.get_node(id).and_then(|n| n.primary_styles()) {
+                    for &(name, prop) in props {
+                        let value = style.computed_value_to_string(D::Longhand(prop));
+                        if !value.is_empty() {
+                            result.push((name, value));
+                        }
+                    }
+                }
+                result
+            };
+            let caption_style = values(caption_id, &[
+                ("text-align", L::TextAlign), ("font-size", L::FontSize),
+                ("font-weight", L::FontWeight), ("font-style", L::FontStyle),
+                ("font-family", L::FontFamily), ("line-height", L::LineHeight),
+                ("color", L::Color), ("margin-top", L::MarginTop),
+                ("margin-bottom", L::MarginBottom),
+            ]);
+            // The outer table margins surround both the grid and caption.
+            let margins = values(table_id, &[("margin-top", L::MarginTop), ("margin-bottom", L::MarginBottom)]);
             let mut mutator = doc.mutate();
             let wrapper_id = mutator.create_element(make_qual_name("div"), vec![]);
             // `fit-content` keeps the wrapper at the table's width when the
@@ -2465,6 +2489,13 @@ impl DomPass for CaptionRestructurePass {
             // (page) width and wraps.
             mutator.set_style_property(wrapper_id, "display", "block");
             mutator.set_style_property(wrapper_id, "width", "fit-content");
+            for (name, value) in caption_style {
+                mutator.set_style_property(caption_id, name, &value);
+            }
+            for (name, value) in margins {
+                mutator.set_style_property(wrapper_id, name, &value);
+                mutator.set_style_property(table_id, name, "0");
+            }
             // Override the UA `display: table-caption` so the moved caption
             // is a plain block (otherwise Stylo wraps it in an anonymous
             // table box again).

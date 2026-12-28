@@ -38,6 +38,28 @@ class BindingTests(unittest.TestCase):
         self.assertIn(b"/DCTDecode", pdf)
         self.assertNotRegex(pdf, rb"/Interpolate\s+true")
 
+    def test_caption_preserves_table_selector(self):
+        def caption(selector):
+            return self.renderer.render(
+                '<!doctype html><style>table{width:100%;margin-top:10px}'
+                + selector + '{text-align:left;font-size:16px;font-weight:700;margin-bottom:5px}'
+                '</style><table class="prices"><caption>Heading</caption>'
+                '<tr><td>Product</td></tr></table>'
+            )
+        self.assertTrue(caption("caption") == caption("table.prices > caption"))
+
+    def test_float_margin_does_not_move_paragraphs(self):
+        def text(margin):
+            return self.renderer.render(
+                '<!doctype html><style>body{margin:0;font-size:14px;line-height:20px}'
+                'aside{float:left;width:84px;height:105px;margin:' + margin + '}'
+                'p{margin:0}</style><div><aside></aside><p>First line</p>'
+                '<p>Second line</p><div style="clear:both"></div></div><div>After</div>'
+            )
+        self.assertTrue(text("0 12px 8px 5px") != text("0 36px 8px 5px"))
+        # An invisible float with an unchanged margin box excludes the same area.
+        self.assertTrue(text("0 12px 8px 5px") == text("2px 12px 6px 5px"))
+
     def test_error_recovery(self):
         with self.assertRaises(foliwarp.RenderError):
             foliwarp.Renderer("missing-font-file.ttf", library=os.environ["FOLIWARP_LIBRARY"])
