@@ -495,7 +495,10 @@ fn parse_inner(
         ..DocumentConfig::default()
     };
 
-    HtmlDocument::from_html(html, config)
+    let mut doc = HtmlDocument::from_html(html, config);
+    #[cfg(feature = "chrome-print")]
+    doc.set_inline_svg_fonts(font_data);
+    doc
 }
 
 /// Apply a sequence of DOM passes to a parsed document.

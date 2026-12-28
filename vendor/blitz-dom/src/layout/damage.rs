@@ -307,7 +307,9 @@ impl BaseDocument {
             node.style.set(stylo_taffy::to_taffy_style(style));
             #[cfg(feature = "headless-pdf")]
             if matches!(node.element_data().and_then(|el| el.image_data()),
-                Some(crate::node::ImageData::Intrinsic { .. })) {
+                Some(crate::node::ImageData::Intrinsic { .. }))
+                || node.element_data().is_some_and(|el| el.name.local.as_ref() == "svg")
+            {
                 node.style.item_is_replaced = true;
             }
             use style::values::computed::Size as CssSize;

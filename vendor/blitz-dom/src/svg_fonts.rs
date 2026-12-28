@@ -1,4 +1,4 @@
-//! Keep font selection and fallback in the system catalog. usvg asks fontdb
+//! Use document fonts first, then the system fallback catalog. usvg asks fontdb
 //! for bytes several times per glyph, so give the SVG its own small database
 //! with a bounded snapshot of just the faces it selected.
 use crate::util::FONT_DB;
@@ -10,11 +10,47 @@ use usvg::{
 
 #[derive(Default)]
 pub(crate) struct Sources {
+    fonts: Vec<Arc<Vec<u8>>>,
+    catalog: Option<Arc<Database>>,
+    fallback_loaded: bool,
     files: Vec<(std::path::PathBuf, Source)>,
     bytes: usize,
 }
 
 impl Sources {
+    pub(crate) fn register(&mut self, fonts: &[Arc<Vec<u8>>]) {
+        self.fonts = fonts.to_vec();
+        self.catalog = None;
+        self.fallback_loaded = false;
+    }
+
+    // Only construct fontdb metadata when an SVG actually requests text.
+    // Keep IDs stable when appending fallback faces. The usvg tree retains
+    // only the selected faces and their reference-counted font bytes.
+    fn database(&mut self) -> &mut Arc<Database> {
+        self.catalog.get_or_insert_with(|| {
+            if self.fonts.is_empty() {
+                return FONT_DB.clone();
+            }
+            let mut db = Database::new();
+            for data in &self.fonts {
+                db.load_font_source(Source::Binary(data.clone()));
+            }
+            Arc::new(db)
+        })
+    }
+
+    fn with_fallback(&mut self) -> &mut Arc<Database> {
+        if !self.fonts.is_empty() && !self.fallback_loaded {
+            let db = Arc::make_mut(self.database());
+            for face in FONT_DB.faces() {
+                db.push_face_info(face.clone());
+            }
+            self.fallback_loaded = true;
+        }
+        self.database()
+    }
+
     fn snapshot(&mut self, system: ID, source: &Source) -> Option<Source> {
         let Source::File(path) = source else {
             return None;
@@ -28,8 +64,9 @@ impl Sources {
         if self.bytes >= LIMIT || self.files.len() >= 16 {
             return None;
         }
-        let bytes = FONT_DB.with_face_data(system, |bytes, _| {
-            (bytes.len() <= LIMIT - self.bytes).then(|| bytes.to_vec())
+        let used = self.bytes;
+        let bytes = self.database().with_face_data(system, |bytes, _| {
+            (bytes.len() <= LIMIT - used).then(|| bytes.to_vec())
         })??;
         self.bytes += bytes.len();
         let source = Source::Binary(Arc::new(bytes));
@@ -57,7 +94,7 @@ impl Selected<'_> {
         if let Some((_, id, _)) = self.ids.iter().find(|(origin, _, _)| *origin == system) {
             return Some(*id);
         }
-        let mut face = FONT_DB.face(system)?.clone();
+        let mut face = self.sources.database().face(system)?.clone();
         if let Some(data) = self.sources.snapshot(system, &face.source) {
             face.source = data;
         }
@@ -68,7 +105,7 @@ impl Selected<'_> {
     }
 }
 impl Sources {
-    pub(crate) fn parse(&mut self, source: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+    pub(crate) fn parse(&mut self, source: &[u8], family: Option<String>) -> Result<usvg::Tree, usvg::Error> {
         // Only the two callbacks for this parse share the map. No cross-render
         // state or lock is involved in shaping or drawing glyphs.
         let selected = Mutex::new(Selected {
@@ -80,10 +117,15 @@ impl Sources {
             select_fallback,
         } = FontResolver::default();
         let mut options = usvg::Options::default();
+        if let Some(family) = family {
+            options.font_family = family;
+        }
         options.font_resolver = FontResolver {
             select_font: Box::new(|font, db| {
-                let system = select_font(font, &mut FONT_DB.clone())?;
-                selected.lock().ok()?.local(system, db)
+                let mut map = selected.lock().ok()?;
+                let system = select_font(font, map.sources.database())
+                    .or_else(|| select_font(font, map.sources.with_fallback()))?;
+                map.local(system, db)
             }),
             select_fallback: Box::new(|ch, exclude, db| {
                 let mut map = selected.lock().ok()?;
@@ -96,10 +138,17 @@ impl Sources {
                             .map(|pair| pair.0)
                     })
                     .collect::<Option<_>>()?;
-                let system = select_fallback(ch, &ids, &mut FONT_DB.clone())?;
+                let system = select_fallback(ch, &ids, map.sources.with_fallback())?;
                 map.local(system, db)
             }),
         };
         usvg::Tree::from_data(source, &options)
+    }
+}
+
+impl crate::document::BaseDocument {
+    /// Supply the same immutable font data as the document text shaper.
+    pub fn set_inline_svg_fonts(&mut self, fonts: &[Arc<Vec<u8>>]) {
+        self.svg_fonts.register(fonts);
     }
 }

@@ -126,7 +126,18 @@ pub(crate) fn collect_layout_children(
             });
 
             #[cfg(feature = "headless-pdf")]
-            let image = doc.svg_fonts.parse(outer_html.as_bytes());
+            let image = {
+                // A standalone SVG parser cannot see the computed family it
+                // inherits from HTML. An explicit inner SVG family still wins.
+                let family = doc.nodes[container_node_id].primary_styles().and_then(|style| {
+                    use style::values::computed::font::SingleFontFamily;
+                    match style.get_font().font_family.families.iter().next()? {
+                        SingleFontFamily::FamilyName(name) => Some(name.name.to_string()),
+                        _ => None,
+                    }
+                });
+                doc.svg_fonts.parse(outer_html.as_bytes(), family)
+            };
             #[cfg(not(feature = "headless-pdf"))]
             let image = crate::util::parse_svg(outer_html.as_bytes());
             match image {
