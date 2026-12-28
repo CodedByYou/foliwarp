@@ -75,7 +75,9 @@ impl SourceCache {
                 files.swap_remove(i);
             }
             let blob = load_blob(path)?;
-            if blob.len() <= 1024 * 1024 {
+            // Match the PDF face cache limit. These entries only hold weak
+            // references to immutable system fonts, including TTC files.
+            if blob.len() <= 4 * 1024 * 1024 {
                 if files.len() >= 8 { files.remove(0); }
                 files.push(SystemFile { path: path.clone(), mapping: blob.downgrade(), bytes: std::sync::Weak::new() });
             }
