@@ -14,12 +14,12 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 | Write to a file or a classic ASP.NET response | `RenderTo` | All three targets |
 | Write an ASP.NET Core response | `await RenderToAsync` | .NET 8 and .NET 10 |
 
-**New in preview.4** — .NET 8 support, synchronous stream output on all targets and asynchronous writes on .NET 8 and 10. If `Render` already meets your needs, keep it. Use the equivalent `RenderPagedJs`, `RenderPagedJsTo` or `RenderPagedJsToAsync` method for supported Paged.js CSS conventions.
+**New in preview.5** — Repeated headings and bottom-aligned text retain fractional positions on later pages. Overflowing right-to-left lines keep their right edge. PNG images honor sRGB metadata. Running elements reuse parsed styles. The .NET API is unchanged.
 
-## Install preview.4 from NuGet.org
+## Install preview.5 from NuGet.org
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.4
+dotnet add package Foliwarp --version 0.1.1-preview.5
 ```
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
@@ -52,14 +52,22 @@ var app = builder.Build();
 var pdf = app.Services.GetRequiredService<FoliwarpRenderer>();
 _ = pdf.Render("<!doctype html><p>Invoice <b>123</b></p>");
 
-app.MapGet("/invoice/{id:int}", (int id, FoliwarpRenderer renderer) =>
+app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
+    HttpResponse response, CancellationToken cancellationToken) =>
 {
     string html = $"<!doctype html><h1>Invoice {id}</h1>";
-    return Results.File(renderer.Render(html), "application/pdf");
+    response.ContentType = "application/pdf";
+    await renderer.RenderToAsync(html, response.Body, cancellationToken);
 });
 
 app.Run();
 ```
+
+### Using a Razor template in a busy API
+
+1. Render the Razor view to a self-contained HTML string with its print CSS and images. Supply the fonts used by the template at startup. Foliwarp does not execute JavaScript.
+2. Use `RenderToAsync` for ordinary HTML or `RenderPagedJsToAsync` for supported Paged.js CSS conventions. Keep the renderer shared and the HTML and response stream local to each request.
+3. Bound concurrent work and queue length before building large HTML strings. Tune both with representative documents, measuring p95 latency and peak memory. Log response metadata only, so middleware does not buffer the entire PDF.
 
 ## .NET Framework 4.8 with classic ASP.NET
 
@@ -111,17 +119,7 @@ On .NET 8 and .NET 10, a stream can consume the native bytes directly through it
 
 ## Async delivery in ASP.NET Core on .NET 8 and .NET 10
 
-With the singleton registration above, replace the invoice endpoint with this handler.
-
-```csharp
-app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
-    HttpResponse response, CancellationToken cancellationToken) =>
-{
-    string html = $"<!doctype html><h1>Invoice {id}</h1>";
-    response.ContentType = "application/pdf";
-    await renderer.RenderToAsync(html, response.Body, cancellationToken);
-});
-```
+The invoice endpoint above writes directly to the response. Use `Results.File(renderer.Render(html), "application/pdf")` when you need the complete PDF as a managed byte array.
 
 Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native render is synchronous. Both methods await output in chunks of at most 64 KiB and leave the stream open. Cancellation can prevent a render or stop delivery, but cannot interrupt a native call. An interrupted response may be incomplete.
 

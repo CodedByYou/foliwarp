@@ -19,19 +19,19 @@ This builds the CLI and `libfoliwarp_native.dylib`. All three wrappers check ABI
 
 Preview.4 includes byte arrays and synchronous stream delivery on .NET 8, .NET 10 and .NET Framework 4.8. Use asynchronous writes on .NET 8 and .NET 10 for ASP.NET Core.
 
-### Install preview.4
+### Install preview.5
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) and install `0.1.1-preview.4`. Use PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) and install `0.1.1-preview.5`. Use PackageReference.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.4
+dotnet add package Foliwarp --version 0.1.1-preview.5
 ```
 
 You can also add the package reference directly to your project file.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Foliwarp" Version="0.1.1-preview.4" />
+  <PackageReference Include="Foliwarp" Version="0.1.1-preview.5" />
 </ItemGroup>
 ```
 

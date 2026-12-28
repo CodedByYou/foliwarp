@@ -1,6 +1,6 @@
 # Serving PDFs from ASP.NET Core
 
-Install [Foliwarp 0.1.1-preview.4](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) for .NET 8, .NET 10 or .NET Framework 4.8. The async methods require .NET 8 or .NET 10.
+Install [Foliwarp 0.1.1-preview.5](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) for .NET 8, .NET 10 or .NET Framework 4.8. The async methods require .NET 8 or .NET 10.
 
 If your existing `Render` endpoint meets its latency and memory targets, keep it. Switch to `RenderToAsync` when the client needs a download and you can avoid storing a managed copy of the PDF.
 

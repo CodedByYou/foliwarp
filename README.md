@@ -14,7 +14,7 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 **Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.
 
-[NuGet preview.4](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.4) adds .NET 8 support and stream output.
+[NuGet preview.5](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) improves repeated headings across page breaks, overflowing right-to-left text and PNG color handling.
 
 | C# API | Targets | Use it for |
 | --- | --- | --- |
@@ -22,10 +22,10 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 | `RenderTo` | All three targets | File and synchronous response streams |
 | `RenderToAsync` | .NET 8 and .NET 10 | Asynchronous ASP.NET Core delivery |
 
-For preview.4, enable **Include prerelease** in Visual Studio or run the following command.
+For preview.5, enable **Include prerelease** in Visual Studio or run the following command.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.4
+dotnet add package Foliwarp --version 0.1.1-preview.5
 ```
 
 For an ASP.NET Core endpoint using an injected singleton, write to the response directly.

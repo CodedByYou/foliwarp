@@ -5,10 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks Condition="'$(TargetFramework)' != 'net48'">true</AllowUnsafeBlocks>
-    <Version>0.1.1-preview.4</Version>
+    <Version>0.1.1-preview.5</Version>
     <Authors>CodedByYou</Authors>
     <Description>In-process HTML to PDF rendering with Foliwarp. Preview for Windows x64 and Apple silicon.</Description>
-    <PackageReleaseNotes>Adds .NET 8 support, RenderTo on all three targets and RenderToAsync on .NET 8 and 10. Reuse a renderer across requests.</PackageReleaseNotes>
+    <PackageReleaseNotes>Fixes vertical positioning on continuation pages, right alignment of overflowing RTL lines and PNG sRGB handling. Reuses parsed styles for running elements. No API changes.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
