@@ -689,6 +689,87 @@ impl BaseDocument {
         true
     }
 
+    // A leading float's margin box excludes lines in subsequent blocks
+    // until a clearing sibling. The paragraph boxes themselves stay full width.
+    // Validate the entire run before changing any of its shared line data.
+    fn wrap_float_blocks(&mut self, id: usize, children: &[usize], inputs: taffy::tree::LayoutInput,
+        result: &mut taffy::LayoutOutput) -> bool {
+        use crate::node::NodeFlags;
+        use style::values::specified::{TextAlignKeyword, box_::Clear};
+        let &[first, ref paragraphs @ .., end] = children else { return false };
+        let parent = &self.nodes[id];
+        let float = &self.nodes[first];
+        let left = float.flags.contains(NodeFlags::FLOAT_LEFT);
+        let clear = &self.nodes[end];
+        let Some(side) = clear.primary_styles().map(|s| s.get_box().clone_clear()) else { return false };
+        if paragraphs.is_empty() || !(side == Clear::Both || (left && side == Clear::Left) || (!left && side == Clear::Right))
+            || clear.unrounded_layout.size.height != 0. || clear.unrounded_layout.margin != Rect::zero()
+            || clear.style.position == Position::Absolute || clear.flags.intersects(NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT)
+            || parent.style.padding != Rect::zero() || parent.style.border != Rect::zero()
+            || !parent.style.size.height.is_auto() || !parent.style.min_size.height.is_auto()
+            || !parent.style.max_size.height.is_auto() || inputs.known_dimensions.height.is_some()
+            || parent.style.aspect_ratio.is_some() || float.style.position == Position::Absolute
+            || float.style.inset != Rect::auto() || parent.flags.has_sideways_text()
+        {return false;}
+        let l = float.unrounded_layout;
+        let m = l.margin;
+        let width = result.size.width;
+        let inset = l.size.width + m.left + m.right;
+        let bottom = l.size.height + m.top + m.bottom;
+        if inset <= 0. || bottom <= 0. || inset >= width || m.top.min(m.bottom).min(m.left).min(m.right)<0. {return false;}
+        for &item in paragraphs {
+            let n = &self.nodes[item];
+            let b = n.unrounded_layout;
+            if n.style.overflow != (taffy::Point{x:taffy::Overflow::Visible,y:taffy::Overflow::Visible})
+                || !n.flags.is_inline_root() || n.flags.intersects(NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT)
+                || n.style.position == Position::Absolute || n.style.display != Display::Block
+                || n.style.inset != Rect::auto() || b.margin.top != 0. || b.margin.bottom < 0.
+                || b.location.x != 0. || b.size.width != width || b.padding != Rect::zero() || b.border != Rect::zero()
+                || !n.style.size.height.is_auto() || !n.style.min_size.height.is_auto() || !n.style.max_size.height.is_auto()
+                || !n.primary_styles().is_some_and(|s| !s.writing_mode.is_vertical()
+                    && s.get_box().clone_clear() == Clear::None
+                    && matches!(s.clone_text_align(), TextAlignKeyword::Start | TextAlignKeyword::Left)
+                    && s.clone_text_wrap_mode()!=style::computed_values::text_wrap_mode::T::Nowrap)
+            {return false;}
+            let Some(lines) = n.element_data().and_then(|e|e.inline_layout_data.as_ref()) else {return false};
+            let layout = &lines.layout;
+            if layout.is_rtl() || !layout.inline_boxes().is_empty() || layout.is_empty()
+                || layout.calculate_content_widths().min > (width-inset)*layout.scale() {return false;}
+        }
+        let pos = &mut self.nodes[first].unrounded_layout.location;
+        pos.x = if left { m.left } else { width-l.size.width-m.right };
+        pos.y = m.top;
+        let mut cursor = 0.;
+        for &item in paragraphs {
+            let node = &mut self.nodes[item];
+            let layout = &mut node.element_data_mut().unwrap().inline_layout_data.as_mut().unwrap().layout;
+            let scale = layout.scale();
+            if cursor < bottom {
+                layout.wrap_beside_float(width*scale,inset*scale,(bottom-cursor)*scale,left);
+            } else {
+                layout.break_all_lines(Some(width*scale));
+            }
+            if cursor == 0. {result.first_baselines.y = layout.lines().next().map(|line| line.metrics().baseline/scale);}
+            let h = layout.height()/scale;
+            let b = &mut node.unrounded_layout;
+            b.location.y = cursor;
+            b.size.height = h;
+            b.content_size.height = h;
+            cursor += h+b.margin.bottom;
+        }
+        // A float's own top margin contributes to its margin box, not to
+        // the strut exported by its parent. The first paragraph has zero
+        // top margin here. Taffy merges the parent's own margin separately.
+        if inputs.vertical_margins_are_collapsible.start {
+            result.top_margin = taffy::tree::CollapsibleMarginSet::ZERO;
+        }
+        let height = cursor.max(bottom);
+        self.nodes[end].unrounded_layout.location.y = height;
+        result.content_size.height = height;
+        result.size.height = height;
+        true
+    }
+
     // An independent float-only formatting context has no line boxes to
     // reflow. Each child was measured against the full containing width.
     fn place_floats(&mut self, id: usize, inputs: taffy::tree::LayoutInput,
@@ -727,6 +808,12 @@ impl BaseDocument {
         }
         if ids.len() < 2 { return false; }
         let leading = self.nodes[ids[0]].flags.intersects(floating);
+        if leading && ids.len() >= 3 && self.nodes[ids[1]].flags.is_inline_root()
+            && self.nodes[*ids.last().unwrap()].primary_styles().is_some_and(|s| s.get_box().clone_clear()!=Clear::None) {
+            let children = ids.to_vec();
+            drop(list);
+            return self.wrap_float_blocks(id, &children, inputs, result);
+        }
         let ends_on_line = self.nodes[*ids.last().unwrap()].is_anonymous() && leading;
         if !ends_on_line && !leading && !self.nodes[ids[ids.len()-1]].flags.intersects(floating) { return false; }
         if leading && let &[first, text] = ids && self.nodes[text].is_anonymous() && self.nodes[text].flags.is_inline_root() {
