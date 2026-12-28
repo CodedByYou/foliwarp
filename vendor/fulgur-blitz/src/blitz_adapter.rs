@@ -2423,12 +2423,11 @@ impl DomPass for CaptionRestructurePass {
         if pairs.is_empty() {
             return;
         }
-        // `caption-side` and `display` are computed (cascaded) styles, so
-        // resolve once to read them. This pass runs before the engine's own
-        // `resolve()`, which re-resolves the restructured tree afterwards; the
-        // extra resolve is paid only when the document actually contains a
-        // captioned table.
-        resolve(doc);
+        // Read the cascade while selectors still see the original table.
+        // The wrapper changes the box tree, so only build and shape that tree
+        // in the normal resolve pass after all captions have been moved.
+        sanitize_inline_svgs(doc);
+        doc.resolve_stylist(0.0);
         for (table_id, caption_id) in pairs {
             // Respect a cascade that hides the caption or its table
             // (fulgur-uoao). Blitz drops a non-table-typed child of `<table>`
