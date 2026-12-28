@@ -77,31 +77,47 @@ fn nested_print_styles_do_not_leak_between_documents() {
     }
 }
 
+fn repeated_heading(intro: f32, color: &str, middle: f32, last: f32) -> Vec<u8> {
+    let html = format!(
+        r#"<!doctype html><style>
+        @page {{size:400px 400px;margin:40px}}
+        body {{margin:0}} .intro {{height:{intro}px}}
+        .heading {{height:24.296875px;background:{color}}}
+        .item {{height:216px;margin-top:4px;background:blue;break-inside:avoid}}
+        .pagedjs_page:not(:first-child) .pagedjs_page_content > div {{padding-top:{middle}px}}
+        .pagedjs_page:last-child .pagedjs_page_content > div {{padding-top:{last}px}}
+        </style><div class="intro"></div><section data-repeat-container="true">
+        <div class="heading" data-repeat-element="true"></div>
+        <div class="item"></div><div class="item"></div><div class="item"></div></section>"#
+    );
+    render_with_options(&html, AssetBundle::new(), RenderOptions { paged_js: true }).unwrap()
+}
+
 #[test]
 fn repeated_heading_respects_middle_and_last_sheet_padding() {
-    // The source heading is 24.296875px tall. Its edges snap separately.
-    // Keep the reservation fractional until the resumed item's final snap.
-    let paint = |middle: &str, last: &str| {
-        let html = format!(
-            r#"<!doctype html><style>
-            @page {{size:400px 400px;margin:40px}}
-            body {{margin:0}} .intro {{height:55.5px}}
-            .heading {{height:24.296875px;background:red}}
-            .item {{height:216px;margin-top:4px;background:blue;break-inside:avoid}}
-            .pagedjs_page:not(:first-child) .pagedjs_page_content > div {{padding-top:{middle}px}}
-            .pagedjs_page:last-child .pagedjs_page_content > div {{padding-top:{last}px}}
-            </style><div class="intro"></div><section data-repeat-container="true">
-            <div class="heading" data-repeat-element="true"></div>
-            <div class="item"></div><div class="item"></div><div class="item"></div></section>"#
-        );
-        render_with_options(&html, AssetBundle::new(), RenderOptions { paged_js: true }).unwrap()
-    };
-    let original = paint("0", "0");
-    assert_ne!(original, paint("1", "0"));
-    assert_ne!(original, paint("0", "1"));
+    let paint = |middle, last| repeated_heading(55.5, "red", middle, last);
+    let original = paint(0., 0.);
+    assert!(original != paint(1., 0.));
+    assert!(original != paint(0., 1.));
     // 24.296875 + 4 + .25 rounds to 29, and with 2.5 it rounds to 31.
-    assert_eq!(paint("0.25", "2.5"), paint("1", "3"));
-    assert_eq!(original, paint("0.125", "0.125"));
+    assert!(paint(0.25, 2.5) == paint(1., 3.));
+    assert!(original == paint(0.125, 0.125));
+}
+
+#[test]
+fn first_sheet_rounding_does_not_move_later_sheets() {
+    // Moving the unpainted heading across a half-pixel boundary changes
+    // its snapped height from 25 to 24. Its CSS height and the first
+    // painted item's snapped top stay constant. Exercise both padding
+    // values so a spare pixel cannot mask a missing wrapper inset.
+    let step = 1. / 64.;
+    for padding in [0., 1.] {
+        let paint = |intro| repeated_heading(intro, "transparent", padding, padding);
+        let expected = paint(55.5);
+        for intro in [55.5 - step, 55.5 + step] {
+            assert!(paint(intro) == expected, "shift at {intro}px with {padding}px padding");
+        }
+    }
 }
 
 #[test]
