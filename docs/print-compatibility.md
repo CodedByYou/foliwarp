@@ -99,12 +99,24 @@ The intrinsic width of longer hidden options, grouped menus, and native
 control painting can still differ. Use explicit widths when placement of
 adjacent text matters.
 
+## System fonts on long-running workers
+
+When no fonts are registered, each rendering thread discovers installed fonts
+on first use and reuses that catalog for subsequent documents and page-margin
+boxes. Each document gets a private font context, including any faces from
+its own stylesheets. Restart long-running workers after installing fonts.
+For reproducible output, register the fonts you need at startup.
+
+On macOS, the renderer can reuse a live PDF face for read-only system font
+files up to 4 MiB. This lookup holds weak references and does not extend
+the lifetime of the font bytes.
+
 ## Optional compression
 
 | Cargo feature | What changes |
 | --- | --- |
 | Default build | Standard PDF stream compression |
-| `compact-streams` | Share repeated page transforms, encode two-byte glyph strings as hexadecimal, and compress eligible Unicode maps |
+| `compact-streams` | Share page transforms, compact positioned glyphs and Unicode maps, and optimize JPEG entropy coding for shadow masks |
 | `compact-pdf` | Apply the same changes and use stronger deflate for large drawing streams |
 
 For the CLI, run `cargo build --release --features compact-streams`.
@@ -112,6 +124,14 @@ For the C library, run
 `cargo build --release -p foliwarp-native --features foliwarp/compact-streams`.
 Substitute `compact-pdf` when reducing file size takes priority over CPU time.
 
-Both options preserve transform order and glyph positions. They leave image
-samples intact. Each option changes PDF bytes and can change document IDs.
-Benchmark your own documents, especially when latency matters.
+Both options change PDF bytes and may change document IDs. They preserve
+the original transforms, glyph positions and decoded image samples. The
+writer uses hexadecimal string delimiters to separate adjacent PDF
+operators, preserving the precision and order of each text advance.
+
+Shadow masks keep the original DCT coefficients and quantization tables.
+The encoder builds Huffman tables for each mask and reuses the encoded
+image on a shadow cache hit. If a mask exceeds 2,048 runs of adjacent
+equal blocks, the encoder falls back to standard tables. For workloads
+with many distinct shadows, measure the first render as well as warm
+renders before choosing a compression mode.
