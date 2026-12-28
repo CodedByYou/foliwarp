@@ -455,7 +455,7 @@ impl ContentBuilder {
         sc.register_limits(buf.limits());
 
         Stream::new(
-            buf.to_vec(),
+            buf.into_vec(),
             self.bbox
                 .unwrap_or(Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap()),
             self.validation_errors.into_iter().collect(),
@@ -2065,12 +2065,12 @@ impl ContentBuilder {
             }
         }
 
-        let state = self.graphics_states.cur().ext_g_state().clone();
+        let state = self.graphics_states.cur().ext_g_state();
 
         if !state.empty() {
             let ext = self
                 .rd_builder
-                .register_resource::<resource::ExtGState>(sc.register_resourceable(state));
+                .register_resource::<resource::ExtGState>(sc.register_resourceable(state.clone()));
             self.content.set_parameters(ext.to_pdf_name());
         }
 
