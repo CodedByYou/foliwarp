@@ -4,7 +4,7 @@
 use super::{
     FallbackKey, FamilyId, FamilyInfo, FamilyNameMap, GenericFamily, GenericFamilyMap, scan,
 };
-use alloc::sync::Arc;
+use alloc::{string::String, sync::Arc};
 use core::ptr::{null, null_mut};
 use hashbrown::HashMap;
 use objc2_core_foundation::{CFDictionary, CFRange, CFRetained, CFString};
@@ -31,17 +31,73 @@ pub(crate) struct SystemFonts {
 }
 
 impl SystemFonts {
+    fn directories() -> impl Iterator<Item = String> {
+        NSSearchPathForDirectoriesInDomains(
+            NSSearchPathDirectory::LibraryDirectory,
+            NSSearchPathDomainMask::AllDomainsMask,
+            true,
+        )
+        .into_iter()
+        .map(|p| format!("{p}/Fonts/"))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn new() -> Self {
-        let paths = unsafe {
-            NSSearchPathForDirectoriesInDomains(
-                NSSearchPathDirectory::LibraryDirectory,
-                NSSearchPathDomainMask::AllDomainsMask,
-                true,
-            )
-            .into_iter()
-            .map(|p| format!("{p}/Fonts/"))
-        };
-        let scanned = scan::ScannedCollection::for_coretext(paths, 8);
+        Self::from_scan(scan::ScannedCollection::from_paths(Self::directories(), 8))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn complete(previous: Option<&FamilyNameMap>) -> Self {
+        Self::from_scan(scan::ScannedCollection::for_coretext(Self::directories(), 8, previous))
+    }
+
+    /// Use the standard macOS Latin collections for CSS generics. Keep
+    /// non-system directories in discovery order so user faces and aliases
+    /// still take precedence. Unknown installations use the full scanner.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn common() -> Option<Self> {
+        use std::path::Path;
+        let mut paths = Vec::new();
+        let mut builtin = false;
+        for dir in Self::directories() {
+            if Path::new(&dir) != Path::new("/System/Library/Fonts") {
+                paths.push(dir);
+                continue;
+            }
+            builtin = true;
+            let first = paths.len();
+            for face in ["Helvetica", "Courier", "Times"] {
+                paths.push(format!("{dir}{face}.ttc"));
+            }
+            for family in ["Courier New", "Times New Roman"] {
+                for style in ["", " Bold", " Italic", " Bold Italic"] {
+                    paths.push(format!("{dir}Supplemental/{family}{style}.ttf"));
+                }
+            }
+            if !paths[first..].iter().all(|path| Path::new(path).is_file()) {
+                return None;
+            }
+        }
+        if !builtin {
+            return None;
+        }
+        let mut fonts = Self::from_scan(scan::ScannedCollection::for_coretext(paths, 8, None));
+        let mut selected = Vec::new();
+        for (generic, names) in DEFAULT_GENERIC_FAMILIES {
+            if matches!(generic, GenericFamily::Serif | GenericFamily::SansSerif | GenericFamily::Monospace) {
+                let ids = fonts.generic_families.get(*generic);
+                if ids.len() != names.len() {
+                    return None;
+                }
+                selected.extend_from_slice(ids);
+            }
+        }
+        // Only these faces can be queried through the primary shortcut.
+        fonts.family_map.retain(|id, _| selected.contains(id));
+        Some(fonts)
+    }
+
+    fn from_scan(scanned: scan::ScannedCollection) -> Self {
         let name_map = scanned.family_names;
         let mut generic_families = GenericFamilyMap::default();
         for (family, names) in DEFAULT_GENERIC_FAMILIES {

@@ -57,13 +57,23 @@ impl FamilyNameMap {
     /// Returns the family name object with the given name or creates
     /// a new one if it doesn't exist.
     pub fn get_or_insert(&mut self, name: &str) -> FamilyName {
+        self.get_or_reuse(name, None)
+    }
+
+    // Preserve the identity of a previously discovered canonical family.
+    // Do not seed aliases: the full scan must resolve those in file order.
+    pub(crate) fn get_or_reuse(&mut self, name: &str, previous: Option<&Self>) -> FamilyName {
         let key = NameKey::from_str(name);
         if let Some(name) = self.name_map.get(key.as_bytes()) {
             name.clone()
         } else {
             let new_name = FamilyName {
                 name: name.into(),
-                id: FamilyId::new(),
+                id: previous
+                    .and_then(|map| map.get(name).and_then(|n| map.get_by_id(n.id())))
+                    .filter(|n| n.name() == name)
+                    .map(FamilyName::id)
+                    .unwrap_or_else(FamilyId::new),
             };
             self.name_map
                 .insert(key.as_bytes().into(), new_name.clone());

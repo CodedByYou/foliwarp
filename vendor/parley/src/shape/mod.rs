@@ -458,7 +458,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
     ) -> Self {
         let style = &styles[style_index as usize].style;
         let fonts_id = style.font_stack.id();
-        let fonts = rcx.stack(style.font_stack).unwrap_or(&[]);
+        let fonts = rcx.stack(style.font_stack);
         let attrs = fontique::Attributes {
             width: style.font_width,
             weight: style.font_weight,
@@ -466,7 +466,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
         };
         let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
         let features = rcx.features(style.font_features).unwrap_or(&[]);
-        query.set_families(fonts.iter().copied());
+        query.set_families(fonts);
 
         let fb_script = crate::swash_convert::script_to_fontique(script);
         let fb_language = locale.and_then(crate::swash_convert::locale_to_fontique);
@@ -497,8 +497,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             let style = &self.styles[style_index as usize].style;
 
             let fonts_id = style.font_stack.id();
-            let fonts = self.rcx.stack(style.font_stack).unwrap_or(&[]);
-            let fonts = fonts.iter().copied().map(QueryFamily::Id);
+            let fonts = self.rcx.stack(style.font_stack);
             if is_emoji {
                 use core::iter::once;
                 let emoji_family = QueryFamily::Generic(fontique::GenericFamily::Emoji);

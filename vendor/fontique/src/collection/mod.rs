@@ -95,6 +95,13 @@ impl Collection {
         self.inner.family_names()
     }
 
+    /// Resolve a registered family without enumerating the host's fonts.
+    /// A miss may still be resolved by the platform at query time.
+    pub fn registered_family_id(&mut self, name: &str) -> Option<FamilyId> {
+        self.inner.sync_shared();
+        self.inner.data.family_names.get(name).map(|face| face.id())
+    }
+
     /// Returns the family identifier for the given family name.
     pub fn family_id(&mut self, name: &str) -> Option<FamilyId> {
         self.inner.family_id(name)
@@ -291,6 +298,8 @@ impl Inner {
         } else {
             #[cfg(feature = "system")]
             if let Some(system) = &self.system {
+                #[cfg(target_os = "macos")]
+                let system = system.for_id(id);
                 let family = system.fonts.lock().unwrap().family(id);
                 self.data.families.insert(id, family.clone());
                 family
@@ -319,13 +328,25 @@ impl Inner {
         &mut self,
         family: GenericFamily,
     ) -> impl Iterator<Item = FamilyId> + '_ + Clone {
+        self.query_generics(family, false)
+    }
+
+    fn query_generics(
+        &mut self,
+        family: GenericFamily,
+        _primary: bool,
+    ) -> impl Iterator<Item = FamilyId> + '_ + Clone {
         self.sync_shared();
         GenericFamilies {
             ours: self.data.generic_families.get(family).iter().copied(),
             system: self
                 .system
                 .as_ref()
-                .map(|sys| sys.generic_families.get(family).iter().copied()),
+                .map(|sys| {
+                    #[cfg(all(target_os = "macos", feature = "system"))]
+                    let sys = if _primary { sys.for_generic(family) } else { sys };
+                    sys.generic_families.get(family).iter().copied()
+                }),
         }
     }
 
@@ -599,17 +620,65 @@ impl FallbackCache {
 // when a query reaches it. Clones keep the same catalog and family IDs.
 #[cfg(feature = "system")]
 #[derive(Clone)]
-struct System(Arc<std::sync::OnceLock<SystemData>>);
+struct System(Arc<SystemCache>);
+
+#[cfg(feature = "system")]
+#[derive(Default)]
+struct SystemCache {
+    all: std::sync::OnceLock<SystemData>,
+    #[cfg(target_os = "macos")]
+    common: std::sync::OnceLock<Option<SystemData>>,
+}
 
 #[cfg(feature = "system")]
 impl System {
-    fn new() -> Self { Self(Arc::new(std::sync::OnceLock::new())) }
+    fn new() -> Self { Self(Arc::default()) }
+
+    #[cfg(target_os = "macos")]
+    fn for_generic(&self, family: GenericFamily) -> &SystemData {
+        if self.0.all.get().is_none() && matches!(family,
+            GenericFamily::SansSerif | GenericFamily::Serif | GenericFamily::Monospace)
+        {
+            if let Some(common) = self.0.common.get_or_init(|| {
+                SystemFonts::common().map(SystemData::from_fonts)
+            }) {
+                return common;
+            }
+        }
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    fn for_id(&self, id: FamilyId) -> &SystemData {
+        // After discovery expands, prefer the full face list for any ID
+        // it owns. Retain support for an earlier ID from a concurrent query.
+        if let Some(all) = self.0.all.get() {
+            if all.family_names.get_by_id(id).is_some() {
+                return all;
+            }
+        }
+        if let Some(common) = self.0.common.get().and_then(Option::as_ref) {
+            if common.family_names.get_by_id(id).is_some() {
+                return common;
+            }
+        }
+        self
+    }
 }
 
 #[cfg(feature = "system")]
 impl core::ops::Deref for System {
     type Target = SystemData;
-    fn deref(&self) -> &Self::Target { self.0.get_or_init(SystemData::new) }
+    fn deref(&self) -> &Self::Target {
+        self.0.all.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let fonts = SystemFonts::complete(self.0.common.get()
+                .and_then(Option::as_ref).map(|v| v.family_names.as_ref()));
+            #[cfg(not(target_os = "macos"))]
+            let fonts = SystemFonts::new();
+            SystemData::from_fonts(fonts)
+        })
+    }
 }
 
 #[cfg(not(feature = "system"))]
@@ -625,8 +694,10 @@ struct SystemData {
 }
 
 impl SystemData {
-    fn new() -> Self {
-        let fonts = SystemFonts::new();
+    #[cfg(not(feature = "system"))]
+    fn new() -> Self { Self::from_fonts(SystemFonts::new()) }
+
+    fn from_fonts(fonts: SystemFonts) -> Self {
         let family_names = fonts.name_map.clone();
         let generic_families = fonts.generic_families.clone();
         #[cfg(feature = "system")]

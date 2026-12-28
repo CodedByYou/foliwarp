@@ -34,14 +34,18 @@ impl ScannedCollection {
     /// Creates a new collection by scanning the given paths for
     /// font files.
     pub fn from_paths(paths: impl IntoIterator<Item = impl AsRef<Path>>, max_depth: u32) -> Self {
-        scan_collection::<true>(paths, max_depth)
+        scan_collection::<true>(paths, max_depth, None)
     }
 
     // The CoreText backend consumes family aliases, never the Android
     // PostScript lookup table. Keep the public scan contract intact.
     #[cfg(target_os = "macos")]
-    pub(crate) fn for_coretext(paths: impl IntoIterator<Item = impl AsRef<Path>>, max_depth: u32) -> Self {
-        scan_collection::<false>(paths, max_depth)
+    pub(crate) fn for_coretext(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+        max_depth: u32,
+        previous: Option<&FamilyNameMap>,
+    ) -> Self {
+        scan_collection::<false>(paths, max_depth, previous)
     }
 }
 
@@ -84,6 +88,7 @@ pub fn scan_memory<'a>(buf: &'a [u8], mut f: impl FnMut(&ScannedFont<'a>)) {
 fn scan_collection<const POSTSCRIPT: bool>(
     paths: impl IntoIterator<Item = impl AsRef<Path>>,
     max_depth: u32,
+    previous: Option<&FamilyNameMap>,
 ) -> ScannedCollection {
     let mut collection = ScannedCollection::default();
     let mut families: HashMap<FamilyId, (FamilyName, SmallVec<[FontInfo; 4]>)> = Default::default();
@@ -98,7 +103,7 @@ fn scan_collection<const POSTSCRIPT: bool>(
             let [first_name, other_names @ ..] = names else {
                 return;
             };
-            let name = collection.family_names.get_or_insert(first_name);
+            let name = collection.family_names.get_or_reuse(first_name, previous);
             for other_name in other_names {
                 if other_name != first_name {
                     collection.family_names.add_alias(name.id(), other_name);

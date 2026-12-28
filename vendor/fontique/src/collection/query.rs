@@ -14,8 +14,16 @@ use super::{
     Inner,
 };
 
+#[derive(Clone)]
+enum Pending {
+    Named(alloc::boxed::Box<str>),
+    Generic(GenericFamily),
+    Id(FamilyId),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct QueryState {
+    pending: Vec<Pending>,
     families: Vec<CachedFamily>,
     fallback_families: Vec<CachedFamily>,
 }
@@ -23,6 +31,7 @@ pub(super) struct QueryState {
 impl QueryState {
     fn clear(&mut self) {
         self.families.clear();
+        self.pending.clear();
         self.fallback_families.clear();
     }
 }
@@ -78,8 +87,19 @@ impl<'a> Query<'a> {
         I::Item: Into<QueryFamily<'f>>,
     {
         self.state.families.clear();
+        self.state.pending.clear();
         for family in families {
             let family = family.into();
+            if !self.state.families.is_empty()
+                && (!self.state.pending.is_empty() || !matches!(family, QueryFamily::Id(_)))
+            {
+                self.state.pending.push(match family {
+                    QueryFamily::Named(name) => Pending::Named(name.into()),
+                    QueryFamily::Generic(generic) => Pending::Generic(generic),
+                    QueryFamily::Id(id) => Pending::Id(id),
+                });
+                continue;
+            }
             match family {
                 QueryFamily::Named(name) => {
                     if let Some(id) = self.collection.family_id(name) {
@@ -90,12 +110,14 @@ impl<'a> Query<'a> {
                     self.state.families.push(CachedFamily::new(id));
                 }
                 QueryFamily::Generic(generic) => {
-                    for id in self.collection.generic_families(generic) {
+                    for id in self.collection.query_generics(generic, true) {
                         self.state.families.push(CachedFamily::new(id));
                     }
                 }
             }
         }
+        // Pop in CSS order only after all earlier families miss a cluster.
+        self.state.pending.reverse();
         // Blink tries the configured standard family before last resort.
         // Do not fall through to other families for a missing glyph here.
         if self.web_fallback && self.state.families.is_empty() {
@@ -132,7 +154,26 @@ impl<'a> Query<'a> {
     pub fn matches_with(&mut self, mut f: impl FnMut(&QueryFont) -> QueryStatus) {
         // A primary face covering the cluster avoids all fallback work.
         // Retain the original order and stop semantics on a coverage miss.
-        for fallback in [false, true] {
+        let mut next = 0;
+        loop {
+            let fallback = next == self.state.families.len();
+            if let Some(family) = fallback.then(|| self.state.pending.pop()).flatten() {
+                let families = &mut self.state.families;
+                match family {
+                    Pending::Named(name) => {
+                        if let Some(id) = self.collection.family_id(&name) {
+                            families.push(CachedFamily::new(id));
+                        }
+                    }
+                    // A coverage miss may require script or emoji fallback.
+                    // Avoid building a primary-only catalog on the way there.
+                    Pending::Generic(generic) => families.extend(
+                        self.collection.generic_families(generic).map(CachedFamily::new),
+                    ),
+                    Pending::Id(id) => families.push(CachedFamily::new(id)),
+                }
+                continue;
+            }
             let families = if fallback {
                 let Some(key) = self.fallbacks else { return };
                 if self.state.fallback_families.is_empty() {
@@ -140,9 +181,11 @@ impl<'a> Query<'a> {
                         self.collection.fallback_families(key).map(CachedFamily::new),
                     );
                 }
-                &mut self.state.fallback_families
+                &mut self.state.fallback_families[..]
             } else {
-                &mut self.state.families
+                let start = next;
+                next = self.state.families.len();
+                &mut self.state.families[start..]
             };
             for family in families {
                 match &mut family.family {
@@ -195,6 +238,9 @@ impl<'a> Query<'a> {
                         return;
                     }
                 }
+            }
+            if fallback {
+                return;
             }
         }
     }

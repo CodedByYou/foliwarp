@@ -52,9 +52,9 @@ impl<B: Brush> LayoutContext<B> {
             return None;
         }
         let stack = self.rcx.resolve_stack(fcx, &style.font_stack);
-        let families = self.rcx.stack(stack)?;
+        let families = self.rcx.stack(stack);
         let mut query = fcx.collection.query(&mut fcx.source_cache);
-        query.set_families(families.iter().copied());
+        query.set_families(families);
         query.set_attributes(fontique::Attributes {
             width: style.font_width,
             weight: style.font_weight,
