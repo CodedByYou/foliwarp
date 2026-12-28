@@ -140,3 +140,32 @@ image on a shadow cache hit. If a mask exceeds 2,048 runs of adjacent
 equal blocks, the encoder falls back to standard tables. For workloads
 with many distinct shadows, measure the first render as well as warm
 renders before choosing a compression mode.
+
+## Intrinsic width and fixed flex gaps
+
+When a padded item takes its intrinsic width, keep the measured text advance.
+Adding padding and then subtracting it in floating point can lose enough width
+to wrap the last word. A constrained item must still wrap normally.
+
+Chrome 159 resolves each fixed flex gap on the 1/64 CSS pixel grid before
+adding gaps. With 0.5px of leading padding, three 8px items and three 8pt gaps,
+the fourth item starts at 56.46875px. Resolving the sum once would place the item
+at 56.5px and can change a painted edge. The [regression tests](../tests/print_fallback.rs)
+cover both axes and a neighboring gap value.
+
+## Font discovery
+
+Register the faces used by a template for repeatable results. Foliwarp keeps
+the CSS fallback list in order and looks up later families when earlier faces
+lack coverage. A generic or unknown name after a registered face can stay
+unused for the entire document.
+
+On macOS, primary serif, sans-serif and monospace queries can start with the
+standard collections and user font directories. Missing standard files,
+other system families and script fallback can trigger full discovery.
+Include mixed scripts and emoji in comparisons, both before and after the
+renderer has seen documents that require system fonts.
+
+A comparison against an earlier build detects output changes. Compare the
+affected element's bounds and local pixels against Chrome as well, even
+when the earlier build produced identical bytes.
