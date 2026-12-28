@@ -17,6 +17,30 @@ class BindingTests(unittest.TestCase):
                                          library=os.environ["FOLIWARP_LIBRARY"])
         self.addCleanup(self.renderer.close)
 
+    def test_first_page_margins_and_rounded_border_origin(self):
+        # A paint-only probe. These three sheets contain only Flate page
+        # streams, with no fonts, images or external resources.
+        import re
+        import zlib
+
+        pdf = self.renderer.render("""<!doctype html><style>
+            @page { size:A4; margin:60px 50px 80px }
+            @page:first { margin:20px 50px 70px }
+            body { margin:0 }
+            div { break-before:page; box-sizing:border-box; width:150px;
+                  height:36px; border:2px solid #102441; background:#207a41;
+                  border-radius:70px }
+            div:first-child { break-before:auto }
+        </style><div></div><div></div><div></div>""")
+        # Chrome 159 uses 1033px on page one and 983px on page two.
+        # The next page starts at (60 - 1033 - 983) * 3.125 device units.
+        matrix = b"3.125 0 0 3.125 156.25 -6112.5 cm"
+        streams = re.findall(rb"\bstream\r?\n(.*?)\r?\nendstream", pdf, re.S)
+        content = next((s for data in streams
+                        if matrix in (s := zlib.decompress(data))), None)
+        self.assertIsNotNone(content)
+        self.assertIn(b"1 2034 m", content)
+
     def test_concurrent_rendering(self):
         docs = [f"<p>Invoice {n} · café</p>" for n in range(8)]
         expected = [self.renderer.render(doc) for doc in docs]

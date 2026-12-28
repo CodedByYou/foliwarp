@@ -169,3 +169,28 @@ renderer has seen documents that require system fonts.
 A comparison against an earlier build detects output changes. Compare the
 affected element's bounds and local pixels against Chrome as well, even
 when the earlier build produced identical bytes.
+
+## Rounded corners in print
+
+Chrome 159 scales overlapping radii together before constructing the border.
+For a 144 × 24 CSS pixel box, a 999px radius reduces to 12px. An 80px by
+40px radius reduces to 24px by 12px. With a uniform opaque 2px border,
+the circular example takes a stroke and the elliptical example fills the
+area between the outer and inner ellipses with the even-odd rule.
+
+Keep the curve in CSS coordinates through subdivision. On native pages with
+margins, put the content origin in the PDF matrix. After a distinct first
+page, subsequent offsets include the first content height once and the
+continuation height for each completed continuation. Repeating the first
+height can move control points even when the final box bounds appear equal.
+
+The [geometry probes](../tests/print_geometry.rs) cover radius constraints
+with and without page margins. For differential testing, inspect the matrix
+and cubic operands separately, then compare a crop of each corner and the
+whole page. These checks assume matching print scale.
+
+Source references for Chrome 159.0.8154.113 include
+[FloatRoundedRect::ConstrainRadii](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/platform/geometry/float_rounded_rect.cc),
+[GraphicsContext::FillDRRect](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/platform/graphics/graphics_context.cc),
+[StitchedPageContentRect](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/pagination_utils.cc)
+and [Skia PDF path emission](https://github.com/google/skia/blob/9512aca3e71f1f5b9d8148e3936b43e7213d3c91/src/pdf/SkPDFDevice.cpp).

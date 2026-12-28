@@ -403,8 +403,21 @@ pub fn render_v2(
             let native_area = chrome_a4 && !running_store.paged_js && scale == 1.
                 && (resolved_margin.left != 0. || resolved_margin.top != 0.);
             if native_area {
-                surface.set_page_text_origin(Some((resolved_margin.left/0.75,
-                    resolved_margin.top/0.75 - page_idx as f32 * drawables.print_stride_px)));
+                // A :first margin changes the first fragmentainer alone.
+                // Offset the content by the heights actually consumed before
+                // this sheet, using the same sizes as the fragmenter.
+                let first = drawables.print_stride_px;
+                let consumed = match (page_idx, running_store.continuation_height) {
+                    (0, _) => 0.,
+                    (n, Some(next)) if running_store.named_heights.is_empty() => {
+                        first + (n - 1) as f32 * next
+                    }
+                    (n, _) => n as f32 * first,
+                };
+                surface.set_page_text_origin(Some((
+                    resolved_margin.left / 0.75,
+                    resolved_margin.top / 0.75 - consumed,
+                )));
             }
             let margin_underlay = if running_store.paged_js && scale == 1. {
                 Some(paint_margin(&mut surface))
