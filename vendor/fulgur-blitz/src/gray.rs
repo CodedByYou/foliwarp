@@ -41,7 +41,7 @@ fn blocks(
     pixels: &[u8],
     w: usize,
     h: usize,
-    mut emit: impl FnMut(&[i16; 64], u32) -> bool,
+    mut emit: impl FnMut(&[([i16; 64], u32)], bool) -> bool,
 ) -> bool {
     let transform = detect_encoder().fdct_quantize;
     let mut above = Vec::<([i16; 64], u32)>::with_capacity(w.div_ceil(8));
@@ -84,10 +84,8 @@ fn blocks(
                 }
             }
         }
-        for (coeff, count) in &above {
-            if !emit(coeff, *count) {
-                return false;
-            }
+        if !emit(&above, same) {
+            return false;
         }
     }
     true
@@ -138,16 +136,22 @@ fn optimized(pixels: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
         gather_ac_symbols, gather_dc_symbol, gen_optimal_table,
     };
     const MAX_RUNS: usize = 2048;
+    // Store repeated 8-row bands once. Retain the original limit on
+    // logical runs so that the choice of Huffman tables stays identical.
     let mut runs = Vec::<([i16; 64], u32)>::new();
-    let complete = blocks(pixels, w, h, |block, repeat| {
-        if let Some((prev, count)) = runs.last_mut()
-            && prev == block
-        {
-            *count += repeat;
-        } else if runs.len() == MAX_RUNS {
+    let mut bands = Vec::<(usize, u32)>::new();
+    let mut logical_runs = 0;
+    let complete = blocks(pixels, w, h, |row, same| {
+        let merged = runs.last().is_some_and(|(prev, _)| prev == &row[0].0);
+        logical_runs += row.len() - usize::from(merged);
+        if logical_runs > MAX_RUNS {
             return false;
+        }
+        if same {
+            bands.last_mut().unwrap().1 += 1;
         } else {
-            runs.push((*block, repeat));
+            runs.extend_from_slice(row);
+            bands.push((runs.len(), 1));
         }
         true
     });
@@ -156,22 +160,34 @@ fn optimized(pixels: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     }
     let (mut df, mut af) = ([0; 257], [0; 257]);
     let mut last_dc = 0;
-    for (block, count) in &runs {
-        gather_dc_symbol(block[0] - last_dc, &mut df);
-        df[0] += count - 1;
-        last_dc = block[0];
-        if block[1..].iter().all(|&x| x == 0) {
-            af[0] += count;
-        } else if *count == 1 {
-            gather_ac_symbols(block, &mut af);
-        } else {
-            // AC symbols are independent of the previous block's DC.
-            let mut frequency = [0; 257];
-            gather_ac_symbols(block, &mut frequency);
-            for (total, n) in af.iter_mut().zip(frequency) {
-                *total += n * count;
+    let mut start = 0;
+    for &(end, copies) in &bands {
+        // Only the first DC difference can change when the band repeats.
+        // Subsequent copies start with the final DC of this same band.
+        let mut repeated_dc = runs[end - 1].0[0];
+        for (block, count) in &runs[start..end] {
+            gather_dc_symbol(block[0] - last_dc, &mut df);
+            if copies > 1 {
+                let delta = (block[0] - repeated_dc).unsigned_abs();
+                df[(u16::BITS - delta.leading_zeros()) as usize] += copies - 1;
+                repeated_dc = block[0];
+            }
+            df[0] += (count - 1) * copies;
+            last_dc = block[0];
+            let total = count * copies;
+            if block[1..].iter().all(|&x| x == 0) {
+                af[0] += total;
+            } else if total == 1 {
+                gather_ac_symbols(block, &mut af);
+            } else {
+                let mut frequency = [0; 257];
+                gather_ac_symbols(block, &mut frequency);
+                for (v, n) in af.iter_mut().zip(frequency) {
+                    *v += n * total;
+                }
             }
         }
+        start = end;
     }
     let (db, dv) = gen_optimal_table(&df);
     let (ab, av) = gen_optimal_table(&af);
@@ -179,8 +195,14 @@ fn optimized(pixels: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     let ac = build_huff_table(&ab, &av);
     let mut buffer = BitWriter::new(pixels.len() / 48 + 512);
     last_dc = 0;
-    for (block, count) in runs {
-        write_run(&mut buffer, &block, count, &mut last_dc, &dc, &ac);
+    start = 0;
+    for (end, copies) in bands {
+        for _ in 0..copies {
+            for (block, count) in &runs[start..end] {
+                write_run(&mut buffer, block, *count, &mut last_dc, &dc, &ac);
+            }
+        }
+        start = end;
     }
     Some(finish(buffer, w, h, (&db, &dv), (&ab, &av)))
 }
@@ -194,8 +216,10 @@ pub(super) fn encode(pixels: &[u8], w: usize, h: usize) -> Vec<u8> {
     let ac = build_huff_table(&AC_LUMINANCE_BITS, &AC_LUMINANCE_VALUES);
     let mut buffer = BitWriter::new(pixels.len() / 12 + 512);
     let mut last_dc = 0;
-    blocks(pixels, w, h, |coeff, count| {
-        write_run(&mut buffer, coeff, count, &mut last_dc, &dc, &ac);
+    blocks(pixels, w, h, |row, _| {
+        for (coeff, count) in row {
+            write_run(&mut buffer, coeff, *count, &mut last_dc, &dc, &ac);
+        }
         true
     });
     finish(
@@ -232,6 +256,29 @@ fn finish(
 mod tests {
     use super::*;
     use libjpeg_turbo_rs::{PixelFormat, Subsampling, compress};
+
+    #[cfg(feature = "compact-streams")]
+    #[test]
+    fn repeated_bands_keep_dc_history_and_table_fallback() {
+        // Identical horizontal stripes must retain the first DC jump at
+        // every band boundary. Test a partial final tile as well.
+        for w in [17, 64, 255] {
+            let row = (0..w)
+                .map(|x| ((x * 23 + 7) % 256) as u8)
+                .collect::<Vec<_>>();
+            let pixels = row.repeat(73);
+            let jpeg = optimized(&pixels, w, 73).unwrap();
+            let decoded = libjpeg_turbo_rs::decompress(&jpeg).unwrap();
+            assert_eq!(decoded.width, w);
+            assert_eq!(decoded.height, 73);
+            for scan in decoded.data.chunks_exact(w * 8).skip(1) {
+                assert_eq!(scan, &decoded.data[..w * 8]);
+            }
+        }
+        let stripes = [0u8, 255].map(|v| [v; 8]).concat().repeat(32);
+        assert!(optimized(&stripes.repeat(256), 512, 256).is_some());
+        assert!(optimized(&stripes.repeat(264), 512, 264).is_none());
+    }
 
     #[test]
     fn flat_runs_match_individual_blocks_across_bit_and_dc_boundaries() {
