@@ -7,6 +7,12 @@ use std::{
     ptr,
 };
 
+// Use the CLI allocator for Rust-owned buffers on macOS. This leaves the
+// caller's allocator alone, including allocation of managed PDF copies.
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Shared handles are immutable. Fail the build if that guarantee changes.
 const _: () = {
     const fn assert_thread_safe<T: Send + Sync>() {}
