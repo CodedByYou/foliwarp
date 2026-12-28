@@ -42,3 +42,28 @@ For example, `@media (max-width: 195mm)` is false under those defaults.
 Chrome with A4 printer settings and 10 mm printer margins makes it true.
 A4 with zero printer margins makes it false again. Foliwarp does not yet
 expose a separate printer profile for these alternate settings.
+
+## Page geometry
+
+Compute the [printable page area](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/page_border_box_layout_algorithm.cc#L74-L87)
+before checking horizontal overflow. A full-width block on CSS A4 with 12 mm side
+margins has 704 CSS pixels available in the default profile.
+
+Keep the logical height of an intact paragraph when checking whether its lines,
+padding and borders fit. Comparing fractional line heights with a paint-snapped
+box can drop padding from the advance to the next block. A block split across
+pages requires separate treatment of the trailing edge, as in
+[Blink's block layout](https://github.com/chromium/chromium/blob/159.0.8154.113/third_party/blink/renderer/core/layout/block_layout_algorithm.cc#L1349-L1357).
+[Standalone probes](../tests/print_geometry.rs) cover print width, fractional
+paragraphs and intrinsic SVG sizing.
+
+## Optional compression
+
+For a local CLI build, use `cargo build --release --features compact-pdf`.
+For the C library, use
+`cargo build --release -p foliwarp-native --features foliwarp/compact-pdf`.
+
+This build compresses eligible Unicode maps and increases the deflate level
+for large drawing streams. It keeps image data and text mappings intact.
+PDF bytes and document identifiers can change. Check the CPU cost on your
+documents before enabling it. The default build prioritizes render latency.
