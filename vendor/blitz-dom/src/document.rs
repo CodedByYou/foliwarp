@@ -314,27 +314,25 @@ impl BaseDocument {
 
         let id = ID_GENERATOR.fetch_add(1, Ordering::SeqCst);
 
-        let font_ctx = config
-            .font_ctx
-            // .map(|mut font_ctx| {
-            //     font_ctx.collection.make_shared();
-            //     font_ctx.source_cache.make_shared();
-            //     font_ctx
-            // })
-            .unwrap_or_else(|| {
-                // let mut font_ctx = FontContext {
-                //     source_cache: SourceCache::new_shared(),
-                //     collection: Collection::new(CollectionOptions {
-                //         shared: true,
-                //         system_fonts: true,
-                //     }),
-                // };
-                let mut font_ctx = FontContext::default();
-                font_ctx
-                    .collection
+        let font_ctx = config.font_ctx.unwrap_or_else(|| {
+            fn default_fonts() -> FontContext {
+                let mut ctx = FontContext::default();
+                ctx.collection
                     .register_fonts(Blob::new(Arc::new(crate::BULLET_FONT) as _), None);
-                font_ctx
-            });
+                ctx
+            }
+            #[cfg(feature = "headless-pdf")]
+            {
+                // Share Fontique's lazy system catalog on this worker. Clone
+                // the pristine context before registering any document faces.
+                thread_local! {
+                    static DEFAULT_FONTS: FontContext = default_fonts();
+                }
+                DEFAULT_FONTS.with(Clone::clone)
+            }
+            #[cfg(not(feature = "headless-pdf"))]
+            default_fonts()
+        });
         let font_ctx = Arc::new(Mutex::new(font_ctx));
 
         let viewport = config.viewport.unwrap_or_default();

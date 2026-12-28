@@ -1,3 +1,4 @@
+import base64
 import copy
 import os
 import unittest
@@ -21,6 +22,23 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(all(pdf.startswith(b"%PDF-") for pdf in expected))
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(self.renderer.render, docs * 8)), expected * 8)
+
+    def test_system_catalog_keeps_document_faces_private(self):
+        # A page-margin box constructs a second document on the same worker.
+        with open(os.environ["FOLIWARP_FONT"], "rb") as source:
+            payload = base64.b64encode(source.read()).decode("ascii")
+        face = ("<style>@font-face{font-family:LocalTest;"
+                f"src:url(data:font/ttf;base64,{payload})" + "}</style>")
+        body = """<style>
+            @page { margin:30px; @top-center { content:"•"; font-family:LocalTest, Bullet } }
+            body { font:20px LocalTest, Bullet }
+        </style><ul><li>• • •</li></ul>"""
+        with foliwarp.Renderer(library=os.environ["FOLIWARP_LIBRARY"]) as renderer:
+            before = renderer.render(body)
+            custom = renderer.render(face + body)
+            self.assertNotEqual(before, custom)
+            self.assertEqual(renderer.render(body), before)
+            self.assertEqual(renderer.render(face + body), custom)
 
     def test_cover_jpeg_keeps_viewer_sampling(self):
         # An 8 by 8 grayscale ramp. Chrome 159 embeds the original JPEG and
