@@ -4,6 +4,10 @@ const { FoliwarpRenderer } = require('foliwarp')
 const { cases } = require('./input.cjs')
 const { execFileSync } = require('node:child_process')
 const { resolve } = require('node:path')
+// The Windows runner can have both Xpdf and Poppler on PATH.
+const tool = name => process.env.POPPLER_BIN
+  ? resolve(process.env.POPPLER_BIN, name + (process.platform === 'win32' ? '.exe' : ''))
+  : name
 const font = resolve(process.argv[2])
 const fonts = [font]
 const hash = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex')
@@ -25,7 +29,7 @@ async function main() {
   for (const pagedJs of [false,true]) {
     const reference = old(adjacent,pagedJs)
     assert.deepEqual(r.render(adjacent,{pagedJs}),reference)
-    const info = execFileSync('pdfinfo',['-'],{input:reference}).toString()
+    const info = execFileSync(tool('pdfinfo'),['-'],{input:reference}).toString()
     assert.equal(r.renderPageImages(adjacent,{pagedJs}).length, Number(info.match(/Pages:\s+(\d+)/)[1]))
   }
   const pages = r.renderPageImages(html,{dpi:144})
@@ -46,11 +50,11 @@ async function main() {
     assert.deepEqual(target.subarray(16,-16),expected)
     assert.equal(target[15],21)
     assert.equal(target.at(-16),21)
-    const info = execFileSync('pdfinfo',['-'],{input:expected}).toString()
+    const info = execFileSync(tool('pdfinfo'),['-'],{input:expected}).toString()
     const count = Number(info.match(/Pages:\s+(\d+)/)[1])
     fingerprints[name] = hash(expected)
     if (name.startsWith('table')) {
-      const text = execFileSync('pdftotext',['-','-'],{input:expected}).toString()
+      const text = execFileSync(tool('pdftotext'),['-','-'],{input:expected}).toString()
       const labels = Array.from(text.matchAll(/Order\s+(\d+)/g), match => Number(match[1]))
       assert.equal(labels.length, name === 'table51' ? 2151 : 4301)
       assert(labels.every((id,i)=>id===i), 'missing or reordered rows')

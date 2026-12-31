@@ -57,7 +57,8 @@ jobs:
           # The runner also carries Xpdf, whose CLI cannot read this stdin form.
           $poppler = Get-ChildItem "$env:ChocolateyInstall/lib/poppler/tools" -Recurse -Filter pdftotext.exe | Select-Object -First 1
           if (!$poppler) { throw 'Missing Poppler executable' }
-          $poppler.DirectoryName >> $env:GITHUB_PATH
+          "POPPLER_BIN=$($poppler.DirectoryName)" >> $env:GITHUB_ENV
+          & $poppler.FullName -v
       - name: Verify offline install and TypeScript on Node 22
         shell: bash
         run: |
