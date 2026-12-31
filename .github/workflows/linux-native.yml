@@ -1,0 +1,56 @@
+name: Linux native renderer
+on:
+  workflow_dispatch:
+  push:
+    branches: [lab/node-linux]
+    paths: ['.github/workflows/linux-native.yml', 'vendor/**', 'Cargo.*', 'src/**', 'bindings/native/src/**', 'bindings/native/Cargo.toml']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libfontconfig1-dev libfreetype-dev fonts-dejavu-core poppler-utils
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -vV
+          lscpu
+      - name: Build release engine and CLI
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/foliwarp"
+          cargo build --locked --release --workspace
+          mkdir -p out
+          cp target/release/{foliwarp,libfoliwarp_native.so} out/
+          python3 bindings/notices.py out/Notices.txt "$(rustc -vV | awk '/^host:/ {print $2}')"
+          ldd out/libfoliwarp_native.so
+          readelf -V out/libfoliwarp_native.so | grep -oE 'GLIBC(X{2})?_[0-9.]+' | sort -Vu
+          sha256sum out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Test the Linux ABI
+        env:
+          FOLIWARP_LIBRARY: ${{ github.workspace }}/out/libfoliwarp_native.so
+          FOLIWARP_FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+        run: |
+          out/foliwarp render examples/invoice.html -o invoice.pdf "$FOLIWARP_FONT"
+          pdfinfo invoice.pdf
+          python3 -m unittest discover -s bindings/python -p test_foliwarp.py -v
