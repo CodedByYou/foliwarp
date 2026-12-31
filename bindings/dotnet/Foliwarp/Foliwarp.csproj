@@ -19,6 +19,8 @@
     <NativeDir Condition="'$(NativeDir)' == ''">$(MSBuildThisFileDirectory)../../../target/release</NativeDir>
     <WindowsNativeDir Condition="'$(WindowsNativeDir)' == ''">$(NativeDir)</WindowsNativeDir>
     <WindowsLib>$(WindowsNativeDir)/foliwarp_native.dll</WindowsLib>
+    <LinuxX64Lib>$(LinuxX64Dir)/libfoliwarp_native.so</LinuxX64Lib>
+    <LinuxArm64Lib>$(LinuxArm64Dir)/libfoliwarp_native.so</LinuxArm64Lib>
     <NativeLib>$(NativeDir)/libfoliwarp_native.dylib</NativeLib>
   </PropertyGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
@@ -28,6 +30,8 @@
     <None Include="$(WindowsLib)" Condition="Exists('$(WindowsLib)')" Pack="true" PackagePath="runtimes/win-x64/native/" />
     <None Include="Foliwarp.targets" Condition="Exists('$(WindowsLib)')" Pack="true" PackagePath="buildTransitive/net48/" />
     <None Include="$(NativeLib)" Condition="Exists('$(NativeLib)')" Pack="true" PackagePath="runtimes/osx-arm64/native/" />
+    <None Include="$(LinuxX64Lib)" Condition="'$(LinuxX64Dir)' != '' And Exists('$(LinuxX64Lib)')" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="$(LinuxArm64Lib)" Condition="'$(LinuxArm64Dir)' != '' And Exists('$(LinuxArm64Lib)')" Pack="true" PackagePath="runtimes/linux-arm64/native/" />
     <None Include="../README.md" Pack="true" PackagePath="README.md" />
     <None Include="../../../LICENSE;../../../THIRD_PARTY.md" Pack="true" PackagePath="/" />
     <None Include="../../../vendor/**/LICENSE*;../../../vendor/**/NOTICE.md" Pack="true" PackagePath="vendor/" />
@@ -35,6 +39,8 @@
     <None Include="$(Notices)" Condition="'$(Notices)' != ''" Pack="true" PackagePath="notices/" />
   </ItemGroup>
   <Target Name="CheckNative" BeforeTargets="GenerateNuspec">
-    <Error Condition="!Exists('$(NativeLib)') And !Exists('$(WindowsLib)')" Text="Build the native renderer before packing." />
+    <Error Condition="'$(LinuxX64Dir)' != '' And !Exists('$(LinuxX64Lib)')" Text="Missing Linux x64 renderer." />
+    <Error Condition="'$(LinuxArm64Dir)' != '' And !Exists('$(LinuxArm64Lib)')" Text="Missing Linux ARM64 renderer." />
+    <Error Condition="!Exists('$(NativeLib)') And !Exists('$(WindowsLib)') And '$(LinuxX64Dir)' == '' And '$(LinuxArm64Dir)' == ''" Text="Build the native renderer before packing." />
   </Target>
 </Project>
