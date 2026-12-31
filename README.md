@@ -10,6 +10,10 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 [Watch Five Pixels (MP4)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4) · [Subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.srt) · [Example invoice](examples/invoice.html)
 
+## Node.js and TypeScript
+
+The [Node.js preview](bindings/node/README.md) supports Node 22+ on GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. This branch builds local npm tarballs. The published NuGet preview.7 does not include Linux binaries.
+
 ## Use Foliwarp from C#, Go or Python
 
 **Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.

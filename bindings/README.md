@@ -1,19 +1,38 @@
 # Native bindings
 
-The Go, [Python](python/README.md) and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing PDF batches to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
+The [Node.js](node/README.md), Go, [Python](python/README.md) and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing PDF batches to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
 
 Use trusted templates. A native crash can terminate the host. If a fault must be isolated, run the CLI in a separate process.
 
 ## Build the native library
 
-Run these commands from the repository root on Apple silicon with Xcode command line tools installed. The initial Cargo build needs access to the registry and Rust-Skia dependencies.
+Run these commands from the repository root on Apple silicon with Xcode command line tools installed or on Ubuntu 24.04 x64 or ARM64 with a C/C++ toolchain, pkg-config, libfontconfig1-dev and libfreetype-dev. The initial Cargo build needs access to the registry and Rust-Skia dependencies.
 
 ```sh
 cargo build --release --locked -p foliwarp -p foliwarp-native
 export REL="$PWD/target/release"
 ```
 
-This builds the CLI and `libfoliwarp_native.dylib`. All three wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
+This builds the CLI and `libfoliwarp_native.dylib` on macOS or `libfoliwarp_native.so` on Linux. All four wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
+
+## Node.js and TypeScript
+
+Use the [Node.js binding](node/README.md) for applications. The native Linux builds target glibc 2.35+ and a C++ runtime with GLIBCXX_3.4.29. Install Fontconfig and FreeType. Alpine/musl requires a separate build.
+
+The [native Linux workflow](../.github/workflows/linux-native.yml) builds the CLI and shared library on each architecture. It tests the installed npm tarballs, the Python and Go wrappers and a local .NET package. To package an existing release build for Node, run the following commands with a Node installation that includes development headers.
+
+```sh
+python3 bindings/notices.py "$REL/Notices.txt" "$(rustc -vV | awk '/^host:/ {print $2}')"
+node bindings/node/pack.cjs "$REL" "$PWD/target/node-packages"
+```
+
+Install both the wrapper and the matching native tarball in your application.
+
+```sh
+npm install --offline --ignore-scripts /path/to/node-packages/*.tgz
+```
+
+Use a clean staging directory containing only the two tarballs for your platform. For .NET packaging, pass `LinuxX64Dir` and/or `LinuxArm64Dir` to `dotnet pack` with the directories containing the matching shared libraries. Include all target notices.
 
 ## Node-API buffer example
 
