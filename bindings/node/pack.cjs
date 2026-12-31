@@ -30,6 +30,8 @@ for (const vendor of fs.readdirSync(path.join(root,'vendor'))) {
     copy(base, to, name)
   }
 }
+fs.mkdirSync(path.join(dest, 'vendor/krilla/icc'), {recursive:true})
+copy(root, dest, 'vendor/krilla/icc/LICENSE')
 copy(native, dest, lib)
 copy(native, dest, 'Notices.txt')
 const bin = { name: id, version: pkg.version, license: pkg.license, author: pkg.author,
