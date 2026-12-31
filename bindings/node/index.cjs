@@ -1,20 +1,22 @@
 'use strict'
 const path = require('node:path')
-const pkg = require('./package.json')
-const platform = process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
-const id = 'foliwarp-' + platform
-if (!Object.hasOwn(pkg.optionalDependencies, id)) {
-  throw new Error('Unsupported Foliwarp platform: ' + platform)
-}
+// Match the pinned native build without importing two JSON manifests.
+const version = '0.1.1-preview.7'
+const id = 'foliwarp-' + process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
 let create
 try {
-  const manifest = require(id + '/package.json')
-  if (manifest.name !== id || manifest.version !== pkg.version) {
-    throw new Error('Mismatched Foliwarp binary package')
+  switch (id) {
+    case 'foliwarp-darwin-arm64':
+    case 'foliwarp-linux-x64-gnu':
+    case 'foliwarp-linux-arm64-gnu':
+      create = require(id)
+      if (create.version !== version) throw new Error('Mismatched Foliwarp prebuild')
+      break
+    default:
+      throw new Error('Unsupported platform')
   }
-  create = require(id)
 } catch (cause) {
-  throw new Error('Cannot load ' + id + '@' + pkg.version +
+  throw new Error('Cannot load ' + id + '@' + version +
     '. Enable optional dependencies and check the native library requirements. ' + cause.message, { cause })
 }
 
@@ -40,7 +42,7 @@ class FoliwarpRenderer {
     this.#native = create(JSON.stringify(paths))
   }
   render(html, options) {
-    return this.#native(html, paged(options))
+    return options === undefined ? this.#native(html) : this.#native(html, paged(options))
   }
   renderInto(html, buffer, options) {
     if (!Buffer.isBuffer(buffer)) throw new TypeError('Expected a Buffer')

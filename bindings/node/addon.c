@@ -208,5 +208,9 @@ NAPI_MODULE_INIT() {
     napi_value fn;
     if (napi_create_function(env, "create", NAPI_AUTO_LENGTH, create, NULL, &fn) != napi_ok)
         return NULL;
+    napi_value version;
+    if (napi_create_string_utf8(env, FW_NPM_VERSION, NAPI_AUTO_LENGTH, &version) != napi_ok ||
+        napi_set_named_property(env, fn, "version", version) != napi_ok)
+        return napi_throw_error(env, NULL, "Cannot read package version"), NULL;
     return fn;
 }

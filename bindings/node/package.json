@@ -8,7 +8,6 @@
   "type": "commonjs",
   "main": "./index.cjs",
   "types": "./index.d.ts",
-  "exports": { ".": { "types": "./index.d.ts", "default": "./index.cjs" } },
   "files": ["index.cjs", "index.d.ts", "LICENSE", "README.md"],
   "engines": { "node": ">=22" },
   "optionalDependencies": {

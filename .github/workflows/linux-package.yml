@@ -21,6 +21,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
+      PAIRS: '8'
+      FOLIWARP_TEST_PDF_DIR: ${{ github.workspace }}/dist/probes
       FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
     steps:
@@ -47,6 +49,7 @@ jobs:
           FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
         run: |
           cd bindings/python
+          exec > >(tee "$RUNNER_TEMP/probe.log") 2>&1
           for face in "$FONT" /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf; do
             FOLIWARP_FONT="$face" python3 - <<'PY'
           import test_foliwarp, unittest, os, subprocess
@@ -62,6 +65,11 @@ jobs:
           unittest.TextTestRunner().run(test_foliwarp.BindingTests('test_fragmented_word_coverage'))
           PY
           done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: layout-probe-${{ matrix.arch }}
+          path: ${{ runner.temp }}/probe.log
+          retention-days: 2
       - name: Check the installed Node package and record process pairs
         run: |
           bash bindings/node/test/run.sh native dist "$FONT"
@@ -71,6 +79,7 @@ jobs:
           name: node-linux-${{ matrix.arch }}
           path: |
             dist/*.tgz
+            dist/probes/*.pdf
             dist/fingerprints.json
             dist/measurements.json
             dist/benchmark.jsonl

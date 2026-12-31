@@ -9,6 +9,8 @@ const dest = path.join(output, 'prebuild')
 const main = path.join(output, 'wrapper')
 const linux = process.platform === 'linux'
 const id = 'foliwarp-' + process.platform + '-' + process.arch + (linux ? '-gnu' : '')
+if (!fs.readFileSync(path.join(__dirname,'index.cjs'),'utf8').includes("const version = '"+pkg.version+"'"))
+  throw Error('Loader version out of sync')
 if (pkg.optionalDependencies[id] !== pkg.version) throw Error('Unsupported platform or missing dependency pin')
 const lib = linux ? 'libfoliwarp_native.so' : 'libfoliwarp_native.dylib'
 const copy = (from, dir, name) => fs.copyFileSync(path.join(from, name), path.join(dir, name))
@@ -35,7 +37,7 @@ const bin = { name: id, version: pkg.version, license: pkg.license, author: pkg.
   main:'./foliwarp.node', engines:pkg.engines, os:[process.platform], cpu:[process.arch],
   ...(linux ? {libc:['glibc']} : {}) }
 fs.writeFileSync(path.join(dest,'package.json'), JSON.stringify(bin, null, 2)+'\n')
-const flags = ['-O3', '-fPIC', '-fvisibility=hidden', '-DNAPI_VERSION=8',
+const flags = ['-O3', '-fPIC', '-fvisibility=hidden', '-DNAPI_VERSION=8','-DFW_NPM_VERSION='+JSON.stringify(pkg.version),
   '-I'+path.resolve(process.execPath,'../../include/node'), '-I'+path.join(root, 'bindings/native/include'),
   ...(linux ? ['-shared','-Wl,-rpath,$ORIGIN'] : ['-bundle','-undefined','dynamic_lookup','-Wl,-rpath,@loader_path'])]
 for (const [file, target] of [['node/addon.c',path.join(dest,'foliwarp.node')],

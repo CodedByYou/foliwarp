@@ -60,6 +60,19 @@ async function main() {
   }
   fingerprints.previews = pages.map(hash)
   require('node:fs').writeFileSync('fingerprints.json', JSON.stringify(fingerprints, null, 2))
+  // Synthetic, portable pages for comparison across host architectures.
+  // Every face is supplied explicitly, including the heading.
+  if (process.env.FOLIWARP_TEST_PDF_DIR) {
+    const fs = require('node:fs')
+    const dir = process.env.FOLIWARP_TEST_PDF_DIR
+    fs.mkdirSync(dir, {recursive:true})
+    for (const [id, source] of Object.entries(cases)) {
+      const html = source.replace('sans-serif', '"DejaVu Sans"')
+      const pdf = r.render(html)
+      assert.deepEqual(pdf, old(html))
+      fs.writeFileSync(resolve(dir,id+'.pdf'), pdf)
+    }
+  }
   const queue = Array.from({length:64}, (_,i) => {
     const doc = '<p>Record '+ i +' مرحبا Ω 中文 😀</p>'
     const pagedJs = !!(i%2)
