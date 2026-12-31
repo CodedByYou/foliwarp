@@ -8,6 +8,11 @@ description = "Render self-contained HTML and CSS to PDF in Rust"
 repository = "https://github.com/CodedByYou/foliwarp"
 publish = false
 
+[features]
+mapped-system-fonts = ["fulgur-blitz/mapped-system-fonts"]
+compact-streams = ["fulgur-blitz/compact-streams"]
+compact-pdf = ["compact-streams", "fulgur-blitz/compact-pdf"]
+
 [dependencies]
 fulgur-blitz = { path = "vendor/fulgur-blitz", features = ["chrome-print"] }
 base64 = "0.22"
@@ -16,6 +21,10 @@ data-url = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc = "=0.1.52"
 
+[dev-dependencies]
+flate2 = "1"
+krilla = "0.7"
+
 [workspace]
 members = ["bindings/native"]
 default-members = ["."]
@@ -23,14 +32,18 @@ resolver = "2"
 exclude = ["vendor"]
 
 [profile.release]
+codegen-units = 1
 lto = "fat"
 strip = "symbols"
 
 [patch.crates-io]
+pdf-writer = { path = "vendor/pdf-writer" }
+usvg = { path = "vendor/usvg" }
 blitz-html = { path = "vendor/blitz-html" }
 blitz-dom = { path = "vendor/blitz-dom" }
 parley = { path = "vendor/parley" }
 fontique = { path = "vendor/fontique" }
 taffy = { path = "vendor/taffy" }
 krilla = { path = "vendor/krilla" }
+krilla-svg = { path = "vendor/krilla-svg" }
 tiny-skia-path = { path = "vendor/tiny-skia-path" }

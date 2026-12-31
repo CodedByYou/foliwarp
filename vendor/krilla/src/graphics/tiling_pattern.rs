@@ -9,6 +9,7 @@ use pdf_writer::{Chunk, Finish, Ref};
 use crate::chunk_container::ChunkContainerFn;
 use crate::geom::Transform;
 use crate::num::NormalizedF32;
+use crate::replay::{Piece, Sheet, Tile};
 use crate::resource;
 use crate::resource::Resourceable;
 use crate::serialize::{Cacheable, SerializeContext};
@@ -109,6 +110,15 @@ impl Cacheable for TilingPattern {
         tiling_pattern.finish();
 
         Deferred::new(|| chunk)
+    }
+
+    fn piece(self, _: &mut SerializeContext) -> Option<Piece> {
+        Some(Piece::Tile(Tile {
+            sheet: Sheet::new(self.stream.content, &self.stream.resource_dictionary),
+            matrix: self.transform.to_pdf_transform(),
+            width: self.width,
+            height: self.height,
+        }))
     }
 }
 

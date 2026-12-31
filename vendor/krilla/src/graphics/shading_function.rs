@@ -15,6 +15,7 @@ use crate::graphics::color::Color;
 use crate::graphics::paint::{LinearGradient, RadialGradient, SweepGradient};
 use crate::graphics::paint::{SpreadMethod, Stop};
 use crate::num::NormalizedF32;
+use crate::replay::{Line, Piece, Ramp};
 use crate::resource;
 use crate::resource::Resourceable;
 use crate::serialize::{Cacheable, SerializeContext};
@@ -243,6 +244,33 @@ impl Cacheable for ShadingFunction {
         }
 
         Deferred::new(|| chunk)
+    }
+
+    fn piece(self, _: &mut SerializeContext) -> Option<Piece> {
+        let (stops, line, repeat) = match &self.0.properties {
+            GradientProperties::RadialAxialGradient(g) => (&g.stops, match g.coords[..] {
+                [a, b, c, d] => Line::Axis([a, b, c, d]),
+                [a, b, c, d, e, f] => Line::Circles([a, b, c, d, e, f]),
+                _ => return None,
+            }, None),
+            // The function of a repeating gradient only reads x.
+            GradientProperties::PostScriptGradient(g) => (&g.stops, match g.gradient_type {
+                GradientType::Linear => Line::Axis([g.min, 0., g.max, 0.]),
+                GradientType::Sweep => Line::Turn([g.cx, g.cy, g.min, g.max]),
+            }, match g.spread_method {
+                SpreadMethod::Pad => None,
+                other => Some(other == SpreadMethod::Reflect),
+            }),
+        };
+        let stops = stops.iter().map(|stop| {
+            let color = if self.0.use_opacities { vec![stop.opacity.get()] } else { stop.color.to_pdf_color() };
+            Some((stop.offset.get(), match color[..] {
+                [v] if self.0.use_opacities || matches!(stop.color, Color::Regular(_)) => [v; 3],
+                [r, g, b] => [r, g, b],
+                _ => return None,
+            }))
+        }).collect::<Option<_>>()?;
+        Some(Piece::Ramp(Ramp { line, repeat, stops }))
     }
 }
 
@@ -825,8 +853,11 @@ fn serialize_exponential(
     let mut exp = chunk.exponential_function(root_ref);
 
     exp.range([0.0, 1.0].repeat(num_components));
-    exp.c0(c0);
-    exp.c1(c1);
+    let channel = |v: f32| if cfg!(feature = "chrome-print") && num_components == 3 {
+        (v * 10000.).round() / 10000.
+    } else { v };
+    exp.c0(c0.into_iter().map(channel));
+    exp.c1(c1.into_iter().map(channel));
     exp.domain([0.0, 1.0]);
     exp.n(1.0);
     exp.finish();

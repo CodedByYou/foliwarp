@@ -6,6 +6,7 @@ use crate::chunk_container::ChunkContainerFn;
 use crate::geom::{Rect, Transform};
 use crate::graphics::shading_function::{GradientProperties, ShadingFunction};
 use crate::graphics::xobject::XObject;
+use crate::replay::{Link, Piece};
 use crate::resource;
 use crate::resource::Resourceable;
 use crate::serialize::{Cacheable, SerializeContext};
@@ -120,6 +121,11 @@ impl Cacheable for Mask {
         dict.finish();
 
         Deferred::new(|| chunk)
+    }
+
+    fn piece(self, sc: &mut SerializeContext) -> Option<Piece> {
+        let form = sc.register_cacheable(XObject::new(self.stream, false, true, self.custom_bbox));
+        Some(Piece::Mask(Link(form), self.mask_type == MaskType::Luminosity))
     }
 }
 

@@ -319,10 +319,43 @@ pub(crate) fn chrome_a4(size: PageSize) -> bool {
         && cfg!(feature = "chrome-print")
 }
 
+pub(crate) fn chrome_sheet(size: PageSize) -> bool {
+    chrome_a4(size) || (cfg!(feature = "chrome-print")
+        && size.width == PageSize::A5.width && size.height == PageSize::A5.height)
+}
+
+// The logical RTL start is based on the ceiled page area, but the
+// physical printable rectangle retains LayoutUnit precision.
+fn portrait_sheet_px(size: PageSize) -> (f32, f32) {
+    let (width, height) = if chrome_a4(size) { (210., 297.) } else { (148., 210.) };
+    let sheet = |mm: f32| (mm * (96. / 25.4) * 64.).round() / 64.;
+    (sheet(width), sheet(height))
+}
+
+fn margin_px(pt: f32) -> f32 {
+    (pt / 0.75 * 64.).trunc() / 64.
+}
+
+pub(crate) fn fractional_area(size: PageSize, margin: Margin) -> (f32, f32) {
+    let (width, height) = portrait_sheet_px(size);
+    (width - margin_px(margin.left) - margin_px(margin.right),
+     height - margin_px(margin.top) - margin_px(margin.bottom))
+}
+
 /// Snap the print origin only when painting or recording PDF destinations.
-pub(crate) fn paint_origin(size: PageSize, landscape: bool, mut margin: Margin) -> Margin {
-    if !landscape && chrome_a4(size) {
-        margin.left = (margin.left / 0.75).round() * 0.75;
+pub(crate) fn paint_origin(size: PageSize, landscape: bool, mut margin: Margin, rtl: bool) -> Margin {
+    if !landscape && chrome_sheet(size) {
+        // Snap the logical start and ceil the page area before converting
+        // back to physical coordinates. A full-bleed sheet already gets its
+        // fractional origin from the viewport transform.
+        if rtl && (margin.left != 0. || margin.right != 0. || margin.top != 0. || margin.bottom != 0.) {
+            let sheet = portrait_sheet_px(size).0;
+            let right = margin_px(margin.right);
+            let area = fractional_area(size, margin).0.ceil();
+            margin.left = (sheet - right.round() - area) * 0.75;
+        } else {
+            margin.left = (margin.left / 0.75).round() * 0.75;
+        }
         margin.top = (margin.top / 0.75).round() * 0.75;
     }
     margin

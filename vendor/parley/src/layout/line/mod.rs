@@ -232,6 +232,43 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
     }
 }
 
+/// Style, advance and number of the glyphs from `start` on, in visual order,
+/// that share a style, and whether they are the last of the run.
+fn style_window<B: Brush>(run: &Run<'_, B>, start: usize) -> Option<(usize, f32, usize, bool)> {
+    let data = &run.layout.data;
+    let mut skip = start;
+    let mut window: Option<(u16, f32, usize)> = None;
+    let mut add = |style: u16, advance: f32| {
+        if skip > 0 {
+            skip -= 1;
+            return true;
+        }
+        match &mut window {
+            None => window = Some((style, advance, 1)),
+            Some((first, total, count)) if *first == style => {
+                *total += advance;
+                *count += 1;
+            }
+            _ => return false,
+        }
+        true
+    };
+    let mut visit = |c: &crate::layout::data::ClusterData| {
+        if c.glyph_len == 0xFF {
+            return add(c.style_index, c.advance);
+        }
+        let at = run.data.glyph_start + c.glyph_offset as usize;
+        data.glyphs[at..at + c.glyph_len as usize].iter().all(|g| add(g.style_index, g.advance))
+    };
+    let clusters = &data.clusters[run.cluster_range()];
+    let exhausted = if run.is_rtl() {
+        clusters.iter().rev().all(&mut visit)
+    } else {
+        clusters.iter().all(&mut visit)
+    };
+    window.map(|(style, advance, count)| (usize::from(style), advance, count, exhausted))
+}
+
 #[derive(Clone)]
 struct GlyphRunIter<'a, B: Brush> {
     line: Line<'a, B>,
@@ -279,25 +316,8 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                     }));
                 }
                 LineItem::Run(run) => {
-                    let mut iter = run
-                        .visual_clusters()
-                        .flat_map(|c| c.glyphs())
-                        .skip(self.glyph_start);
-
-                    if let Some(first) = iter.next() {
-                        let mut advance = first.advance;
-                        let style_index = first.style_index();
-                        let mut glyph_count = 1;
-                        let mut exhausted = true;
-                        for glyph in iter {
-                            if glyph.style_index() != style_index {
-                                exhausted = false;
-                                break;
-                            }
-                            glyph_count += 1;
-                            advance += glyph.advance;
-                        }
-                        let style = run.layout.data.styles.get(style_index)?;
+                    if let Some((style_index, advance, glyph_count, exhausted)) = style_window(&run, self.glyph_start) {
+                        let style = run.layout.styles().get(style_index)?;
                         let glyph_start = self.glyph_start;
                         // Avoid rescanning a completed run to discover it
                         // has no further style ranges on the next call.

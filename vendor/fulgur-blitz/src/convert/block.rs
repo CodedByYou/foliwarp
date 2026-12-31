@@ -130,7 +130,7 @@ pub(super) fn convert(
 /// Insert a `BlockEntry` keyed by `node.id`. Idempotent in the sense that
 /// callers may re-insert; the most recent value wins. Callers should pass
 /// the canonical `style` derived from the node.
-fn insert_block_entry(
+pub(super) fn insert_block_entry(
     node: &Node,
     style: BlockStyle,
     width: crate::units::Pt,

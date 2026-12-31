@@ -152,6 +152,7 @@ mod chunk_container;
 mod graphics;
 mod interactive;
 mod interchange;
+pub mod replay;
 mod resource;
 mod serialize;
 mod util;

@@ -125,6 +125,18 @@ impl Kernel {
     }
 }
 
+// Reinsert identical rows with contiguous copies after filtering both axes.
+fn expand_rows(output: &mut [u8], width: usize, at: usize, count: usize) {
+    let start = at * width;
+    let gap = count * width;
+    output.copy_within(start..output.len() - gap, start + gap);
+    let (head, tail) = output.split_at_mut(start);
+    let row = &head[start - width..];
+    for dst in tail[..gap].chunks_exact_mut(width) {
+        dst.copy_from_slice(row);
+    }
+}
+
 impl Shape {
     // Only coverage touches Skia. Keep blur, pagination, text, JPEG and PDF
     // emission on the same paths as the other lab worker.
@@ -272,11 +284,11 @@ impl Shape {
                     self.row(y, row);
                 }
             };
-            let mut tmp = vec![0; w * self.height];
             let mut src = vec![0; self.width.max(self.height)];
             let mut prev = vec![0; src.len()];
             let mut column = vec![0; h];
             if kernel.direct.is_some() {
+                let mut tmp = vec![0; w * self.height];
                 for (y, row) in tmp.chunks_exact_mut(w).enumerate() {
                     load(y, &mut row[..self.width]);
                 }
@@ -300,12 +312,21 @@ impl Shape {
                 let [tl, tr, br, bl] = self.radii;
                 let row_start = (top + tl[1].max(tr[1])).ceil() as usize;
                 let row_end = (bottom - bl[1].max(br[1])).floor() as usize;
-                for y in 0..self.height {
-                    if y > row_start && y < row_end {
+                // A vertical sample depends on exactly 2 * border + 1 source
+                // rows. Keep one complete window of identical middle rows.
+                // Both edge transitions then see the original inputs, and
+                // every omitted output is a copy of the last full window.
+                let end = row_end.min(self.height);
+                let skipped = end.saturating_sub(row_start).saturating_sub(2 * kernel.border + 1);
+                let rows = self.height - skipped;
+                let mut tmp = vec![0; w * rows];
+                for y in 0..rows {
+                    if y > row_start && y < end - skipped {
                         tmp.copy_within((y - 1) * w..y * w, y * w);
                         continue;
                     }
-                    load(y, &mut src[..self.width]);
+                    let source_y = if y < end - skipped { y } else { y + skipped };
+                    load(source_y, &mut src[..self.width]);
                     if y > 0 && src[..self.width] == prev[..self.width] {
                         tmp.copy_within((y - 1) * w..y * w, y * w);
                     } else {
@@ -323,10 +344,10 @@ impl Shape {
                     for (v, row) in src.iter_mut().zip(tmp.chunks_exact(w)) {
                         *v = row[x];
                     }
-                    if x == 0 || src[..self.height] != prev[..self.height] {
-                        kernel.scan(&src[..self.height], &mut column, &mut work);
+                    if x == 0 || src[..rows] != prev[..rows] {
+                        kernel.scan(&src[..rows], &mut column[..h - skipped], &mut work);
                     }
-                    for (row, &v) in output.chunks_exact_mut(w).zip(&column) {
+                    for (row, &v) in output.chunks_exact_mut(w).zip(&column[..h - skipped]) {
                         if x == mid_start && mid_end > x {
                             row[x..mid_end].fill(v);
                         } else {
@@ -335,11 +356,14 @@ impl Shape {
                     }
                     std::mem::swap(&mut src, &mut prev);
                 }
+                if skipped != 0 {
+                    expand_rows(&mut output, w, end - skipped, skipped);
+                }
             }
         }
         let bytes = gray::encode(&output, w, h);
         let cacheable = bytes.len() <= 65536;
-        let image = Image::from_jpeg(bytes.into(), false).ok()?;
+        let image = Image::from_shadow_mask(bytes.into()).ok()?;
         if cacheable {
             RECENT.with_borrow_mut(|cache| {
                 if cache.len() == 16 {
@@ -557,4 +581,32 @@ pub(super) fn paint(
     canvas.surface.pop();
     canvas.surface.pop();
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kernel, expand_rows};
+
+    #[test]
+    fn repeated_rows_preserve_both_blur_transitions() {
+        for sigma in [2.0, 2.5, 7.8125, 25.0, 135.0] {
+            let kernel = Kernel::new(sigma);
+            let window = 2 * kernel.border + 1;
+            for extra in [0, 1, 2, 7, 16, 513] {
+                let mut input = vec![11, 245, 83];
+                input.resize(input.len() + window + extra, 117);
+                input.extend_from_slice(&[39, 17, 244, 65]);
+                let mut expected = vec![0; input.len() + 2 * kernel.border];
+                let mut work = vec![0; expected.len()];
+                kernel.scan(&input, &mut expected, &mut work);
+                let at = 3 + window;
+                input.drain(at..at + extra);
+                let mut actual = vec![0; expected.len()];
+                let rows = actual.len() - extra;
+                kernel.scan(&input, &mut actual[..rows], &mut work);
+                expand_rows(&mut actual, 1, at, extra);
+                assert_eq!(expected, actual);
+            }
+        }
+    }
 }

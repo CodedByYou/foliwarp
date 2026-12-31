@@ -1,4 +1,5 @@
 use std::hash::Hash;
+use std::io::Read;
 use std::ops::DerefMut;
 
 use pdf_writer::types::{FontFlags, UnicodeCmap};
@@ -13,6 +14,7 @@ use crate::geom::Path;
 use crate::geom::{Rect, Transform};
 use crate::graphics::paint::Fill;
 use crate::graphics::xobject::XObject;
+use crate::replay::{Face, Glyphs, Sheet};
 use crate::resource::ResourceDictionaryBuilder;
 use crate::serialize::SerializeContext;
 use crate::stream::{FilterStreamBuilder, StreamBuilder};
@@ -129,6 +131,86 @@ impl Type3Font {
         FontIdentifier::Type3(Type3Identifier(self.font.clone(), self.index))
     }
 
+    // The program of one glyph with its own colors, and the area it paints.
+    fn color_program(
+        &self, index: usize, sc: &mut SerializeContext, rd_builder: &mut ResourceDictionaryBuilder,
+    ) -> (pdf_writer::Buf, Option<Rect>) {
+        let glyph = self.glyphs[index];
+        let mut stream_surface = StreamBuilder::new(sc);
+        let mut surface = stream_surface.surface();
+
+        // In case this returns `None`, the surface is guaranteed to be empty.
+        let drawn_color_glyph = text::draw_color_glyph(
+            self.font.clone(),
+            glyph.context_color,
+            glyph.glyph_id,
+            Transform::default(),
+            &mut surface,
+        );
+
+        if drawn_color_glyph.is_none() {
+            // If this code path is reached, either we are dealing with a glyph that has no outline
+            // (like .notdef), or it means we tried to create a Type3
+            // font from a font that does not have any (valid) color/bitmap/svg table.
+            // Therefore, as a last resort we draw the outline glyph as a black glyph.
+            // PDF does have the concept of shape glyphs which take the color or where
+            // they are drawn from.
+            // The problem with those is that they seemingly have very bad viewer support. For
+            // example, filled glyphs with gradients become broken in some viewers,
+            // and stroking does not work at all consistently. Because of this,
+            // we don't bother trying to implement it for now.
+
+            // If this is the case (i.e. no color glyph was drawn, either because no table
+            // exists or an error occurred, the surface is guaranteed to be empty.
+            // So we can just safely draw the outline glyph instead without having to
+            // worry about the surface being "dirty".
+            if let Some(path) = glyph_path(self.font.clone(), glyph.glyph_id) {
+                surface.set_fill(Some(Fill::default()));
+                surface.set_stroke(None);
+                surface.draw_path(&Path(path));
+            }
+        };
+
+        surface.finish();
+        let stream = stream_surface.finish();
+        let mut content = Content::new();
+
+        // I considered writing into the stream directly instead of creating an XObject
+        // and showing that, but it seems like many viewers don't like that, and emojis
+        // look messed up. Using XObjects seems like the best choice here.
+        content.start_color_glyph(self.widths[index]);
+        let mut bounds = None;
+        let x_object = XObject::new(stream, false, false, None);
+        if !x_object.is_empty() {
+            bounds = Some(x_object.bbox());
+            let x_name = rd_builder.register_resource(sc.register_resourceable(x_object));
+            content.x_object(x_name.to_pdf_name());
+        }
+        (content.finish(), bounds)
+    }
+
+    /// The same glyphs for recorded pages.
+    pub(crate) fn record(&self, sc: &mut SerializeContext) -> Face {
+        let mut rd_builder = ResourceDictionaryBuilder::new();
+        let programs: Vec<Vec<u8>> = (0..self.glyphs.len()).map(|index| {
+            if !super::print_outlines(&self.font) {
+                return self.color_program(index, sc, &mut rd_builder).0.into_vec();
+            }
+            let (data, _) = shape_program(&self.font, self.glyphs[index].glyph_id, self.widths[index]);
+            let mut plain = Vec::new();
+            flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut plain).expect("own glyph program");
+            plain
+        }).collect();
+        let resources = rd_builder.finish();
+        let em = self.font.units_per_em();
+        Face {
+            glyphs: Glyphs::Programs(programs.into_iter().map(|p| Sheet::new(p, &resources)).collect()),
+            widths: self.widths.iter().map(|w| w / em).collect(),
+            em,
+            short: Some(0),
+        }
+    }
+
     pub(crate) fn serialize(&self, sc: &mut SerializeContext, root_ref: Ref,
         shared: &mut FxHashMap<GlyphId, (Ref, Option<Rect>)>) -> Chunk {
         let mut chunk = Chunk::new();
@@ -160,57 +242,10 @@ impl Type3Font {
                     encoded.write_filters(stream.deref_mut());
                     return stream_ref;
                 }
-                let mut stream_surface = StreamBuilder::new(sc);
-                let mut surface = stream_surface.surface();
-
-                // In case this returns `None`, the surface is guaranteed to be empty.
-                let drawn_color_glyph = text::draw_color_glyph(
-                    self.font.clone(),
-                    glyph.context_color,
-                    glyph.glyph_id,
-                    Transform::default(),
-                    &mut surface,
-                );
-
-                if drawn_color_glyph.is_none() {
-                    // If this code path is reached, either we are dealing with a glyph that has no outline
-                    // (like .notdef), or it means we tried to create a Type3
-                    // font from a font that does not have any (valid) color/bitmap/svg table.
-                    // Therefore, as a last resort we draw the outline glyph as a black glyph.
-                    // PDF does have the concept of shape glyphs which take the color or where
-                    // they are drawn from.
-                    // The problem with those is that they seemingly have very bad viewer support. For
-                    // example, filled glyphs with gradients become broken in some viewers,
-                    // and stroking does not work at all consistently. Because of this,
-                    // we don't bother trying to implement it for now.
-
-                    // If this is the case (i.e. no color glyph was drawn, either because no table
-                    // exists or an error occurred, the surface is guaranteed to be empty.
-                    // So we can just safely draw the outline glyph instead without having to
-                    // worry about the surface being "dirty".
-                    if let Some(path) = glyph_path(self.font.clone(), glyph.glyph_id) {
-                        surface.set_fill(Some(Fill::default()));
-                        surface.set_stroke(None);
-                        surface.draw_path(&Path(path));
-                    }
-                };
-
-                surface.finish();
-                let stream = stream_surface.finish();
-                let mut content = Content::new();
-
-                // I considered writing into the stream directly instead of creating an XObject
-                // and showing that, but it seems like many viewers don't like that, and emojis
-                // look messed up. Using XObjects seems like the best choice here.
-                content.start_color_glyph(self.widths[index]);
-                let x_object = XObject::new(stream, false, false, None);
-                if !x_object.is_empty() {
-                    font_bbox.expand(&x_object.bbox());
-                    let x_name = rd_builder.register_resource(sc.register_resourceable(x_object));
-                    content.x_object(x_name.to_pdf_name());
+                let (stream, bounds) = self.color_program(index, sc, &mut rd_builder);
+                if let Some(bounds) = bounds {
+                    font_bbox.expand(&bounds);
                 }
-
-                let stream = content.finish();
 
                 let font_stream = FilterStreamBuilder::new_from_content_stream(
                     stream.as_slice(),
@@ -398,7 +433,11 @@ impl Type3Font {
         };
 
         let cmap_stream = cmap.finish();
-        let mut cmap = chunk.cmap(cmap_ref, &cmap_stream);
+        // CMap programs are PDF streams too. Only their transport encoding
+        // changes. Preserve the Unicode sequences and writing mode verbatim.
+        let encoded = FilterStreamBuilder::cmap(&cmap_stream, &sc.serialize_settings());
+        let mut cmap = chunk.cmap(cmap_ref, encoded.encoded_data());
+        encoded.write_filters(cmap.deref_mut().deref_mut());
         cmap.writing_mode(WMode::Horizontal);
         cmap.finish();
 

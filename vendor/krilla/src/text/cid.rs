@@ -1,7 +1,6 @@
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::writers::WMode;
 use pdf_writer::{Chunk, Finish, Name, Ref, Str};
-use rustc_hash::FxHashMap;
 use skrifa::instance::Size;
 use skrifa::outline::DrawSettings;
 use skrifa::prelude::LocationRef;
@@ -16,10 +15,11 @@ use super::{CIDIdentifier, FontIdentifier, PDF_UNITS_PER_EM};
 use crate::configure::ValidationError;
 use crate::error::{KrillaError, KrillaResult};
 use crate::geom::Rect;
+use crate::replay::{Face, Glyphs};
 use crate::serialize::SerializeContext;
 use crate::stream::FilterStreamBuilder;
 use crate::surface::Location;
-use crate::text::outline::OutlineBuilder;
+use crate::text::outline::{glyph_path, OutlineBuilder};
 use crate::text::Font;
 use crate::text::GlyphId;
 use crate::util::{stable_hash128, SliceExt};
@@ -96,6 +96,20 @@ pub(crate) fn write_cmap_entry<G>(
     }
 }
 
+// The glyph header stores an exact box for a static outline.
+fn glyph_ink(font: &Font, glyph: GlyphId, width: f32) -> Option<(f32, f32)> {
+    use skrifa::raw::TableProvider;
+    if !font.variation_coordinates().is_empty() {
+        return None;
+    }
+    let face = font.font_ref();
+    let (loca, glyf) = (face.loca(None).ok()?, face.glyf().ok()?);
+    Some(match loca.get_glyf(skrifa::GlyphId::new(glyph.to_u32()), &glyf).ok()? {
+        Some(g) => (g.x_max() as f32 - width, -(g.y_min() as f32)),
+        None => (f32::NEG_INFINITY, f32::NEG_INFINITY),
+    })
+}
+
 /// A CID-keyed font.
 #[derive(Debug)]
 pub(crate) struct CIDFont {
@@ -108,10 +122,22 @@ pub(crate) struct CIDFont {
     /// instead of having to distinguish according to the underlying font. See section
     /// 9.7.4.2 for more information on how glyphs are indexed in a CID-keyed font.
     glyph_remapper: GlyphRemapper,
+    // Direct map for previously verified one-byte ToUnicode entries.
+    // Lazily allocated per subset. Zero denotes an unregistered CID.
+    ascii: std::cell::OnceCell<Box<[std::cell::Cell<u32>;128]>>,
     /// A mapping from CIDs to their string in the original text.
-    cmap_entries: FxHashMap<u16, (String, Option<Location>)>,
+    /// The subsetter assigns dense IDs. Some entries remain unmapped
+    /// (notably .notdef) even when a higher ID already has a mapping.
+    cmap_entries: Vec<Option<(String, Option<Location>)>>,
     /// The widths of the glyphs, _indexed by their CID_.
     widths: Vec<f32>,
+    // Includes .notdef. A subset may start uniform and become mixed
+    // when a new glyph (including a zero-width mark) is registered.
+    uniform_widths: bool,
+    // How far ink passes its advance and falls below the baseline, over
+    // every glyph added so far. Absent when an outline has no plain box.
+    ink: Option<(f32, f32)>,
+    alias: std::cell::OnceCell<Ref>,
     is_empty: bool,
 }
 
@@ -124,9 +150,13 @@ impl CIDFont {
 
         Self {
             glyph_remapper: GlyphRemapper::new(),
-            cmap_entries: FxHashMap::default(),
+            ascii: Default::default(),
+            cmap_entries: Vec::new(),
             widths,
+            uniform_widths: true,
+            ink: Some((f32::NEG_INFINITY, f32::NEG_INFINITY)),
             font,
+            alias: Default::default(),
             is_empty: true,
         }
     }
@@ -145,12 +175,60 @@ impl CIDFont {
         PDF_UNITS_PER_EM
     }
 
+    /// The same font for recorded pages, under one or two references.
+    pub(crate) fn record(&self) -> impl Iterator<Item = (Option<Ref>, Face)> + '_ {
+        let em = self.font.units_per_em();
+        std::iter::once((None, None)).chain(self.alias.get().map(|&id| (Some(id), Some(0x80)))).map(move |(id, short)| {
+            let outline = |glyph: u16| glyph_path(self.font.clone(), GlyphId::new(glyph.into()));
+            (id, Face {
+                glyphs: Glyphs::Outlines(self.glyph_remapper.remapped_gids().map(outline).collect()),
+                widths: self.widths.iter().map(|w| w / em).collect(),
+                em,
+                short,
+            })
+        })
+    }
+
     #[inline]
     pub(crate) fn widths(&self) -> &[f32] { &self.widths }
+
+    /// Ink past the advance and below the baseline, in font units.
+    #[inline]
+    pub(crate) fn ink(&self) -> Option<(f32, f32)> {
+        self.ink
+    }
+
+    #[inline]
+    pub(crate) fn uniform_widths(&self) -> bool {
+        self.uniform_widths
+    }
 
     #[inline]
     pub(crate) fn get_cid(&self, glyph_id: GlyphId) -> Option<u16> {
         self.glyph_remapper.get(glyph_id.to_u32() as u16)
+    }
+
+    #[inline]
+    pub(crate) fn ascii_entries(&self) -> Option<&[std::cell::Cell<u32>; 128]> {
+        self.ascii.get().map(Box::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn verified_ascii(&self, glyph: GlyphId, b: u8) -> Option<u16> {
+        let table = self
+            .ascii
+            .get_or_init(|| Box::new(std::array::from_fn(|_| std::cell::Cell::new(0))));
+        let slot = table.get(b as usize)?;
+        let pair = slot.get();
+        if pair != 0 && (pair >> 16) == glyph.to_u32() {
+            return Some(pair as u16);
+        }
+        let cid = self.get_cid(glyph)?;
+        if cid == 0 || self.get_codepoints(cid)?.as_bytes() != [b] {
+            return None;
+        }
+        slot.set((glyph.to_u32() << 16) | u32::from(cid));
+        Some(cid)
     }
 
     /// Add a new glyph (if it has not already been added) and return its CID.
@@ -164,8 +242,13 @@ impl CIDFont {
 
         // This means that the glyph ID has been newly assigned, and thus we need to add its width.
         if new_id as usize >= self.widths.len() {
-            self.widths
-                .push(self.font.advance_width(glyph_id).unwrap_or(0.0));
+            let width = self.font.advance_width(glyph_id).unwrap_or(0.0);
+            self.uniform_widths &= width == self.widths[0];
+            self.widths.push(width);
+            self.ink = self.ink.and_then(|(right, below)| {
+                let (r, b) = glyph_ink(&self.font, glyph_id, width)?;
+                Some((right.max(r), below.max(b)))
+            });
         }
 
         new_id
@@ -173,15 +256,49 @@ impl CIDFont {
 
     #[inline]
     pub(crate) fn get_codepoints(&self, cid: Cid) -> Option<&str> {
-        self.cmap_entries.get(&cid).map(|s| s.0.as_str())
+        self.cmap_entries.get(cid as usize)?.as_ref().map(|s| s.0.as_str())
     }
 
     #[inline]
     pub(crate) fn set_codepoints(&mut self, cid: Cid, text: String, location: Option<Location>) {
-        self.cmap_entries.insert(cid, (text, location));
+        let index = cid as usize;
+        if index >= self.cmap_entries.len() {
+            self.cmap_entries.resize_with(index + 1, || None);
+        }
+        if let Some((old,_)) = &self.cmap_entries[index] {
+            if let [b] = old.as_bytes() {
+                if let Some(slot) = self.ascii.get().and_then(|t|t.get(*b as usize)) {
+                    slot.set(0);
+                }
+            }
+        }
+        self.cmap_entries[index] = Some((text, location));
     }
 
-    #[inline]
+    // Space for .notdef plus 127 glyphs. Returning to Identity-H
+    // never changes a reference or a code on a completed page.
+    pub(crate) fn can_encode_short(&self) -> bool {
+        self.widths.len() <= super::SHORT_CAPACITY && self.font.supports_short_codes()
+    }
+
+    pub(crate) fn use_short_codes(&self, volume: &mut u16, n: usize) -> bool {
+        if !self.can_encode_short() {
+            return false;
+        }
+        if self.alias.get().is_some() {
+            return true;
+        }
+        // Only pay for an extra CMap after one page demonstrates
+        // enough uniform text. Later pages reuse that same mapping.
+        *volume = volume.saturating_add(n as u16);
+        *volume >= 1024
+    }
+
+    pub(crate) fn compact_face(&self, sc: &mut SerializeContext) -> crate::resource::Font {
+        use crate::resource::Resource;
+        crate::resource::Font::new(*self.alias.get_or_init(|| sc.new_ref()))
+    }
+
     pub(crate) fn identifier(&self) -> FontIdentifier {
         FontIdentifier::Cid(CIDIdentifier(self.font.clone()))
     }
@@ -253,6 +370,57 @@ impl CIDFont {
             .descendant_font(cid_ref)
             .to_unicode(cmap_ref);
 
+        if let Some(&alias) = self.alias.get() {
+            let (enc, first) = sc.compact_encoding();
+            if first {
+                let program = br"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def
+/CMapName /FW2 def
+/CMapType 1 def
+/WMode 0 def
+1 begincodespacerange
+<80> <FF>
+endcodespacerange
+1 begincidrange
+<80> <FF> 0
+endcidrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+";
+                let encoded = FilterStreamBuilder::cmap(program, &sc.serialize_settings());
+                let mut map = chunk.cmap(enc, encoded.encoded_data());
+                encoded.write_filters(map.deref_mut().deref_mut());
+                map.name(Name(b"FW2"))
+                    .system_info(SYSTEM_INFO)
+                    .writing_mode(WMode::Horizontal);
+            }
+            let map_id = sc.new_ref();
+            chunk
+                .type0_font(alias)
+                .base_font(Name(base_font.as_bytes()))
+                .encoding_cmap(enc)
+                .descendant_font(cid_ref)
+                .to_unicode(map_id);
+            let mut cmap = UnicodeCmap::<u8>::new(CMAP_NAME, SYSTEM_INFO);
+            let used = self.glyph_remapper.num_gids().min(super::SHORT_CAPACITY as u16);
+            for code in [|g| g as u8, super::short_code] as [fn(u16) -> u8; 2] {
+                for g in 1..used {
+                    if let Some(text) = self.get_codepoints(g).filter(|s| !s.is_empty()) {
+                        cmap.pair_with_multiple(code(g), text.chars());
+                    }
+                }
+            }
+            let raw = cmap.finish();
+            let encoded = FilterStreamBuilder::cmap(&raw, &sc.serialize_settings());
+            let mut map = chunk.cmap(map_id, encoded.encoded_data());
+            encoded.write_filters(map.deref_mut().deref_mut());
+            map.writing_mode(WMode::Horizontal);
+        }
+
         let mut cid = chunk.cid_font(cid_ref);
         cid.subtype(if is_cff {
             CidFontType::Type0
@@ -262,27 +430,47 @@ impl CIDFont {
         cid.base_font(Name(base_font.as_bytes()));
         cid.system_info(SYSTEM_INFO);
         cid.font_descriptor(descriptor_ref);
-        cid.default_width(0.0);
-
+        let to_pdf_units = |v: f32| v / self.font.units_per_em() * self.units_per_em();
+        let compact = sc.has_row_templates();
+        // Only replace an explicit width with an integral DW. Some readers
+        // parse DW as an integer even when individual widths are fractional.
+        let width = to_pdf_units(self.widths[0]);
+        let default = if compact && self.uniform_widths && width > 0. && width.fract() == 0. {
+            width
+        } else {
+            0.
+        };
+        cid.default_width(default);
         if !is_cff {
             cid.cid_to_gid_map_predefined(Name(b"Identity"));
         }
 
-        // IN CID fonts, a upem value of 1000 is assumed for all fonts, so we need to convert.
-        let to_pdf_units = |v: f32| v / self.font.units_per_em() * self.units_per_em();
-
-        let mut first = 0;
-        let mut width_writer = cid.widths();
-        for (w, group) in self.widths.group_by_key(|&w| w) {
-            let end = first + group.len();
-            if w != 0.0 {
-                let last = end - 1;
-                width_writer.same(first as u16, last as u16, to_pdf_units(w));
+        if default == 0. {
+            let mut writer = cid.widths();
+            let mut first = 0;
+            let mut pending = 0;
+            for (w, group) in self.widths.group_by_key(|&w| w) {
+                let end = first + group.len();
+                // A contiguous list pays for its first CID only. Break the
+                // list at default widths and runs worth encoding as ranges.
+                if !compact || w == 0. || group.len() >= 4 {
+                    if pending < first {
+                        writer.consecutive(pending as u16,
+                            self.widths[pending..first].iter().copied().map(to_pdf_units));
+                    }
+                    if w != 0. {
+                        writer.same(first as u16, (end - 1) as u16, to_pdf_units(w));
+                    }
+                    pending = end;
+                }
+                first = end;
             }
-            first = end;
+            if pending < first {
+                writer.consecutive(pending as u16,
+                    self.widths[pending..first].iter().copied().map(to_pdf_units));
+            }
+            writer.finish();
         }
-
-        width_writer.finish();
         cid.finish();
 
         // The only reason we write this in the first place is that PDF/A-1b requires
@@ -349,12 +537,18 @@ impl CIDFont {
         font_descriptor.finish();
 
         let cmap = {
-            let mut cmap = UnicodeCmap::new(CMAP_NAME, SYSTEM_INFO);
+            let mut cmap = if cfg!(feature = "chrome-print")
+                && matches!(sc.serialize_settings().validator(), crate::configure::Validator::None)
+            {
+                UnicodeCmap::compact(CMAP_NAME)
+            } else {
+                UnicodeCmap::new(CMAP_NAME, SYSTEM_INFO)
+            };
 
             // For the .notdef glyph, it's fine if no mapping exists, since it is included
             // even if it was not referenced in the text.
             for g in 1..self.glyph_remapper.num_gids() {
-                let entry = self.cmap_entries.get(&g);
+                let entry = self.cmap_entries.get(g as usize).and_then(Option::as_ref);
                 write_cmap_entry(&self.font, entry, sc, &mut cmap, g);
             }
 
@@ -362,7 +556,11 @@ impl CIDFont {
         };
 
         let cmap_stream = cmap.finish();
-        let mut cmap = chunk.cmap(cmap_ref, &cmap_stream);
+        // CMap programs are PDF streams too. Only their transport encoding
+        // changes. Preserve the Unicode sequences and writing mode verbatim.
+        let encoded = FilterStreamBuilder::cmap(&cmap_stream, &sc.serialize_settings());
+        let mut cmap = chunk.cmap(cmap_ref, encoded.encoded_data());
+        encoded.write_filters(cmap.deref_mut().deref_mut());
         cmap.writing_mode(WMode::Horizontal);
         cmap.finish();
 
@@ -445,6 +643,8 @@ impl CachedSubset {
     }
 }
 
+const MAX_PROGRAM_BYTES: usize = 128 * 1024;
+
 type Bucket = std::sync::Mutex<Vec<std::sync::Weak<CachedSubset>>>;
 
 fn subset_bucket(font: &Font, remap: &GlyphRemapper) -> &'static Bucket {
@@ -490,7 +690,7 @@ fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<F
             const { std::cell::RefCell::new(Vec::new()) };
     }
     if font.font_bytes().len() > 1024 * 1024 || glyph_remapper.remapped_gids().size_hint().0 > 512 {
-        return build_subset(font, glyph_remapper);
+        return build_subset(font, glyph_remapper, false);
     }
     if let Some(hit) = PROGRAMS.with_borrow(|entries| {
         entries
@@ -505,8 +705,8 @@ fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<F
     let entry = if let Some(hit) = lookup_subset(bucket, &font, glyph_remapper, None) {
         hit
     } else {
-        let value = build_subset(font.clone(), glyph_remapper)?;
-        if value.source_len > 128 * 1024 || value.deflated.len() > 128 * 1024 {
+        let value = build_subset(font.clone(), glyph_remapper, true)?;
+        if value.source_len > MAX_PROGRAM_BYTES || value.deflated.len() > MAX_PROGRAM_BYTES {
             return Ok(value);
         }
         let new = Arc::new(CachedSubset {
@@ -521,7 +721,7 @@ fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<F
     PROGRAMS.with_borrow_mut(|entries| {
         // Keep the original six source fonts and byte budget.
         // Small programs for different glyph orders may share a face.
-        let mut remaining = 6 * 128 * 1024 - value.deflated.len();
+        let mut remaining = 6 * MAX_PROGRAM_BYTES - value.deflated.len();
         let mut sources = [std::ptr::null(); 6];
         sources[0] = entry.font.font_bytes().as_ptr();
         let mut count = 1;
@@ -552,7 +752,11 @@ fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<F
     Ok(value)
 }
 
-fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<FontProgram>> {
+fn build_subset(
+    font: Font,
+    glyph_remapper: &GlyphRemapper,
+    cacheable: bool,
+) -> KrillaResult<Arc<FontProgram>> {
     let mut bbox: Option<Rect> = None;
 
     let variation_coordinates = font
@@ -575,14 +779,23 @@ fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<
     })?;
     let global_bbox = font.bbox();
 
+    // The descriptor needs the union of the same unhinted path bounds
+    // as the outline writer. Reuse the path storage within this subset.
+    let outlines = font.outline_glyphs();
+    let mut builder = OutlineBuilder::new();
     for g in 0..font.num_glyphs() {
-        if let Some(path_bbox) = compute_bbox(&font, skrifa::GlyphId::new(g)) {
-            bbox = bbox
-                .map(|mut r| {
-                    r.expand(&path_bbox);
-                    r
-                })
-                .or(Some(path_bbox));
+        if let Some(outline) = outlines.get(skrifa::GlyphId::new(g)) {
+            let _ = outline.draw(
+                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                &mut builder,
+            );
+            if let Some(bounds) = builder.take_bounds() {
+                let bounds = Rect::from_tsp(bounds);
+                match &mut bbox {
+                    Some(rect) => rect.expand(&bounds),
+                    None => bbox = Some(bounds),
+                }
+            }
         }
     }
 
@@ -592,28 +805,13 @@ fn build_subset(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<Arc<
     let face = skrifa::FontRef::new(data).map_err(|_| {
         KrillaError::Font(font.clone(), "failed to read font subset".to_string())
     })?;
-    let embedded = face.data_for_tag(Cff::TAG).map_or(data, |cff| cff.as_bytes());
+    let slim = super::slim::slim(data);
+    let embedded = face.data_for_tag(Cff::TAG).map_or(slim.as_deref().unwrap_or(data), |cff| cff.as_bytes());
     Ok(Arc::new(FontProgram {
-        deflated: crate::stream::deflate_encode(embedded),
+        deflated: crate::stream::deflate_subset(embedded, cacheable && data.len() <= MAX_PROGRAM_BYTES),
         cid_set: Default::default(),
         glyphs: font.num_glyphs(),
         bbox: bbox.unwrap_or(global_bbox),
         source_len: data.len(),
     }))
-}
-
-#[cfg_attr(feature = "comemo", comemo::memoize)]
-fn compute_bbox(font: &Font, glyph: skrifa::GlyphId) -> Option<Rect> {
-    let outline_glyphs = font.outline_glyphs();
-
-    if let Some(outline_glyph) = outline_glyphs.get(glyph) {
-        let mut glyph_builder = OutlineBuilder::new();
-        let _ = outline_glyph.draw(
-            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-            &mut glyph_builder,
-        );
-        glyph_builder.finish().map(|p| Rect::from_tsp(p.bounds()))
-    } else {
-        None
-    }
 }

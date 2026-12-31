@@ -940,6 +940,7 @@ impl<'a> TElement for BlitzNode<'a> {
             // sizing. An author width (including auto) wins in the cascade.
             if *name == local_name!("width")
                 && ((*tag == local_name!("img") && elem.attr(local_name!("src")).is_some())
+                    || (*tag == local_name!("svg") && (value.ends_with('%') || elem.attr(local_name!("height")).is_some_and(|v| v.ends_with('%'))))
                     || *tag == local_name!("table")
                     || *tag == local_name!("col")
                     || *tag == local_name!("tr")
@@ -959,6 +960,7 @@ impl<'a> TElement for BlitzNode<'a> {
 
             if *name == local_name!("height")
                 && ((*tag == local_name!("img") && elem.attr(local_name!("src")).is_some())
+                    || (*tag == local_name!("svg") && (value.ends_with('%') || elem.attr(local_name!("width")).is_some_and(|v| v.ends_with('%'))))
                     || *tag == local_name!("table")
                     || *tag == local_name!("thead")
                     || *tag == local_name!("tbody")

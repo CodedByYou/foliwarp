@@ -18,6 +18,7 @@ use rustc_hash::FxHashMap;
 use crate::text::cid::CIDFont;
 use crate::text::type3::{ColoredGlyph, Type3Font, Type3FontMapper, Type3ID};
 pub(crate) mod cid;
+mod slim;
 pub(crate) mod font;
 pub(crate) mod glyph;
 pub(crate) mod group;
@@ -31,6 +32,17 @@ pub use glyph::*;
 pub use shape::TextDirection;
 
 pub(crate) const PDF_UNITS_PER_EM: f32 = 1000.0;
+
+// Quartz looks up the text of a composite font by CID, other readers by the
+// character code. Codes above every short CID let one ToUnicode map serve
+// both, and need no escapes. The range must match the encoding CMap in cid.rs.
+pub(crate) const SHORT_CAPACITY: usize = 128;
+
+#[inline]
+pub(crate) fn short_code(cid: u16) -> u8 {
+    debug_assert!((cid as usize) < SHORT_CAPACITY);
+    0x80 | cid as u8
+}
 
 /// A unique CID identifier.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]

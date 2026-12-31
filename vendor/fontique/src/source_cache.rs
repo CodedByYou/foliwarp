@@ -51,7 +51,7 @@ pub struct SourceCache {
 struct SystemFile {
     path: Arc<Path>,
     mapping: WeakBlob<u8>,
-    bytes: std::sync::Weak<alloc::vec::Vec<u8>>,
+    bytes: std::sync::Weak<Blob<u8>>,
 }
 #[cfg(all(feature = "std", target_os = "macos"))]
 std::thread_local! {
@@ -67,15 +67,31 @@ impl SourceCache {
         }
         FILES.with_borrow_mut(|files| {
             if let Some(i) = files.iter().position(|file| file.path == *path) {
-                if let Some(bytes) = files[i].bytes.upgrade() {
-                    let blob = Blob::new(bytes);
-                    files[i].mapping = blob.downgrade();
+                if let Some(blob) = files[i].mapping.upgrade() {
                     return Some(blob);
                 }
                 files.swap_remove(i);
             }
-            let blob = load_blob(path)?;
-            if blob.len() <= 1024 * 1024 {
+            let mut blob = load_blob(path)?;
+            if blob.len() <= 4 * 1024 * 1024 {
+                // On a worker's first use, share the mapping itself. Creating
+                // an independent view on every thread inflates process RSS.
+                // The file is opened before locking. Only immutable system
+                // paths qualify and no entry keeps an unused font alive.
+                type Mapping = (Arc<Path>, WeakBlob<u8>);
+                static LIVE: Mutex<alloc::vec::Vec<Mapping>> = Mutex::new(alloc::vec::Vec::new());
+                {
+                    let mut live = LIVE.lock().unwrap_or_else(|err| err.into_inner());
+                    if let Some(saved) = live.iter().find(|(p, _)| p == path)
+                        .and_then(|(_, weak)| weak.upgrade())
+                    {
+                        blob = saved;
+                    } else {
+                        live.retain(|(_, weak)| weak.upgrade().is_some());
+                        if live.len() >= 8 { live.remove(0); }
+                        live.push((path.clone(), blob.downgrade()));
+                    }
+                }
                 if files.len() >= 8 { files.remove(0); }
                 files.push(SystemFile { path: path.clone(), mapping: blob.downgrade(), bytes: std::sync::Weak::new() });
             }
@@ -85,32 +101,17 @@ impl SourceCache {
 
     /// Recover immutable system bytes for a PDF face, preserving file identity.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    pub fn system_bytes(blob: &Blob<u8>) -> Option<Arc<alloc::vec::Vec<u8>>> {
+    pub fn system_bytes(blob: &Blob<u8>) -> Option<Arc<Blob<u8>>> {
         FILES.with_borrow_mut(|files| {
-            let file = files.iter_mut().find(|f| f.mapping.id() == blob.id())?;
+            let file = files.iter_mut().find(|file| file.mapping.id() == blob.id())?;
             let mapping = file.mapping.upgrade()?;
             if !std::ptr::eq(mapping.data(), blob.data()) { return None; }
-            if let Some(owned) = file.bytes.upgrade() {
-                return std::ptr::eq(owned.as_slice(), blob.data()).then_some(owned);
-            }
-            // A new worker can map the same system font at another address.
-            // Share immutable PDF bytes on this cold path only. Keep mapping
-            // identities thread-local and never pin a font after its last use.
-            type Bytes = alloc::vec::Vec<u8>;
-            static SHARED: Mutex<alloc::vec::Vec<std::sync::Weak<Bytes>>> =
-                Mutex::new(alloc::vec::Vec::new());
-            let mut shared = SHARED.lock().unwrap_or_else(|err| err.into_inner());
-            let owned = shared.iter().filter_map(std::sync::Weak::upgrade)
-                .find(|bytes| bytes.as_slice() == blob.data())
-                .unwrap_or_else(|| {
-                    let bytes = Arc::new(blob.data().to_vec());
-                    shared.retain(|entry| entry.strong_count() > 0);
-                    if shared.len() >= 8 { shared.remove(0); }
-                    shared.push(Arc::downgrade(&bytes));
-                    bytes
-                });
-            file.bytes = Arc::downgrade(&owned);
-            Some(owned)
+            if let Some(bytes) = file.bytes.upgrade() { return Some(bytes); }
+            // Keep the existing read-only mapping live for the face lifetime.
+            // On disk only system fonts qualify. Other fonts still get an owned copy.
+            let bytes = Arc::new(mapping);
+            file.bytes = Arc::downgrade(&bytes);
+            Some(bytes)
         })
     }
 

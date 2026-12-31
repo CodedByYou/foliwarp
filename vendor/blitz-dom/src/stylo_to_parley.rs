@@ -123,6 +123,12 @@ pub(crate) fn style(
 
     // The print reference shapes at hundredths of a CSS pixel.
     // Line heights above retain the computed CSS em.
+    // A relative em computed in f32 can land one float below the
+    // representable hundredth (e.g. 12px * .9). Recover only that boundary.
+    // A value already nearest to its hundredth, e.g. 9.9, must still truncate.
+    let scaled = font_size * 100.0;
+    let boundary = scaled.next_up().floor() / 100.0;
+    let font_size = if boundary == font_size.next_up() { boundary } else { font_size };
     let font_size = ((font_size * 100.0).floor() / 100.0).max(0.0);
     let letter_spacing = itext_styles
         .letter_spacing

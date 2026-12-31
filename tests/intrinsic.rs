@@ -1,3 +1,4 @@
+mod support;
 use foliwarp::{render, AssetBundle};
 
 // Solid 12 by 8 PNG. Include the next block to check normal flow too.
@@ -29,7 +30,7 @@ fn explicit_srgb_survives_a_companion_gamma_chunk() {
     let has_icc = |base64| {
         let markup = format!(r#"<img src="data:image/png;base64,{base64}">"#);
         let bytes = render(&markup, AssetBundle::new()).unwrap();
-        bytes.windows(b"/ICCBased".len()).any(|w| w == b"/ICCBased")
+        support::objects(&bytes).windows(b"/ICCBased".len()).any(|w| w == b"/ICCBased")
     };
     assert!(has_icc(tagged));
     assert!(!has_icc(gamma));

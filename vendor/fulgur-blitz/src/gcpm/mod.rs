@@ -463,8 +463,26 @@ pub struct GcpmContext {
     pub cleaned_css: String,
 }
 
+/// Generated content that shows the page number.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PageText {
+    pub parts: Vec<String>,
+    /// Byte offsets of the number in the joined parts. None unless decimal.
+    pub at: Option<Vec<usize>>,
+}
+
+impl PageText {
+    pub fn new<S: AsRef<str>>(parts: &[S], at: &[(usize, CounterStyle)]) -> Self {
+        let start = |i: usize| parts[..i].iter().map(|s| s.as_ref().len()).sum();
+        Self {
+            parts: parts.iter().map(|s| s.as_ref().to_owned()).collect(),
+            at: at.iter().map(|(i, style)| matches!(style, CounterStyle::Decimal).then(|| start(*i))).collect(),
+        }
+    }
+}
+
 impl GcpmContext {
-    pub(crate) fn running_counter_css(&self, page: usize, pages: usize, subtree: &str) -> String {
+    pub(crate) fn running_counter_css(&self, page: usize, pages: usize, subtree: &str, mut variables: Option<&mut String>, texts: &mut Vec<PageText>) -> String {
         let mut css = String::new();
         'rules: for rule in &self.content_counter_mappings {
             // Don't make an invariant running header page-specific because
@@ -481,6 +499,7 @@ impl GcpmContext {
             // Each generated counter and literal has its own intrinsic
             // contribution. Preserve the item boundaries for inline layout.
             let mut parts = Vec::with_capacity(rule.content.len());
+            let mut at = Vec::new();
             for item in &rule.content {
                 match item {
                     ContentItem::String(s) => parts.push(std::borrow::Cow::Borrowed(s.as_str())),
@@ -490,14 +509,21 @@ impl GcpmContext {
                             "pages" => pages,
                             _ => continue 'rules,
                         };
+                        if name == "page" {
+                            at.push((parts.len(), *style));
+                        }
                         parts.push(std::borrow::Cow::Owned(counter::format_counter(number as i32, *style)));
                     },
                     _ => continue 'rules,
                 }
             }
+            if !at.is_empty() {
+                texts.push(PageText::new(&parts, &at));
+            }
             if !parts.is_empty() {
                 crate::blitz_adapter::append_generated_content(
-                    &mut css, &rule.parsed, rule.pseudo, parts.iter().map(|s| s.as_ref()));
+                    &mut css, &rule.parsed, rule.pseudo, parts.iter().map(|s| s.as_ref()),
+                    variables.as_deref_mut());
             }
         }
         css

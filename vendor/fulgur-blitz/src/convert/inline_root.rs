@@ -1,6 +1,6 @@
 use super::*;
 use super::{list_marker, positioned, pseudo};
-use crate::paragraph::{InlineBoxItem, ParagraphRender};
+use crate::paragraph::{InlinePaint, InlineBoxItem, ParagraphRender};
 use crate::units::F32Units;
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ mod inline_box_css_sizes {
 /// Returns `true` when at least one entry was registered for this node.
 /// Returns `false` to fall through (when the node is not an inline root,
 /// or when an inline root has no text and no inline pseudo images).
-pub(super) fn try_convert(
+pub(crate) fn try_convert(
     doc: &BaseDocument,
     node_id: usize,
     ctx: &mut super::ConvertContext<'_>,
@@ -498,12 +498,76 @@ fn convert_inline_box_node(
 /// recursion completes we record `inline_box_subtree_skip` /
 /// `inline_box_subtree_descendants` so the v2 dispatcher knows to defer
 /// dispatch to the paragraph render path.
-pub(super) fn extract_paragraph(
+pub(crate) fn extract_paragraph(
     doc: &BaseDocument,
     node: &Node,
     ctx: &mut ConvertContext<'_>,
     depth: usize,
     out: &mut crate::drawables::Drawables,
+) -> Option<ParagraphRender> {
+    extract_into(doc, node, ctx, depth, out, Vec::new())
+}
+
+pub(crate) fn cell_middle(
+    node: &Node,
+    geometry: Option<&crate::pagination_layout::PaginationGeometry>,
+    text_height: f32,
+) -> f32 {
+    let raw = &node.unrounded_layout;
+    let snap = &node.final_layout;
+    let mut middle = 0.0;
+    if node
+        .element_data()
+        .is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th"))
+        && !geometry.is_some_and(|g| !g.is_repeat && g.fragments.len() > 1)
+        && node.primary_styles().is_some_and(|s| {
+            matches!(
+                s.clone_vertical_align(),
+                ::style::values::generics::box_::VerticalAlign::Keyword(
+                    ::style::values::generics::box_::VerticalAlignKeyword::Middle
+                )
+            )
+        })
+    {
+        let height = geometry
+            .and_then(|g| g.fragments.first())
+            .map(|f| f.height.to_f32())
+            .filter(|&h| h > snap.size.height)
+            .unwrap_or(raw.size.height);
+        let inner =
+            height - raw.padding.top - raw.padding.bottom - raw.border.top - raw.border.bottom;
+        middle = ((inner - text_height) * 0.5).max(0.0);
+    }
+    middle
+}
+
+// A single continued row has a page-local dy and no preceding line.
+// Keep the original order of operations when adding the fractional inset.
+pub(crate) fn cell_baseline(
+    node: &Node,
+    baseline: f32,
+    middle: f32,
+    mut dy: f32,
+    phase: f32,
+    y: f32,
+) -> crate::units::Pt {
+    let raw = &node.unrounded_layout;
+    let snap = &node.final_layout;
+    dy +=
+        (raw.padding.top * 64.).trunc() / 64. + raw.border.top - snap.padding.top - snap.border.top;
+    let shift = (dy + middle + phase + 0.5).floor();
+    (baseline + shift + (y.round() - y)).as_px().in_pt()
+}
+
+/// A streamed row has already been painted before the slot is reused.
+/// Recycle storage only, re-evaluating geometry and paint state on every use.
+pub(crate) fn extract_into(
+    doc: &BaseDocument,
+    node: &Node,
+    ctx: &mut ConvertContext<'_>,
+    depth: usize,
+    out: &mut crate::drawables::Drawables,
+    mut shaped_lines: Vec<ShapedLine>,
 ) -> Option<ParagraphRender> {
     let elem_data = node.element_data()?;
     let text_layout = elem_data.inline_layout_data.as_ref()?;
@@ -579,6 +643,11 @@ pub(super) fn extract_paragraph(
         }
         cursor = n.layout_parent.get().and_then(|id| doc.get_node(id));
     }
+    if needs_origin && !ctx.running_store.paged_js
+        && doc.root_element().unrounded_layout.size.width == (210.0_f32 * 96.0 / 25.4).round()
+    {
+        dx += out.print_origin_x;
+    }
     // A direct column child already has the physical page's snap.
     // Stitched ancestor offsets must not shift this baseline again.
     if continuation && node.unrounded_layout.location.y.fract() != 0.
@@ -617,29 +686,20 @@ pub(super) fn extract_paragraph(
     let local_origin = local_origin.map(|g| g.local_y);
     dx += unit(raw.padding.left) + raw.border.left - snap.padding.left - snap.border.left;
     dy += unit(raw.padding.top) + raw.border.top - snap.padding.top - snap.border.top;
-    let mut middle = 0.0;
-    if node.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th"))
-        && !ctx.pagination_geometry.get(&node.id).is_some_and(|g| !g.is_repeat && g.fragments.len() > 1)
-        && node.primary_styles().is_some_and(|s| matches!(s.clone_vertical_align(),
-            ::style::values::generics::box_::VerticalAlign::Keyword(
-                ::style::values::generics::box_::VerticalAlignKeyword::Middle)))
-    {
-        let height = ctx.pagination_geometry.get(&node.id)
-            .and_then(|g| g.fragments.first()).map(|f|f.height.to_f32())
-            .filter(|&h| h > snap.size.height).unwrap_or(raw.size.height);
-        let inner = height - raw.padding.top - raw.padding.bottom - raw.border.top - raw.border.bottom;
-        middle = ((inner - parley_layout.height()) * 0.5).max(0.0);
-    }
+    let middle = cell_middle(node, geometry, parley_layout.height());
     // Materialize the paragraph text as `Arc<str>` once so each `ShapedGlyphRun`
     // stores a cheap Arc bump instead of a full String clone. All runs of a
     // paragraph share the same buffer; Blitz owns the original `String` and
     // drops it with the DOM, so we can't borrow.
     let text: Arc<str> = Arc::from(text_layout.text.as_str());
 
-    let mut shaped_lines = Vec::with_capacity(parley_layout.len());
+    let mut recycled = shaped_lines.pop().map(|line| line.items);
+    shaped_lines.clear();
+    shaped_lines.reserve_exact(parley_layout.len());
     let mut accumulated_line_top = crate::units::Pt::ZERO;
 
-    let isolates = !rtl_sheet && !text.is_ascii() && text.contains(['\u{2066}', '\u{2067}', '\u{2068}']);
+    let ascii = text.is_ascii();
+    let isolates = !rtl_sheet && !ascii && text.contains(['\u{2066}', '\u{2067}', '\u{2068}']);
     let clamp = ctx.column_styles.get(&node.id).and_then(|s| s.line_paint);
     let text_ellipsis = !parley_layout.is_rtl() && !node.flags.has_sideways_text()
         && matches!(node.style.overflow.x, taffy::Overflow::Hidden | taffy::Overflow::Clip)
@@ -677,7 +737,13 @@ pub(super) fn extract_paragraph(
     for (index, line) in parley_layout.lines().enumerate() {
         if clamp.is_some_and(|(n, hidden)| hidden && index >= n) { break; }
         let metrics = line.metrics();
-        let mut items = Vec::with_capacity(line.len());
+        let mut items = recycled.take().unwrap_or_default();
+        let mut pool = match items.pop() {
+            Some(LineItem::Text(t)) => Some(t.glyphs),
+            _ => None,
+        };
+        items.clear();
+        items.reserve_exact(line.len());
         // In a rotated run the inline advance maps to physical Y.
         // Keep its snapped origin and apply fractional X across the baseline.
         let mut line_dx = if node.flags.has_sideways_text() { 0. } else { dx };
@@ -837,45 +903,66 @@ pub(super) fn extract_paragraph(
                     // Use Parley's actual style window. Traverse each cluster
                     // with its glyphs once, retaining the full ligature range.
                     let window = glyph_run.glyph_range();
-                    let annotated = run
-                        .visual_clusters()
-                        .flat_map(|cluster| {
-                            let mut r = cluster.text_range();
-                            if cluster.is_ligature_start() {
-                                // Parley attaches the glyph to the first visual
-                                // component. Map every logical byte for copy/search.
-                                let mut next = cluster.next_visual();
-                                while let Some(part) = next.filter(|c| c.is_ligature_continuation()) {
-                                    let bytes = part.text_range();
-                                    if bytes.start != r.end && bytes.end != r.start { break; }
-                                    r.start = r.start.min(bytes.start);
-                                    r.end = r.end.max(bytes.end);
-                                    next = part.next_visual();
+                    let mut glyphs = pool.take().unwrap_or_default();
+                    glyphs.clear();
+                    glyphs.reserve_exact(window.len());
+                    // The pool is also Krilla's input slice. Skip the visual
+                    // cluster iterator and temporary Parley glyphs for plain runs.
+                    if !(ascii && glyph_run.style().baseline_shift == 0.
+                        && run.visit_inline_glyphs(window.clone(), |id, advance, x, text_range| {
+                            glyphs.push(ShapedGlyph {
+                                id,
+                                x_advance: ShapedGlyph::normalize_by_font_size(advance, font_size_parley),
+                                x_offset: ShapedGlyph::normalize_by_font_size(x, font_size_parley),
+                                y_offset: 0.,
+                                text_range,
+                            });
+                        }))
+                    {
+                        glyphs.clear();
+                        let annotated = run
+                            .visual_clusters()
+                            .flat_map(|cluster| {
+                                let mut r = cluster.text_range();
+                                if cluster.is_ligature_start() {
+                                    // Parley attaches the glyph to the first visual
+                                    // component. Map every logical byte for copy/search.
+                                    let mut next = cluster.next_visual();
+                                    while let Some(part) = next.filter(|c| c.is_ligature_continuation()) {
+                                        let bytes = part.text_range();
+                                        if bytes.start != r.end && bytes.end != r.start { break; }
+                                        r.start = r.start.min(bytes.start);
+                                        r.end = r.end.max(bytes.end);
+                                        next = part.next_visual();
+                                    }
                                 }
-                            }
-                            cluster.glyphs().map(move |g| (r.clone(), g))
-                        })
-                        .skip(window.start).take(window.len());
+                                cluster.glyphs().map(move |g| (r.clone(), g))
+                            })
+                            .skip(window.start).take(window.len());
 
-                    let mut glyphs = Vec::with_capacity(window.len());
-                    for (text_range, g) in annotated {
-                        // Isolation markers convey direction to Parley only.
-                        // Avoid adding invisible controls to copied phone numbers.
-                        if g.advance == 0.0 && matches!(text.get(text_range.clone()),
-                            Some("\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}"))
-                        {
-                            continue;
+
+                        for (text_range, g) in annotated {
+                            // Isolation markers convey direction to Parley only.
+                            // Avoid adding invisible controls to copied phone numbers.
+                            if g.advance == 0.0 && matches!(text.get(text_range.clone()),
+                                Some("\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}"))
+                            {
+                                continue;
+                            }
+                            glyphs.push(ShapedGlyph {
+                                id: g.id,
+                                x_advance: ShapedGlyph::normalize_by_font_size(
+                                    g.advance,
+                                    font_size_parley,
+                                ),
+                                x_offset: ShapedGlyph::normalize_by_font_size(g.x, font_size_parley),
+                                y_offset: ShapedGlyph::normalize_by_font_size(
+                                    g.y - glyph_run.style().baseline_shift, font_size_parley,
+                                ),
+                                text_range,
+                            });
                         }
-                        glyphs.push(ShapedGlyph {
-                            id: g.id,
-                            x_advance: ShapedGlyph::normalize_by_font_size(
-                                g.advance,
-                                font_size_parley,
-                            ),
-                            x_offset: ShapedGlyph::normalize_by_font_size(g.x, font_size_parley),
-                            y_offset: ShapedGlyph::normalize_by_font_size(g.y, font_size_parley),
-                            text_range,
-                        });
+
                     }
 
                     // The generated sheet resets ::first-letter on direct
@@ -964,14 +1051,58 @@ pub(super) fn extract_paragraph(
                                 let bd = css.get_border();
                                 let l = bd.border_left_width.to_f32_px();
                                 let r = bd.border_right_width.to_f32_px();
-                                if (l>0. || r>0.) && (l==0. || css.clone_border_left_style()==::style::values::specified::BorderStyle::Solid)
+                                let bg = css.clone_background_color().resolve_to_absolute(&css.clone_color());
+                                let frame = l > 0. && r == l && bd.border_top_width.to_f32_px() == l
+                                    && bd.border_bottom_width.to_f32_px() == l
+                                    && bd.border_top_color == bd.border_left_color
+                                    && bd.border_right_color == bd.border_left_color
+                                    && bd.border_bottom_color == bd.border_left_color
+                                    && [css.clone_border_top_style(), css.clone_border_left_style(),
+                                        css.clone_border_right_style(), css.clone_border_bottom_style()]
+                                        .iter().all(|s| *s == ::style::values::specified::BorderStyle::Solid);
+                                if !bg.is_transparent() && ((l == 0. && r == 0.) || frame)
+                                    && font_size_parley > 0. && !run.is_rtl()
+                                    && !glyphs.iter().all(|g| text[g.text_range.clone()].trim().is_empty())
+                                    && css.clone_display().outside() == ::style::values::specified::box_::DisplayOutside::Inline && css.clone_display().inside() == ::style::values::specified::box_::DisplayInside::Flow
+                                    && let [leaf] = n.children.as_slice()
+                                    && doc.get_node(*leaf).is_some_and(|n| n.text_data().is_some())
+                                    && let Some(pt) = css.get_padding().padding_top.0.to_length()
+                                    && let Some(pb) = css.get_padding().padding_bottom.0.to_length()
+                                {
+                                    let pad = |x:f32| (x * 64.).floor() / 64.;
+                                    // Snap the inline box around the font metrics
+                                    // and padding. Keep the glyph origin relative
+                                    // to that box, including its fractional inset.
+                                    let inset = l + pad(pt.px()) + run.metrics().ascent.round();
+                                    let below = l + pad(pb.px()) + run.metrics().descent.round();
+                                    let prior = accumulated_line_top.to_f32() / 0.75;
+                                    let position = prior + dy + middle + phase;
+                                    let delta = position - (position + 0.5).floor();
+                                    let top = (delta - inset + 0.5).floor();
+                                    let height = (delta + below + 0.5).floor() - top;
+                                    let corner = css.clone_border_top_left_radius();
+                                    let radius = if corner == css.clone_border_top_right_radius()
+                                        && corner == css.clone_border_bottom_left_radius()
+                                        && corner == css.clone_border_bottom_right_radius()
+                                        && corner.0.width == corner.0.height {
+                                        corner.0.width.0.to_length().map_or(0., |x| pad(x.px()))
+                                    } else { 0. };
+                                    let width = glyph_run.advance();
+                                    decoration.paint = InlinePaint::Background {
+                                        top, height, radius, width, color: super::style::absolute_to_rgba(bg),
+                                        stroke: l, edge: if frame {super::style::absolute_to_rgba(
+                                            bd.border_left_color.resolve_to_absolute(&css.clone_color()))} else {[0;4]},
+                                    };
+                                    let offset = (top + inset) / font_size_parley;
+                                    for glyph in &mut glyphs { glyph.y_offset -= offset; }
+                                }
+                                if matches!(decoration.paint, InlinePaint::None) && (l>0. || r>0.) && (l==0. || css.clone_border_left_style()==::style::values::specified::BorderStyle::Solid)
                                     && (r==0. || css.clone_border_right_style()==::style::values::specified::BorderStyle::Solid)
                                     && bd.border_left_color.is_currentcolor() && bd.border_right_color.is_currentcolor() {
                                     let first = glyphs[0].x_offset*font_size_parley;
                                     let last = glyphs.last().unwrap();
                                     let trailing = (last.x_advance-last.x_offset)*font_size_parley;
-                                    decoration.sides = [if first>=l {l} else {0.}, if trailing>=r {r} else {0.},0.];
-                                    decoration.edge_color = color;
+                                    decoration.paint = InlinePaint::Edges([if first>=l {l} else {0.}, if trailing>=r {r} else {0.},0.], color);
                                 }
                             } else if node.children.len()>1 && glyphs.last().unwrap().text_range.end < text.len()
                                 && let [first,edge,..] = node.children.as_slice()
@@ -984,8 +1115,7 @@ pub(super) fn extract_paragraph(
                                 if w>0. && css.clone_border_left_style()==::style::values::specified::BorderStyle::Solid
                                     && bd.border_right_width.to_f32_px()==w && bd.border_top_width.to_f32_px()==w
                                     && bd.border_bottom_width.to_f32_px()==w {
-                                    decoration.sides = [w,w,w];
-                                    decoration.edge_color = super::style::absolute_to_rgba(bd.border_left_color.resolve_to_absolute(&css.clone_color()));
+                                    decoration.paint = InlinePaint::Edges([w,w,w], super::style::absolute_to_rgba(bd.border_left_color.resolve_to_absolute(&css.clone_color())));
                                 }
                             }
                         }
@@ -1047,12 +1177,12 @@ pub(super) fn extract_paragraph(
                         // the same-face LTR run it precedes. Preserve the
                         // font's own advance when the pens actually meet.
                         if cfg!(feature = "chrome-print") && !run.is_rtl() && link.is_none()
-                            && decoration.line.is_none() && decoration.sides == [0.; 3]
+                            && decoration.line.is_none() && matches!(decoration.paint, InlinePaint::None)
                             && !decoration.trim_space && !glyphs.is_empty()
                             && let Some(LineItem::Text(prev)) = items.last()
                             && let [space] = prev.glyphs.as_slice()
                             && prev.link.is_none() && prev.decoration.line.is_none()
-                            && prev.decoration.sides == [0.; 3] && !prev.decoration.trim_space
+                            && matches!(prev.decoration.paint, InlinePaint::None) && !prev.decoration.trim_space
                             && prev.color == color && prev.font_size == font_size
                             && prev.font_index == font_index && Arc::ptr_eq(&prev.font_data, &font_arc)
                             && Arc::ptr_eq(&prev.text, &run_text)
@@ -1082,12 +1212,12 @@ pub(super) fn extract_paragraph(
                         // A reverse-direction separator may begin another
                         // script run while still sharing the preceding pen.
                         if cfg!(feature = "chrome-print") && run.is_rtl() && link.is_none()
-                            && decoration.line.is_none() && decoration.sides == [0.;3]
+                            && decoration.line.is_none() && matches!(decoration.paint, InlinePaint::None)
                             && !decoration.trim_space && glyphs.first().is_some_and(|g|
                                 run_text.get(g.text_range.clone()) == Some(" "))
                             && let Some(LineItem::Text(prev)) = items.last_mut()
                             && prev.link.is_none() && prev.decoration.line.is_none()
-                            && prev.decoration.sides == [0.;3] && !prev.decoration.trim_space
+                            && matches!(prev.decoration.paint, InlinePaint::None) && !prev.decoration.trim_space
                             && prev.color == color && prev.font_size == font_size
                             && prev.font_index == font_index && Arc::ptr_eq(&prev.font_data, &font_arc)
                             && Arc::ptr_eq(&prev.text, &run_text)
@@ -1138,7 +1268,20 @@ pub(super) fn extract_paragraph(
                     // Mark before recursing so we can compute the inline-box
                     // descendant set for the v2 dispatcher's skip table.
                     let mark = out.draw_mark();
+                    let cell_atom = node.collapsed_borders.is_some() && positioned.baseline.is_some()
+                        && doc.get_node(node_id).is_some_and(|n| n.flags.is_inline_root()
+                            && n.style.display == taffy::Display::Block
+                            && !positioned::is_absolutely_positioned(n));
+                    let atom_origin = dy + middle + positioned.y;
+                    let atom_top = (atom_origin + 0.5).floor();
+                    if cell_atom {
+                        out.cell_y.insert(node_id, atom_origin - atom_top);
+                    }
                     let content = convert_inline_box_node(doc, node_id, ctx, depth, out);
+                    if cell_atom && let Some(entry) = out.block_styles.get_mut(&node_id)
+                        && let Some(size) = entry.layout_size.as_mut() {
+                        size.height = ((atom_origin + positioned.height + 0.5).floor() - atom_top).as_px().in_pt();
+                    }
                     // Record the descendants the paragraph render path
                     // owns under its offset transform. Filter against
                     // already-recorded skip entries so nested inline-boxes
@@ -1173,7 +1316,7 @@ pub(super) fn extract_paragraph(
                         .is_some_and(|entry| entry.style.empty_image_frame);
                     let local_image = placeholder || node.collapsed_borders.is_some()
                         && out.images.get(&node_id).is_some_and(|entry| entry.contain);
-                    let iy = if local_image { (dy + middle + 0.5).floor() } else { 0.0 };
+                    let iy = if cell_atom { atom_top - positioned.y } else if local_image { (dy + middle + 0.5).floor() } else { 0.0 };
                     let computed_y =
                         (positioned.y + iy).as_px().in_pt() - accumulated_line_top + baseline_shift;
                     let visible = doc
@@ -1233,6 +1376,15 @@ pub(super) fn extract_paragraph(
                         // while the next glyph retains its logical advance.
                         (positioned.x + 0.5).floor()
                     } else { positioned.x };
+                    let (x, computed_y) = if let Some(input) = doc.get_node(node_id)
+                        .filter(|n|n.element_data().is_some_and(|e| e.name.local.as_ref()=="input"))
+                    {
+                        use taffy::LayoutPartialTree;
+                        let margin = input.style.margin;
+                        let resolve = |m: taffy::LengthPercentageAuto| m.resolve_to_option(
+                            raw.size.width, |ptr,w| doc.resolve_calc_value(ptr,w)).unwrap_or_default();
+                        ((x + resolve(margin.left)).round(), computed_y + resolve(margin.top).as_px().in_pt())
+                    } else { (x, computed_y) };
                     items.push(LineItem::InlineBox(InlineBoxItem {
                         node_id: content,
                         width: positioned.width.as_px().in_pt(),

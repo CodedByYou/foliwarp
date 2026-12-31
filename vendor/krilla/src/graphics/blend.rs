@@ -23,6 +23,14 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
+    pub(crate) fn from_pdf(mode: pdf_writer::types::BlendMode) -> Option<Self> {
+        use BlendMode::*;
+        [
+            Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight,
+            Difference, Exclusion, Hue, Saturation, Color, Luminosity,
+        ].into_iter().find(|m| m.to_pdf() == mode)
+    }
+
     pub(crate) fn to_pdf(self) -> pdf_writer::types::BlendMode {
         match self {
             BlendMode::Normal => pdf_writer::types::BlendMode::Normal,

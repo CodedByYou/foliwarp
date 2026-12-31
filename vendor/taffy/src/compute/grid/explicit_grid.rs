@@ -283,7 +283,7 @@ pub(super) fn initialize_grid_tracks(
         }
     }
 
-    let grid_area_tracks = (counts.negative_implicit + counts.explicit) - current_track_index as u16;
+    let grid_area_tracks = (counts.negative_implicit + u32::from(counts.explicit)) - current_track_index as u32;
 
     // Create positive implicit tracks
     if auto_track_count == 0 {
@@ -302,7 +302,7 @@ pub(super) fn initialize_grid_tracks(
 /// Utility function for repeating logic of creating implicit tracks
 fn create_implicit_tracks(
     tracks: &mut Vec<GridTrack>,
-    count: u16,
+    count: u32,
     mut auto_tracks_iter: impl Iterator<Item = TrackSizingFunction>,
     gap: LengthPercentage,
 ) {

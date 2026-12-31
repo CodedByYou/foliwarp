@@ -6,6 +6,7 @@
 mod alignment;
 mod cluster;
 mod line;
+mod renumber;
 mod run;
 
 pub(crate) mod data;
@@ -63,10 +64,91 @@ pub enum Alignment {
     Justify,
 }
 
+/// An immutable, unmodified line held by a repeated-cell cache.
+/// Keep the large inline storage variant out of the hash table.
+pub struct FrozenLine<B: Brush>(alloc::sync::Arc<LayoutData<B>>);
+
 /// Text layout.
 #[derive(Clone)]
 pub struct Layout<B: Brush> {
-    pub(crate) data: LayoutData<B>,
+    pub(crate) data: Storage<B>,
+}
+
+// A repeated plain run owns only its paint style. Font references, shaped
+// clusters, and (for equal column widths) lines are immutable until edited.
+// Mutating a clone must install its own brush before any style-dependent work.
+#[derive(Clone)]
+pub(crate) enum Storage<B: Brush> {
+    Private(LayoutData<B>),
+    Shared(alloc::sync::Arc<LayoutData<B>>, Option<alloc::boxed::Box<Style<B>>>),
+}
+
+impl<B: Brush> Default for Storage<B> {
+    fn default() -> Self {
+        Self::Private(Default::default())
+    }
+}
+
+impl<B: Brush> core::ops::Deref for Storage<B> {
+    type Target = LayoutData<B>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Private(data) => data,
+            Self::Shared(data, _) => data,
+        }
+    }
+}
+
+impl<B: Brush> core::ops::DerefMut for Storage<B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let Self::Shared(data, paint) = self {
+            // The construction cache is dropped before line breaking. Move
+            // the glyph buffers out when this run has no other readers.
+            let mut local = match alloc::sync::Arc::get_mut(data) {
+                Some(owned) => core::mem::take(owned),
+                None => (**data).clone(),
+            };
+            if let Some(style) = paint.take() {
+                local.styles[0] = *style;
+            }
+            *self = Self::Private(local);
+        }
+        let Self::Private(local) = self else { unreachable!() };
+        local
+    }
+}
+
+impl<B: Brush> Layout<B> {
+    /// Freeze only a cache entry. Normal shaping and line breaking require
+    /// no atomic operations, even in a document with many unique strings.
+    pub fn share_plain(&mut self) {
+        if let Storage::Private(data) = &mut self.data {
+            debug_assert_eq!(data.styles.len(), 1);
+            self.data = Storage::Shared(alloc::sync::Arc::new(core::mem::take(data)), None);
+        }
+    }
+
+    pub fn freeze_line(&mut self) -> Option<FrozenLine<B>> {
+        self.share_plain();
+        let Storage::Shared(data, None) = &self.data else { return None };
+        Some(FrozenLine(data.clone()))
+    }
+
+    pub fn set_frozen_line(&mut self, line: &FrozenLine<B>) {
+        self.data = Storage::Shared(line.0.clone(), None);
+    }
+
+    /// A key for the lifetime of a retained clone of this exact plain shape.
+    pub fn shared_plain_key(&self) -> Option<usize> {
+        let Storage::Shared(data, Some(_)) = &self.data else { return None };
+        Some(alloc::sync::Arc::as_ptr(data) as usize)
+    }
+
+    pub fn replace_plain_line(&mut self, line: &Self) {
+        let Storage::Shared(data, Some(_)) = &mut self.data else { unreachable!() };
+        let Storage::Shared(line, _) = &line.data else { unreachable!() };
+        data.clone_from(line);
+    }
 }
 
 pub(crate) fn print_ascent(metrics: &skrifa::metrics::Metrics, mac_web_ascent: bool) -> f32 {
@@ -118,9 +200,13 @@ impl<B: Brush> Layout<B> {
     /// A single explicitly sized text style can select several physical faces.
     /// Rebind paint ownership on a private copy of a single-style run.
     pub fn set_plain_brush(&mut self, brush: B) {
-        let [style] = self.data.styles.as_mut_slice() else { unreachable!() };
+        let [style] = self.styles() else { unreachable!() };
         debug_assert!(style.underline.is_none() && style.strikethrough.is_none());
-        style.brush = brush;
+        let paint = alloc::boxed::Box::new(Style { brush, ..style.clone() });
+        match &mut self.data {
+            Storage::Shared(_, slot) => *slot = Some(paint),
+            Storage::Private(data) => data.styles[0] = *paint,
+        }
     }
 
     /// A mixed direction line contributes a separate width for each
@@ -163,7 +249,15 @@ impl<B: Brush> Layout<B> {
         self.data.css_line_formation = true;
     }
 
-    /// Experimental CSS baseline strut, in scaled layout pixels.
+    /// Assign scaled, downward-positive shifts to inline styles before breaking lines.
+    pub fn set_baseline_shifts(&mut self, mut shift: impl FnMut(&B) -> f32) {
+        for style in &mut self.data.styles {
+            style.baseline_shift = shift(&style.brush);
+        }
+        self.data.shifted_spans = true;
+    }
+
+    /// Set the minimum ascent and descent of the containing block.
     pub fn set_baseline_strut(&mut self, above: f32, below: f32) {
         self.data.baseline_strut = Some((above, below));
     }
@@ -185,7 +279,10 @@ impl<B: Brush> Layout<B> {
 
     /// Returns the style collection for the layout.
     pub fn styles(&self) -> &[Style<B>] {
-        &self.data.styles
+        match &self.data {
+            Storage::Shared(_, Some(style)) => core::slice::from_ref(style),
+            _ => &self.data.styles,
+        }
     }
 
     /// Returns the width of the layout.
@@ -293,15 +390,15 @@ impl<B: Brush> Layout<B> {
     /// Attach the inline padding of simple, unidirectional spans to
     /// their first and last ink clusters. No synthetic character enters
     /// the text buffer, and trailing collapsible spaces still hang.
-    pub fn apply_inline_edges(&mut self, hang_end: bool, mut edges: impl FnMut(&B) -> (f32, f32)) {
-        let d = &mut self.data;
+    pub fn apply_inline_edges(&mut self, hang_end: bool, mut edges: impl FnMut(&B) -> (f32, f32, bool)) {
+        let d = &mut *self.data;
         if d.runs.iter().any(|r| r.bidi_level % 2 != 0) { return; }
         let mut start = 0;
         while start < d.clusters.len() {
             let style = d.clusters[start].style_index;
             let mut end = start + 1;
             while end < d.clusters.len() && d.clusters[end].style_index == style { end += 1; }
-            let (left, right) = edges(&d.styles[style as usize].brush);
+            let (left, right, owns_space) = edges(&d.styles[style as usize].brush);
             if left > 0. || right > 0. {
                 let mut last = end;
                 while last > start && d.clusters[last-1].info.whitespace().is_space_or_nbsp() {
@@ -311,7 +408,7 @@ impl<B: Brush> Layout<B> {
                     // For line fit an intervening collapsible space can
                     // hang together with its close edge. A paragraph-final
                     // edge and intrinsic contributions belong to the ink.
-                    let tail = if hang_end && last < d.clusters.len()
+                    let tail = if hang_end && owns_space && last < d.clusters.len()
                         && d.clusters[last].info.whitespace().is_space_or_nbsp()
                     { last } else { last-1 };
                     let (open, close) = if d.base_level & 1 == 1 {
@@ -348,7 +445,7 @@ impl<B: Brush> Layout<B> {
 
     /// Resolve contiguous generated text as separate CSS inline items.
     pub fn snap_generated_advances(&mut self, ends: &[usize], scale: f32) {
-        let d = &mut self.data;
+        let d = &mut *self.data;
         let [run] = d.runs.as_mut_slice() else {return;};
         if run.bidi_level != 0 || !d.inline_boxes.is_empty() || scale <= 0. {return;}
         // Preserve a paint boundary even if the preceding item's advance
@@ -387,7 +484,7 @@ impl<B: Brush> Layout<B> {
     /// Charge an intervening empty inline to the preceding cluster.
     /// It owns no glyph and introduces no independent break opportunity.
     pub fn advance_before(&mut self, byte: usize, width: f32) {
-        let d = &mut self.data;
+        let d = &mut *self.data;
         if byte == 0 || width <= 0. || d.runs.iter().any(|r| r.bidi_level != 0) { return; }
         let i = d.runs.partition_point(|r| r.text_range.end < byte);
         let Some(run) = d.runs.get_mut(i) else { return };
@@ -409,6 +506,25 @@ impl<B: Brush> Layout<B> {
         }
         c.advance += width;
         run.advance += width;
+    }
+
+    /// Commit a single line at its final width, or restore an untouched
+    /// paragraph for the general breaker. No aligned lines may be replaced.
+    pub fn try_break_single_line(&mut self, width: f32) -> bool {
+        if !self.data.lines.is_empty() || !self.data.line_items.is_empty()
+            || self.data.is_aligned_justified || !self.inline_boxes().is_empty()
+        {
+            return false;
+        }
+        let extents = (self.data.width, self.data.full_width, self.data.height);
+        self.break_all_lines(Some(width));
+        if self.len() == 1 {
+            return true;
+        }
+        self.data.lines.clear();
+        self.data.line_items.clear();
+        (self.data.width, self.data.full_width, self.data.height) = extents;
+        false
     }
 
     /// Return height and a requested baseline without replacing the final layout.
@@ -498,7 +614,7 @@ impl<B: Brush> Layout<B> {
         if self.is_rtl() || self.data.lines.len() < 2 || self.data.styles.len() != 1 {
             return;
         }
-        let d = &mut self.data;
+        let d = &mut *self.data;
         for line in &mut d.lines {
             if line.break_reason != BreakReason::Regular || line.metrics.trailing_whitespace <= 0.0 {
                 continue;
@@ -697,6 +813,8 @@ pub struct Style<B: Brush> {
     pub strikethrough: Option<Decoration<B>>,
     /// Partially resolved line height, either in in layout units or dependent on metrics
     pub(crate) line_height: LayoutLineHeight,
+    /// Distance below the containing line baseline in layout coordinates.
+    pub baseline_shift: f32,
     /// Per-cluster overflow-wrap setting
     pub(crate) overflow_wrap: OverflowWrap,
 }

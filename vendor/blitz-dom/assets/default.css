@@ -54,18 +54,21 @@ input {
     display: inline-block;
 }
 
-input[type="checkbox"] {
-    width: 14px;
-    height: 14px;
-    margin: 3px 3px 3px 4px;
+/* Single-line, non-list controls use the small control font. Author
+   font and sizing rules still take precedence over these defaults. */
+select:where(:not([multiple]):is(:not([size]), [size="1"], [size="0"])) {
+    display: inline-block;
+    font: 10pt Arial, sans-serif;
+    line-height: normal;
+    box-sizing: border-box;
+    padding: 1px 17px 1px 4px;
+    border: 1px solid #767676;
+    background: white;
+    white-space: pre;
 }
 
-input[type="radio"] {
-    width: 14px;
-    height: 14px;
-    border-radius: 14px;
-    border: none;
-    margin: 3px 3px 3px 4px;
+select:where(:not([multiple]):is(:not([size]), [size="1"], [size="0"])) > option {
+    display: block;
 }
 
 input,
@@ -73,6 +76,44 @@ textarea {
     border: 1px solid #999;
     padding: 2px;
     background-color: white;
+}
+
+input:where(:not([type]),[type="text"],[type="password"],[type="email"],[type="search"],[type="tel"],[type="url"]) {
+    font: 10pt Arial, sans-serif;
+    box-sizing: border-box;
+    padding: 1px 2px;
+    border: 2px inset #767676;
+    white-space: pre;
+    overflow: hidden;
+}
+textarea {
+    font: 10pt monospace;
+    white-space: pre-wrap;
+    overflow: hidden;
+}
+button {
+    font: 10pt Arial, sans-serif;
+}
+input[type="checkbox"],
+input[type="radio"] {
+    box-sizing: border-box;
+    width: 13px;
+    height: 13px;
+    padding: 0;
+    border: 1px solid #767676;
+    border-radius: 2px;
+    margin: 3px 3px 3px 4px;
+}
+
+input[type="checkbox"][checked],
+input[type="radio"][checked] {
+    border-color: #0075ff;
+    background-color: #0075ff;
+}
+
+input[type="radio"] {
+    border-radius: 50%;
+    margin: 3px 3px 0 5px;
 }
 
 input:focus,
@@ -404,6 +445,7 @@ table:-moz-table-border-nonzero>th {
     border-style: inset;
 }
 
+/* table attributes only, see plain_tables_css */
 /* collapse only if rules are really specified */
 table[rules]:not([rules="none"], [rules=""]) {
     border-collapse: collapse;
@@ -476,6 +518,7 @@ table[rules][rules="groups"]>tbody {
     border-block-start-style: solid;
     border-block-end-style: solid;
 }
+/* end of table attributes */
 
 
 /* caption inherits from table not table-outer */
@@ -558,6 +601,7 @@ th {
     display: none !important;
 }
 
+/* table attributes only, see plain_tables_css */
 table[bordercolor]>tbody,
 table[bordercolor]>thead,
 table[bordercolor]>tfoot,
@@ -571,6 +615,7 @@ table[bordercolor]>tr>th,
 table[bordercolor]>*>tr>th {
     border-color: inherit;
 }
+/* end of table attributes */
 
 /* inlines */
 

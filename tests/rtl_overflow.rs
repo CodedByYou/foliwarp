@@ -1,3 +1,4 @@
+mod support;
 use foliwarp::{AssetBundle, render};
 
 #[test]
@@ -19,7 +20,7 @@ fn rtl_overflow_preserves_the_aligned_glyph_origin() {
         render(&html, fonts.clone()).unwrap()
     };
     let expected = print(9.0);
-    assert!(expected.windows(9).any(|p| p == b"/FontFile"));
+    assert!(support::objects(&expected).windows(9).any(|p| p == b"/FontFile"));
     for width in [7.75, 7.8125, 7.84375, 7.859375, 8.0] {
         assert!(print(width) == expected, "shifted at width {width}");
     }

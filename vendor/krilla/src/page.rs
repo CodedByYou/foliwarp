@@ -14,12 +14,88 @@ use crate::error::KrillaResult;
 use crate::geom::{Rect, Size, Transform};
 use crate::interactive::annotation::Annotation;
 use crate::interchange::tagging::{Identifier, PageTagIdentifier};
+use crate::replay::Sheet;
 use crate::resource::ResourceDictionary;
 use crate::serialize::{PageInfo, SerializeContext};
 use crate::stream::{FilterStreamBuilder, Stream};
 use crate::surface::Surface;
 use crate::tagging::AnnotationIdentifier;
 use crate::util::Deferred;
+use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}, mpsc};
+
+// Rendezvous, not a queue. Only one detached page may be in flight, even
+// when the producer outruns compression. References and resources remain
+// on the rendering thread and the writer consumes chunks in page order.
+type Job = Box<dyn FnOnce() + Send>;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct Compressor {
+    sender: Option<mpsc::SyncSender<Job>>,
+    // Return one finished scratch allocation to the producer, never a
+    // serialized page or document data shared with another renderer.
+    recycle: mpsc::SyncSender<Vec<u8>>,
+    spare: mpsc::Receiver<Vec<u8>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    // Recycle one bounded stream builder within this document only.
+    returned: Option<Chunk>,
+}
+impl Compressor {
+    pub(crate) fn start() -> Option<Self> {
+        if cfg!(feature = "rayon") || cfg!(target_arch = "wasm32") {
+            return None;
+        }
+        let limit = std::thread::available_parallelism().ok()?.get() / 2;
+        ACTIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then_some(n + 1)
+        }).ok()?;
+        let (sender, receiver) = mpsc::sync_channel::<Job>(0);
+        let (recycle, spare) = mpsc::sync_channel(1);
+        let mut lane = Self { sender: Some(sender), worker: None, returned: None, recycle, spare };
+        lane.worker = Some(std::thread::Builder::new().name("pdf-page".into()).spawn(move || {
+            while let Ok(job) = receiver.recv() {
+                job();
+            }
+        }).ok()?);
+        Some(lane)
+    }
+}
+impl Drop for Compressor {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) enum PageStream {
+    Inline(Deferred<Chunk>),
+    Pending(Arc<OnceLock<Option<Chunk>>>),
+}
+impl PageStream {
+    fn new(lane: Option<&Compressor>, build: impl FnOnce() -> Chunk + Send + Sync + 'static) -> Self {
+        let Some(sender) = lane.and_then(|c| c.sender.as_ref()) else {
+            return Self::Inline(Deferred::new(build));
+        };
+        let result = Arc::new(OnceLock::new());
+        let output = result.clone();
+        let job = Box::new(move || {
+            // Always wake the caller, including on compression failure.
+            let _ = output.set(std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok());
+        });
+        if let Err(e) = sender.send(job) {
+            (e.0)();
+        }
+        Self::Pending(result)
+    }
+
+    pub(crate) fn wait(&self) -> &Chunk {
+        match self {
+            Self::Inline(chunk) => chunk.wait(),
+            Self::Pending(chunk) => chunk.wait().as_ref().expect("page compression failed"),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 /// The settings of a page.
@@ -236,11 +312,13 @@ impl<'a> Page<'a> {
     /// Get the surface of the page to draw on. Calling this multiple times
     /// on the same page will reset any previous drawings.
     pub fn surface(&mut self) -> Surface<'_> {
-        let root_builder = ContentBuilder::new(
+        let mut root_builder = ContentBuilder::new_page(
             self.root_transform(),
             self.page_settings.media_box.is_none(),
+            self.sc.compressor.as_ref().and_then(|c| c.spare.try_recv().ok()),
         );
 
+        root_builder.sheet_width = self.page_settings.surface_size().width();
         let finish_fn = Box::new(|stream, num_mcids| {
             self.page_stream = stream;
             self.num_mcids = num_mcids;
@@ -316,8 +394,9 @@ impl NumberingStyle {
 
 pub(crate) struct InternalPage {
     pub stream_ref: Ref,
+    following_streams: Vec<Ref>,
     pub stream_resources: ResourceDictionary,
-    pub stream_chunk: Deferred<Chunk>,
+    pub stream_chunk: PageStream,
     pub page_settings: PageSettings,
     pub page_index: usize,
     pub struct_parent: Option<i32>,
@@ -338,26 +417,112 @@ impl InternalPage {
             sc.register_validation_error(validation_error)
         }
 
+        if let Some(recorded) = &mut sc.recorded {
+            let size = page_settings.surface_size();
+            let sheet = Sheet::new(std::mem::take(&mut stream.content), &stream.resource_dictionary);
+            recorded.pages.push(crate::replay::Page { width: size.width(), height: size.height(), sheet });
+            (stream.prefix_len, stream.margin_offsets, stream.counter_cuts) = (0, Vec::new(), Vec::new());
+        }
         let stream_ref = sc.new_ref();
-        let serialize_settings = sc.serialize_settings().clone();
+        let margin = sc.margin_plan(&stream.content, &stream.margin_offsets, &stream.counter_cuts);
+        let (body_end, mut following_streams, mut pending) = match margin {
+            Some(plan) => (plan.start, plan.refs, plan.pending),
+            None => (stream.content.len(), Vec::new(), Vec::new()),
+        };
+        let serialize_settings = sc.serialize_settings();
         let stream_resources = std::mem::take(&mut stream.resource_dictionary);
 
-        let stream_chunk = Deferred::new(move || {
-            let mut chunk = Chunk::new();
-            let page_stream =
-                FilterStreamBuilder::new_from_content_stream(&stream.content, &serialize_settings)
-                    .finish(&serialize_settings.clone());
+        // Only share byte-identical commands at a recorded operator boundary.
+        // Each page supplies its own resource dictionary, including row forms.
+        let stitched = sc.row_forms.as_ref().is_some_and(|rows| rows.stitched);
+        let repeated = stream_resources.has_rows() || stitched;
+        let prefix = (repeated && stream.prefix_len > 0 && stream.prefix_len < body_end)
+            .then(|| sc.row_prefix(&stream.content[..stream.prefix_len]))
+            .flatten();
+        let (first, body_start) = if let Some((id, fresh)) = prefix {
+            if fresh {
+                pending.push((id, 0..stream.prefix_len));
+            }
+            following_streams.insert(0, stream_ref);
+            (id, stream.prefix_len)
+        } else {
+            (stream_ref, 0)
+        };
 
-            let mut stream = chunk.stream(stream_ref, page_stream.encoded_data());
-            page_stream.write_filters(stream.deref_mut());
+        // Short pages can usually refer back to every preceding cell
+        // inside DEFLATE's 32 KiB window. Wait for a continuation body
+        // larger than that window before spending bytes on text forms.
+        // Exclude the first sheet, which may have a large introduction.
+        if stitched && page_index != 0 && body_end - body_start > 32 * 1024 {
+            if let Some(rows) = sc.row_forms.as_mut() {
+                rows.large_row_stream = true;
+            }
+        }
+        let recycle = sc.compressor.as_ref().map(|c| c.recycle.clone());
+        // New row forms travel with the first page that references them.
+        // Assignment of names and references stays on the layout thread.
+        let forms = sc.row_forms.as_mut()
+            .map(|cache| std::mem::take(&mut cache.pending))
+            .unwrap_or_default();
+        let returned = sc.compressor.as_mut().and_then(|c| c.returned.take());
+        let stream_chunk = PageStream::new(sc.compressor.as_ref(), move || {
+            let mut storage = stream.content;
+            let body = &storage[body_start..body_end];
+            let page_stream = if repeated && serialize_settings.compress_content_streams && body.len() >= 16384 {
+                FilterStreamBuilder::new_for_repeated_page(body, stitched)
+            } else {
+                FilterStreamBuilder::new_from_content_stream(body, &serialize_settings)
+            }.finish(&serialize_settings);
 
-            stream.finish();
+            // Include every stream in the reservation. Appending the tail
+            // to a body-sized Vec would double its capacity on every page.
+            let mut extra = 0;
+            let margins: smallvec::SmallVec<[_; 2]> = pending.into_iter().map(|(id, range)| {
+                // The bounded transform and clip prefix is shared once per
+                // document. Avoid a separate zlib allocation on the page
+                // worker for a stream about the size of its filter overhead.
+                let stream = if body_start != 0 && range.start == 0 && range.end == body_start {
+                    FilterStreamBuilder::new_from_uncompressed(&storage[range])
+                } else {
+                    FilterStreamBuilder::new_for_margin_part(&storage[range], &serialize_settings)
+                }.finish(&serialize_settings);
+                extra += stream.encoded_data().len() + 112;
+                (id, stream)
+            }).collect();
+            let need = page_stream.encoded_data().len() + 112 + extra + forms.len() * 348;
+            let mut chunk = match returned {
+                Some(mut previous) => {
+                    previous.reset(need);
+                    previous
+                }
+                None => Chunk::with_capacity(need),
+            };
+            let mut write = |id, stream: &crate::stream::FilterStream<'_>| {
+                let mut obj = chunk.stream(id, stream.encoded_data());
+                stream.write_filters(obj.deref_mut());
+            };
+            write(stream_ref, &page_stream);
+            drop(page_stream);
+            for (id, stream) in margins {
+                write(id, &stream);
+            }
+            for form in forms {
+                form.write(&mut chunk);
+            }
+            if let Some(tx) = recycle {
+                // Never stall the worker or retain an outsized image-heavy page.
+                if storage.capacity() <= 512 * 1024 {
+                    storage.clear();
+                    let _ = tx.try_send(storage);
+                }
+            }
             chunk
         });
 
         Self {
             stream_resources,
-            stream_ref,
+            stream_ref: first,
+            following_streams,
             stream_chunk,
             struct_parent,
             bbox: stream.bbox,
@@ -371,7 +536,7 @@ impl InternalPage {
         self,
         sc: &mut SerializeContext,
         root_ref: Ref,
-    ) -> KrillaResult<Deferred<Chunk>> {
+    ) -> KrillaResult<PageChunks> {
         let mut chunk = Chunk::new();
 
         let mut annotation_refs = vec![];
@@ -390,9 +555,28 @@ impl InternalPage {
             }
         }
 
+        Ok(self.write_dictionary(sc, root_ref, chunk, annotation_refs))
+    }
+
+    pub(crate) fn serialize_plain(self, sc: &mut SerializeContext, root_ref: Ref) -> PageChunks {
+        debug_assert!(self.annotations.is_empty());
+        self.write_dictionary(sc, root_ref, Chunk::with_capacity(256), Vec::new())
+    }
+
+    fn write_dictionary(
+        self,
+        sc: &mut SerializeContext,
+        root_ref: Ref,
+        mut chunk: Chunk,
+        annotation_refs: Vec<(Ref, OnceCell<Ref>)>,
+    ) -> PageChunks {
         let mut page = chunk.page(root_ref);
-        self.stream_resources
-            .to_pdf_resources(&mut page, sc.serialize_settings().pdf_version());
+        if let Some(id) = sc.row_resources(&self.stream_resources) {
+            page.pair(pdf_writer::Name(b"Resources"), id);
+        } else {
+            self.stream_resources
+                .to_pdf_resources(&mut page, sc.serialize_settings().pdf_version());
+        }
 
         let transform_rect = |rect: Rect| {
             rect.transform(page_root_transform(
@@ -449,7 +633,11 @@ impl InternalPage {
         }
 
         page.parent(sc.page_tree_ref());
-        page.contents(self.stream_ref);
+        if self.following_streams.is_empty() {
+            page.contents(self.stream_ref);
+        } else {
+            page.contents_array(std::iter::once(self.stream_ref).chain(self.following_streams));
+        }
 
         if !annotation_refs.is_empty() {
             page.annotations(annotation_refs.iter().map(|(r, _)| *r));
@@ -463,10 +651,39 @@ impl InternalPage {
 
         page.finish();
 
-        Ok(Deferred::new(move || {
-            chunk.extend(self.stream_chunk.wait());
-            chunk
-        }))
+        PageChunks { dictionary: chunk, stream: Some(self.stream_chunk) }
+    }
+}
+
+// A packed page owns the original dictionary and stream bytes in order.
+// The separate form also handles late annotations, inline compression
+// and the last outstanding job at document finalization.
+pub(crate) struct PageChunks {
+    pub dictionary: Chunk,
+    pub stream: Option<PageStream>,
+}
+
+impl PageChunks {
+    pub(crate) fn pack(&mut self, lane: &mut Compressor) {
+        let Some(PageStream::Pending(output)) = &self.stream else {
+            return;
+        };
+        // Never block here. A pending or failed job still goes through
+        // PageStream::wait so errors follow the ordinary finalization path.
+        let Some(Some(encoded)) = output.get() else {
+            return;
+        };
+        // A large image stream should never be copied just for recycling.
+        if encoded.len() > 128 * 1024 {
+            return;
+        }
+        let mut packed = Chunk::with_capacity(self.dictionary.len() + encoded.len());
+        packed.extend(&self.dictionary);
+        packed.extend(encoded);
+        self.dictionary = packed;
+        if let Some(PageStream::Pending(slot)) = self.stream.take() {
+            lane.returned = Arc::into_inner(slot).and_then(OnceLock::into_inner).flatten();
+        }
     }
 }
 

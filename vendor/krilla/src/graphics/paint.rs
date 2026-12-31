@@ -184,6 +184,7 @@ impl Paint {
     pub(crate) fn as_rgb(&self) -> Option<rgb::Color> {
         match &self.0 {
             InnerPaint::Color(c) => match c {
+                Color::InterpolatedRgb(_) => c.to_regular().as_rgb(),
                 Color::Regular(c) => c.as_rgb(),
                 Color::Special(SpecialColor::Separation(c)) => c.space.fallback.as_rgb(),
             },

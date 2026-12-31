@@ -264,28 +264,99 @@ pub(crate) fn run_pass_with_ids(
     tree.take_geometry()
 }
 
+// A table can exceed the measure of its track. A continued row may
+// occupy the last column even if the preliminary balance put it earlier.
+fn column_table_width(doc: &BaseDocument, id: usize, depth: usize) -> f32 {
+    if depth >= crate::MAX_DOM_DEPTH {
+        return 0.;
+    }
+    let Some(c) = doc.get_node(id) else {
+        return 0.;
+    };
+    if c.flags.is_table_root() {
+        return c
+            .layout_children
+            .borrow()
+            .as_deref()
+            .unwrap_or(&c.children)
+            .iter()
+            .filter_map(|&i| doc.get_node(i))
+            // A cell ends at the centre of a collapsed outer border.
+            .map(|n| n.unrounded_layout.location.x + n.unrounded_layout.size.width
+                + n.collapsed_borders.as_ref().map_or(0., |b| b[1].0 * 0.5))
+            .fold(c.unrounded_layout.size.width, f32::max);
+    }
+    if c.flags.is_inline_root()
+        || c.style.overflow.x != taffy::Overflow::Visible
+        || c.style.position == taffy::Position::Absolute
+        || c.style.display == taffy::Display::None
+    {
+        return 0.;
+    }
+    c.layout_children
+        .borrow()
+        .as_deref()
+        .unwrap_or(&c.children)
+        .iter()
+        .map(|&key| column_table_width(doc, key, depth + 1))
+        .fold(0_f32, f32::max)
+}
+
 /// Include additional horizontal tracks in the physical print overflow.
 /// Negative (RTL) overflow and tracks clipped by a scrollport don't grow
 /// the right edge of a horizontal sheet.
-pub(crate) fn column_right(doc: &BaseDocument, groups: &MulticolGeometryTable) -> f32 {
+pub(crate) fn column_right(
+    doc: &BaseDocument,
+    groups: &MulticolGeometryTable,
+    page_height: f32,
+) -> f32 {
     let mut right = 0.0_f32;
     for (&id, columns) in groups {
-        let Some(node) = doc.get_node(id) else { continue };
-        if node.primary_styles().is_some_and(|s|
-            s.clone_direction() == style::computed_values::direction::T::Rtl) { continue; }
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if node
+            .primary_styles()
+            .is_some_and(|s| s.clone_direction() == style::computed_values::direction::T::Rtl)
+        {
+            continue;
+        }
         let mut edge = 0.0_f32;
+        let table_width = if node.unrounded_layout.size.height > page_height {
+            column_table_width(doc, id, 0)
+        } else {
+            0.
+        };
         for g in &columns.groups {
-            let filled = g.col_heights.iter().rposition(|h| h.to_f32() > 0.).map_or(0, |i| i+1);
+            if table_width > g.col_w.to_f32() && g.n > 1 {
+                // Diffuse fractional space over the full stride before snapping.
+                let offset = (g.col_w.to_f32() + g.gap.to_f32()) * (g.n - 1) as f32;
+                edge = edge.max(g.x_offset.to_f32() + (offset * 64.).round() / 64. + table_width);
+            }
+            let filled = g
+                .col_heights
+                .iter()
+                .rposition(|h| h.to_f32() > 0.)
+                .map_or(0, |i| i + 1);
             if filled > 0 {
-                edge = edge.max(g.x_offset.to_f32() + (g.col_w.to_f32()+g.gap.to_f32())
-                    * filled as f32 - g.gap.to_f32());
+                edge = edge.max(
+                    g.x_offset.to_f32() + (g.col_w.to_f32() + g.gap.to_f32()) * filled as f32
+                        - g.gap.to_f32(),
+                );
             }
         }
-        if edge <= node.unrounded_layout.size.width { continue; }
+        if edge <= node.unrounded_layout.size.width {
+            continue;
+        }
         let mut current = Some(node);
         for _ in 0..crate::MAX_DOM_DEPTH {
-            let Some(n) = current else { right = right.max(edge); break };
-            if n.style.overflow.x != taffy::Overflow::Visible { break; }
+            let Some(n) = current else {
+                right = right.max(edge);
+                break;
+            };
+            if n.style.overflow.x != taffy::Overflow::Visible {
+                break;
+            }
             edge += n.unrounded_layout.location.x;
             current = n.layout_parent.get().and_then(|id| doc.get_node(id));
         }
@@ -463,6 +534,16 @@ impl CacheTree for FulgurLayoutTree<'_> {
             run_mode,
             layout_output,
         );
+    }
+
+    #[inline]
+    fn cache_lookup(&self, node_id: NodeId, inputs: &taffy::tree::LayoutInput) -> taffy::CacheLookup {
+        self.doc.cache_lookup(node_id, inputs)
+    }
+
+    #[inline]
+    fn cache_store_request(&mut self, node_id: NodeId, inputs: &taffy::tree::LayoutInput, output: taffy::LayoutOutput) {
+        self.doc.cache_store_request(node_id, inputs, output)
     }
 
     fn cache_clear(&mut self, node_id: NodeId) {
@@ -716,8 +797,22 @@ pub fn compute_multicol_layout(
         .and_then(|p| p.fill)
         .unwrap_or_default();
 
-    let fixed = tree.doc.get_node(usize::from(node_id)).is_some_and(|node|
-        node.style.size.height.tag() == taffy::CompactLength::LENGTH_TAG);
+    // The outer pass already resolved the column box against its parent.
+    // A definite percentage or calc() must not be resolved again against
+    // that smaller box, or its content height will also shrink the sheet.
+    let fixed = tree.doc.get_node(usize::from(node_id)).is_some_and(|node| {
+        let mut cursor = node;
+        loop {
+            let height = cursor.style.size.height;
+            if height.tag() == taffy::CompactLength::LENGTH_TAG { return true; }
+            if height.tag() != taffy::CompactLength::PERCENT_TAG && !height.into_raw().is_calc() {
+                return false;
+            }
+            let Some(parent) = cursor.layout_parent.get().and_then(|p| tree.doc.get_node(p))
+                else { return false };
+            cursor = parent;
+        }
+    });
     // 4b. Case A — self-inline-root container.
     //
     //     When the multicol container itself is `is_inline_root()` (its
@@ -1763,7 +1858,9 @@ fn balanced_tail(
                 }
             }
             if let Some(line) = inline.layout.lines().last() {
-                occupied += line.metrics().max_coord;
+                // max_coord includes snapping of the final baseline. The
+                // unused fraction below that baseline is not a legal break.
+                occupied += line.metrics().max_coord.max(inline.layout.height());
             }
         } else {
             let children = node.layout_children.borrow();

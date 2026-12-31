@@ -77,10 +77,16 @@ fn align_impl<B: Brush, const UNDO_JUSTIFICATION: bool>(
         line.metrics.offset = 0.;
 
         // Hang on the visual side of the run containing the break.
-        let end_on_left = line.metrics.trailing_whitespace > 0.0 && layout.line_items[line.item_range.clone()].iter()
-            .filter(|item| item.is_text_run()).max_by_key(|item| item.text_range.end)
-            .is_some_and(|item| item.bidi_level & 1 != 0);
-        if end_on_left {
+        let hanging = if line.metrics.trailing_whitespace > 0. {
+            layout.line_items[line.item_range.clone()].iter()
+                .filter(|item| item.is_text_run())
+                .max_by_key(|item| item.text_range.end)
+                .filter(|item| item.bidi_level & 1 != 0)
+                .and_then(|item| item.cluster_range.clone().last())
+        } else {
+            None
+        };
+        if hanging.is_some() {
             line.metrics.offset = -line.metrics.trailing_whitespace;
         }
 
@@ -127,6 +133,8 @@ fn align_impl<B: Brush, const UNDO_JUSTIFICATION: bool>(
 
                 let adjustment =
                     free_space / line.num_spaces as f32 * if UNDO_JUSTIFICATION { -1. } else { 1. };
+                // Exclude the hanging end of the logical line before distributing
+                // space. In a reversed run that cluster is visited first.
                 let mut applied = 0;
                 // Iterate over text runs in the line and clusters in the text run
                 //   - Iterate forwards for even bidi levels (which represent LTR runs)
@@ -139,7 +147,11 @@ fn align_impl<B: Brush, const UNDO_JUSTIFICATION: bool>(
                 line_items
                     .filter(|item| item.is_text_run())
                     .for_each(|line_item| {
-                        let clusters = &mut layout.clusters[line_item.cluster_range.clone()];
+                        let mut range = line_item.cluster_range.clone();
+                        if hanging == range.clone().last() && !range.is_empty() {
+                            range.end -= 1;
+                        }
+                        let clusters = &mut layout.clusters[range];
                         let line_item_is_rtl = line_item.bidi_level & 1 != 0;
                         let clusters: &mut dyn Iterator<Item = &mut ClusterData> =
                             if line_item_is_rtl {

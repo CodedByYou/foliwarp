@@ -1,6 +1,6 @@
 # Serving PDFs from ASP.NET Core
 
-Install [Foliwarp 0.1.1-preview.5](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) for .NET 8, .NET 10 or .NET Framework 4.8. The async methods require .NET 8 or .NET 10.
+Install [Foliwarp 0.1.1-preview.7](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) for .NET 8, .NET 10 or .NET Framework 4.8. The async methods require .NET 8 or .NET 10.
 
 If your existing `Render` endpoint meets its latency and memory targets, keep it. Switch to `RenderToAsync` when the client needs a download and you can avoid storing a managed copy of the PDF.
 
@@ -46,7 +46,9 @@ app.Run();
 
 For templates using supported Paged.js CSS conventions, call `RenderPagedJsToAsync` instead. Neither path runs JavaScript. Render trusted templates and escape dynamic values.
 
-The native call runs synchronously and produces one complete PDF. The wrapper then awaits each write of up to 64 KiB, with one pooled transfer buffer per active transfer. It clears that buffer on return. The native PDF stays live until delivery finishes or fails. The method leaves the stream open and does not flush it. ASP.NET Core completes the response. Avoid wrapping the call in `Task.Run` or enabling synchronous HTTP writes.
+In preview.7, layout and paint run synchronously before the first write. For larger jobs the native writer delivers batches during final assembly. The wrapper copies each borrowed slice into exclusive pooled memory, awaits at most one response write at a time and clears each rental after use. A write is at most 64 KiB. Slow clients can queue the unsent remainder in memory. The wrapper leaves the stream open and ASP.NET Core completes the response. Avoid wrapping the call in `Task.Run` or enabling synchronous HTTP writes.
+
+Preview.6 held the completed native PDF through delivery.
 
 ## Choosing a concurrency limit
 
@@ -81,9 +83,9 @@ if (context.GetEndpoint()?.Metadata.GetMetadata<PdfResponse>() is not null)
 
 A streamed response can have an unknown length. Leave it unknown or count bytes as they pass through. Do not read the body back just to measure it. Check downstream middleware and proxies for additional buffering. If you need a full array for signing, retries or a known length, use `Render` or `RenderPagedJs` and avoid creating another copy with `ToArray()`.
 
-**The queue holds complete HTML strings.** Limit active work before building large views. Queuing an identifier usually costs less than queuing HTML with inlined CSS and embedded images. Bound both queue depth and wait time. A singleton supports overlapping calls. Each call still consumes CPU and memory, and a slow client can retain a completed native PDF. Measure with realistic concurrency and slow readers.
+**The queue holds complete HTML strings.** Limit active work before building large views. Queuing an identifier usually costs less than queuing HTML with inlined CSS and embedded images. Bound both queue depth and wait time. A singleton supports overlapping calls. Each call still consumes CPU and memory, and a slow client can retain pending output. Measure with realistic concurrency and slow readers.
 
-**A disconnect happens mid-document.** Pass the request cancellation token. Cancellation before rendering skips the native call. Cancellation during native work takes effect at delivery. An I/O error or cancellation can leave a partial PDF. Once headers are sent, abort a failed response rather than appending an error body. Dispose the singleton only at shutdown.
+**A disconnect happens mid-document.** Pass the request cancellation token. Cancellation before rendering skips the native call. Cancellation during layout or paint takes effect at delivery. Later checks run between batches. An I/O error or cancellation can leave a partial PDF. Once headers are sent, abort a failed response rather than appending an error body. Dispose the singleton only at shutdown.
 
 **A high memory reading looks like a leak.** Measure allocated bytes per response, garbage collections, worker resident memory and CPU time separately. Compare fresh workers with the same input mix and concurrency. Repeat with metadata-only logging. Include a warm phase and observe the trend over time. A smaller allocation rate can coexist with a similar working set. Avoid forcing collections in a request handler.
 
@@ -115,6 +117,6 @@ Verify the effective setting with `System.Runtime.GCSettings.IsServerGC`. Use `t
 
 ## Input buffering
 
-Foliwarp reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer before awaiting response writes. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
+Foliwarp reuses a cleared, exclusive transfer buffer for UTF-8 input up to 128 KiB on .NET 8 and .NET 10. The native call sees only the encoded bytes. The wrapper returns the input buffer when the native call returns, even if a response write is pending. Larger templates keep the existing exact-size allocation. This change preserves the 15 MiB input limit and does not cache report content.
 
 For IIS tests, check the active GC mode inside the worker, use a separate application pool for each run, and repeat the tests in reverse order. Compare the same allocation strategy with both GC modes before adopting a host-wide change. In a short experiment, a reduced allocation rate can simply postpone the first collection.

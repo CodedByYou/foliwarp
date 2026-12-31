@@ -47,6 +47,7 @@ pub use self::grid::compute_grid_layout;
 use crate::geometry::{Line, Point, Size};
 use crate::style::{AvailableSpace, CoreStyle, Overflow};
 use crate::tree::{
+    CacheLookup,
     Layout, LayoutInput, LayoutOutput, LayoutPartialTree, LayoutPartialTreeExt, NodeId, RoundTree, SizingMode,
 };
 use crate::util::debug::{debug_log, debug_log_node, debug_pop_node, debug_push_node};
@@ -168,23 +169,34 @@ where
     ComputeFunction: FnMut(&mut Tree, NodeId, LayoutInput) -> LayoutOutput,
 {
     debug_push_node!(node);
-    let LayoutInput { known_dimensions, available_space, run_mode, .. } = inputs;
-
     // First we check if we have a cached result for the given input
-    let cache_entry = tree.cache_get(node, known_dimensions, available_space, run_mode);
-    if let Some(cached_size_and_baselines) = cache_entry {
-        debug_log_node!(known_dimensions, inputs.parent_size, available_space, run_mode, inputs.sizing_mode);
-        debug_log!("RESULT (CACHED)", dbg:cached_size_and_baselines.size);
-        debug_pop_node!();
-        return cached_size_and_baselines;
+    loop {
+        match tree.cache_lookup(node, &inputs) {
+            CacheLookup::Hit(output) => {
+                debug_log_node!(inputs.known_dimensions, inputs.parent_size, inputs.available_space, inputs.run_mode, inputs.sizing_mode);
+                debug_log!("RESULT (CACHED)", dbg:output.size);
+                debug_pop_node!();
+                return output;
+            }
+            // Replaces the open entry, so the next lookup moves on.
+            CacheLookup::Finish(earlier, width) => {
+                let mut output = compute_uncached(tree, node, earlier);
+                output.size.width = width;
+                if output.size.height.is_nan() {
+                    output.size.height = 0.;
+                }
+                tree.cache_store_request(node, &earlier, output);
+            }
+            CacheLookup::Miss => break,
+        }
     }
 
-    debug_log_node!(known_dimensions, inputs.parent_size, available_space, run_mode, inputs.sizing_mode);
+    debug_log_node!(inputs.known_dimensions, inputs.parent_size, inputs.available_space, inputs.run_mode, inputs.sizing_mode);
 
     let computed_size_and_baselines = compute_uncached(tree, node, inputs);
 
     // Cache result
-    tree.cache_store(node, known_dimensions, available_space, run_mode, computed_size_and_baselines);
+    tree.cache_store_request(node, &inputs, computed_size_and_baselines);
 
     debug_log!("RESULT", dbg:computed_size_and_baselines.size);
     debug_pop_node!();
@@ -208,6 +220,41 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
     round_layout_at(tree, node_id, 0.0, 0.0);
 }
 
+// Use the same viewport-relative edges for size and position. Keep
+// a collapsed box visible only above four 1/64 CSS-pixel units.
+// This applies to the final box, never to padding, clips or tracks.
+#[inline]
+fn extent(origin: f32, length: f32) -> f32 {
+    let span = round(origin + length) - round(origin);
+    if span == 0.0 && length.abs() > 4.0 / 64.0 {
+        1.0_f32.copysign(length)
+    } else {
+        span
+    }
+}
+
+/// Update the vertical paint metrics of an already snapped, translated
+/// leaf. The caller must retain the same horizontal geometry and style.
+/// This does not visit children or recompute scrollable overflow.
+#[inline]
+pub fn resnap_leaf_y(layout: &mut Layout, raw: &Layout, parent_y: f32) {
+    snap_vertical(layout, raw, parent_y);
+}
+
+#[inline]
+fn snap_vertical(layout: &mut Layout, raw: &Layout, parent_y: f32) -> f32 {
+    let y = parent_y + (raw.location.y * 64.).trunc() / 64.;
+    let height = (raw.size.height * 64.).trunc() / 64.;
+    let bottom = y + height;
+    layout.location.y = round(y) - round(parent_y);
+    layout.size.height = extent(y, height);
+    layout.border.top = round(y + raw.border.top) - round(y);
+    layout.border.bottom = round(bottom) - round(bottom - raw.border.bottom);
+    layout.padding.top = round(y + raw.padding.top) - round(y);
+    layout.padding.bottom = round(bottom) - round(bottom - raw.padding.bottom);
+    y
+}
+
 /// Snap a subtree relative to a fractional origin on its physical sheet.
 /// Offsets remain local to the rounded origin, as for nested layout boxes.
 pub fn round_layout_at(tree: &mut impl RoundTree, node_id: NodeId, x: f32, y: f32) {
@@ -220,48 +267,25 @@ pub fn round_layout_at(tree: &mut impl RoundTree, node_id: NodeId, x: f32, y: f3
         // Truncate toward zero, matching Blink LayoutUnit's float constructor.
         let layout_unit = |value: f32| (value * 64.0).trunc() / 64.0;
         unrounded_layout.location.x = layout_unit(unrounded_layout.location.x);
-        unrounded_layout.location.y = layout_unit(unrounded_layout.location.y);
         unrounded_layout.size.width = layout_unit(unrounded_layout.size.width);
-        unrounded_layout.size.height = layout_unit(unrounded_layout.size.height);
         let mut layout = unrounded_layout;
 
         let snapped_parent_x = round(cumulative_x);
-        let snapped_parent_y = round(cumulative_y);
-
         let cumulative_x = cumulative_x + unrounded_layout.location.x;
-        let cumulative_y = cumulative_y + unrounded_layout.location.y;
+        let cumulative_y = snap_vertical(&mut layout, &unrounded_layout, cumulative_y);
 
         // Local offsets must telescope to the snapped absolute position;
         // rounding each offset independently accumulates ancestor drift.
         layout.location.x = round(cumulative_x) - snapped_parent_x;
-        layout.location.y = round(cumulative_y) - snapped_parent_y;
-        // Use the same viewport-relative edges for size and position. Keep
-        // a collapsed box visible only above four 1/64 CSS-pixel units.
-        // This applies to the final box, never to padding, clips or tracks.
-        let extent = |origin: f32, length: f32| {
-            let span = round(origin + length) - round(origin);
-            if span == 0.0 && length.abs() > 4.0 / 64.0 {
-                1.0_f32.copysign(length)
-            } else {
-                span
-            }
-        };
         layout.size.width = extent(cumulative_x, unrounded_layout.size.width);
-        layout.size.height = extent(cumulative_y, unrounded_layout.size.height);
         layout.scrollbar_size.width = round(unrounded_layout.scrollbar_size.width);
         layout.scrollbar_size.height = round(unrounded_layout.scrollbar_size.height);
         layout.border.left = round(cumulative_x + unrounded_layout.border.left) - round(cumulative_x);
         layout.border.right = round(cumulative_x + unrounded_layout.size.width)
             - round(cumulative_x + unrounded_layout.size.width - unrounded_layout.border.right);
-        layout.border.top = round(cumulative_y + unrounded_layout.border.top) - round(cumulative_y);
-        layout.border.bottom = round(cumulative_y + unrounded_layout.size.height)
-            - round(cumulative_y + unrounded_layout.size.height - unrounded_layout.border.bottom);
         layout.padding.left = round(cumulative_x + unrounded_layout.padding.left) - round(cumulative_x);
         layout.padding.right = round(cumulative_x + unrounded_layout.size.width)
             - round(cumulative_x + unrounded_layout.size.width - unrounded_layout.padding.right);
-        layout.padding.top = round(cumulative_y + unrounded_layout.padding.top) - round(cumulative_y);
-        layout.padding.bottom = round(cumulative_y + unrounded_layout.size.height)
-            - round(cumulative_y + unrounded_layout.size.height - unrounded_layout.padding.bottom);
 
         #[cfg(feature = "content_size")]
         round_content_size(&mut layout, unrounded_layout.content_size, cumulative_x, cumulative_y);

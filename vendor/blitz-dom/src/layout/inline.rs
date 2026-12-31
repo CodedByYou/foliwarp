@@ -144,6 +144,11 @@ impl BaseDocument {
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
         let scale = self.viewport.scale();
+        // Nested blocks also contribute to the intrinsic width of a cell.
+        // Keep this walk out of normal layout and definite-width measurement.
+        let in_table = inputs.available_space.width == AvailableSpace::MinContent &&
+            std::iter::successors(self.nodes[node_id].layout_parent.get(), |&p| self.nodes[p].layout_parent.get()).take(self.nodes.len())
+                .any(|p| self.nodes[p].flags.is_table_root());
 
         // Take inline layout to satisfy borrow checker
         let mut inline_layout = self.nodes[node_id]
@@ -153,7 +158,7 @@ impl BaseDocument {
             .take_inline_layout()
             .unwrap();
 
-        // TODO: eliminate clone
+        // A shared handle. Only the rare adjustments below detach a copy.
         let mut style = self.nodes[node_id].style.clone();
         let mut inputs = inputs;
         let mut ratio_min = None;
@@ -245,7 +250,8 @@ impl BaseDocument {
             && style.padding != taffy::Rect::zero()
         {
             let mut dh = 0.;
-            for edge in [&mut style.padding.top, &mut style.padding.bottom] {
+            let padding = &mut style.padding;
+            for edge in [&mut padding.top, &mut padding.bottom] {
                 let raw = edge.into_raw();
                 if raw.tag() == taffy::CompactLength::PERCENT_TAG {
                     let px = raw.value()*w;
@@ -261,7 +267,8 @@ impl BaseDocument {
                     inputs.known_dimensions.height = inputs.known_dimensions.height.map(|v|v+dh);
                 }
                 let mut horizontal = 0.;
-                for edge in [&mut style.padding.left, &mut style.padding.right] {
+                let padding = &mut style.padding;
+                for edge in [&mut padding.left, &mut padding.right] {
                     let raw = edge.into_raw();
                     if raw.tag() == taffy::CompactLength::PERCENT_TAG {
                         let used = (raw.value()*w*64.).trunc()/64.;
@@ -277,9 +284,10 @@ impl BaseDocument {
             }
         }
         let mut line_baseline = None;
+        let mut height_unknown = false;
         let mut output = compute_leaf_layout(
             inputs,
-            &style,
+            &*style,
             resolve_calc_value,
             |_known_dimensions, available_space| {
                 // Short circuit if inline context contains no text or inline boxes
@@ -342,6 +350,8 @@ impl BaseDocument {
                     sizing_mode: taffy::SizingMode::InherentSize,
                     available_space,
                     parent_size: available_space.into_options(),
+                    // The height of a box is part of its line.
+                    axis: taffy::RequestedAxis::Both,
                     ..inputs
                 };
                 let mut baselines = Vec::with_capacity(inline_layout.layout.inline_boxes().len());
@@ -388,7 +398,12 @@ impl BaseDocument {
                         // Clip alone does not create a scroll container. For a
                         // scrollable flex/grid box constrain its exported baseline
                         // before adding margins. Inline-block falls back to its end.
+                        // Checkable controls export the bottom border edge as
+                        // their baseline. The bottom margin belongs below it.
+                        let checkable = self.nodes[ibox.id as usize].element_data()
+                            .is_some_and(|e| e.checkbox_input_checked().is_some());
                         let baseline = match (scrolls, exports_first) {
+                            _ if checkable => Some(output.size.height),
                             (true, true) => output.first_baselines.y.map(|b| b.max(0.).min(output.size.height)),
                             (true, false) => None,
                             (false, _) => output.first_baselines.y,
@@ -423,9 +438,9 @@ impl BaseDocument {
                         let content_sizes = if inline_layout.layout.inline_boxes().is_empty() {
                             if available_space.width == AvailableSpace::MinContent
                                 && !nowrap && scale == 1.
-                                && self.nodes[node_id].layout_parent.get().is_some_and(|p|
+                                && (in_table || self.nodes[node_id].layout_parent.get().is_some_and(|p|
                                     self.nodes[p].style.display == taffy::Display::Grid
-                                    && !self.nodes[p].flags.is_table_root())
+                                    && !self.nodes[p].flags.is_table_root()))
                             {
                                 // A segment spans two cumulative inline positions.
                                 inline_layout.layout.content_widths_at_positions(|v| (v*64.).ceil()/64.)
@@ -474,11 +489,19 @@ impl BaseDocument {
                             .maybe_resolve(inputs.parent_size.width, resolve_calc_value)
                             .map(|w| w * scale);
 
-                        (style_width)
-                            .unwrap_or(computed_width + pbw)
+                        let intrinsic_outer = computed_width + pbw;
+                        let outer = style_width
+                            .unwrap_or(intrinsic_outer)
                             .max(computed_width)
-                            .maybe_clamp(min_width, max_width)
-                            - pbw
+                            .maybe_clamp(min_width, max_width);
+                        // Keep the original advance when an intrinsic box is
+                        // unconstrained. Adding and subtracting padding can
+                        // otherwise lose one float ULP and force a line break.
+                        if style_width.is_none() && outer == intrinsic_outer {
+                            computed_width
+                        } else {
+                            outer - pbw
+                        }
                     });
 
                 // Line breaking uses the used content size, including the
@@ -512,7 +535,14 @@ impl BaseDocument {
                     if (max/scale*64.).trunc() <= (width/scale*64.).trunc() { width.max(max) } else { width }
                 } else { width };
                 if inputs.run_mode == taffy::RunMode::ComputeSize {
-                    let (height, baseline) = inline_layout.layout.measure_lines(measure_width, use_last);
+                    // Lines only decide the height. For a short text they cost
+                    // less than coming back for it.
+                    height_unknown = inputs.width_only() && inline_layout.text.len() > 12
+                        && inline_layout.layout.inline_boxes().is_empty()
+                        && !is_justified(&self.nodes[node_id]);
+                    let (height, baseline) = if height_unknown { (0., None) } else {
+                        inline_layout.layout.measure_lines(measure_width, use_last)
+                    };
                     line_baseline = baseline.map(|v| v / scale);
                     return taffy::Size {
                         width: if inputs.sizing_mode == taffy::SizingMode::ContentSize
@@ -531,22 +561,7 @@ impl BaseDocument {
 
                 let alignment = self.nodes[node_id]
                     .primary_styles()
-                    .map(|s| {
-                        use parley::layout::Alignment;
-                        use style::values::specified::TextAlignKeyword;
-
-                        match s.clone_text_align() {
-                            TextAlignKeyword::Start => Alignment::Start,
-                            TextAlignKeyword::Left => Alignment::Left,
-                            TextAlignKeyword::Right => Alignment::Right,
-                            TextAlignKeyword::Center => Alignment::Center,
-                            TextAlignKeyword::Justify => Alignment::Justify,
-                            TextAlignKeyword::End => Alignment::End,
-                            TextAlignKeyword::MozCenter => Alignment::Center,
-                            TextAlignKeyword::MozLeft => Alignment::Left,
-                            TextAlignKeyword::MozRight => Alignment::Right,
-                        }
-                    })
+                    .map(|s| inline_alignment(&s))
                     .unwrap_or(parley::layout::Alignment::Start);
 
                 inline_layout.layout.align(
@@ -569,7 +584,14 @@ impl BaseDocument {
                 // Avoid a second walk of the glyph runs after alignment.
                 if inline_layout.layout.inline_boxes().is_empty() {
                     return inputs.known_dimensions.unwrap_or(taffy::Size {
-                        width: (inline_layout.layout.width() / scale * 64.).ceil() / 64.,
+                        // A second ceiling on the ink advance can add a
+                        // LayoutUnit back to an already measured segment.
+                        width: if in_table && available_space.width == AvailableSpace::MinContent
+                            && !nowrap && scale == 1. {
+                            width
+                        } else {
+                            (inline_layout.layout.width() / scale * 64.).ceil() / 64.
+                        },
                         height: inline_layout.layout.height() / scale,
                     });
                 }
@@ -705,6 +727,9 @@ impl BaseDocument {
         if let Some(min) = ratio_min {
             output.size.height = output.size.height.max(min);
         }
+        if height_unknown {
+            output.size.height = f32::NAN;
+        }
         // Put layout back
         self.nodes[node_id]
             .data
@@ -713,5 +738,28 @@ impl BaseDocument {
             .inline_layout_data = Some(inline_layout);
 
         output
+    }
+}
+
+/// Justification edits the advances of the text in place. It measures
+/// differently afterwards, so its measurements cannot be skipped or put off.
+pub(super) fn is_justified(node: &crate::Node) -> bool {
+    node.primary_styles().is_some_and(|s| matches!(inline_alignment(&s), parley::layout::Alignment::Justify))
+}
+
+pub(super) fn inline_alignment(s: &style::properties::ComputedValues) -> parley::layout::Alignment {
+    use parley::layout::Alignment;
+    use style::values::specified::TextAlignKeyword;
+
+    match s.clone_text_align() {
+        TextAlignKeyword::Start => Alignment::Start,
+        TextAlignKeyword::Left => Alignment::Left,
+        TextAlignKeyword::Right => Alignment::Right,
+        TextAlignKeyword::Center => Alignment::Center,
+        TextAlignKeyword::Justify => Alignment::Justify,
+        TextAlignKeyword::End => Alignment::End,
+        TextAlignKeyword::MozCenter => Alignment::Center,
+        TextAlignKeyword::MozLeft => Alignment::Left,
+        TextAlignKeyword::MozRight => Alignment::Right,
     }
 }

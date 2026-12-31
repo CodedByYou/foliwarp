@@ -29,6 +29,16 @@ pub(crate) mod table;
 use self::replaced::{ReplacedContext, replaced_measure_function};
 use self::table::TableTreeWrapper;
 
+/// Whether the box itself depends on the size of its containing block
+fn has_percentages(style: &Style<Atom>) -> bool {
+    [style.size, style.min_size, style.max_size].iter()
+        .any(|v| v.width.into_raw().uses_percentage() || v.height.into_raw().uses_percentage())
+        || [style.margin.left, style.margin.right, style.margin.top, style.margin.bottom].iter()
+            .any(|v| v.into_raw().uses_percentage())
+        || [style.padding.left, style.padding.right, style.padding.top, style.padding.bottom].iter()
+            .any(|v| v.into_raw().uses_percentage())
+}
+
 pub(crate) fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
     let calc = unsafe { &*(calc_ptr as *const CalcLengthPercentage) };
     let result = calc.resolve(CSSPixelLength::new(parent_size));
@@ -102,6 +112,21 @@ impl LayoutPartialTree for BaseDocument {
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
         self.node_from_id_mut(node_id).unrounded_layout = *layout;
+    }
+
+    #[inline]
+    fn item_baseline(&mut self, item: NodeId, parent_size: taffy::Size<Option<f32>>) -> Option<taffy::ItemBaseline> {
+        if !self.reusable_baseline_group(item.into()) { return None; }
+        self.node_from_id_mut(item).cache.item_baseline(parent_size)
+    }
+
+    fn store_item_baseline(&mut self, item: NodeId, mut baseline: taffy::ItemBaseline) {
+        if !self.reusable_baseline_group(item.into()) { return; }
+        let node = self.node_from_id_mut(item);
+        if !has_percentages(&node.style) {
+            baseline.parent_size = None;
+        }
+        node.cache.store_item_baseline(baseline);
     }
 
     fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
@@ -357,16 +382,15 @@ impl LayoutPartialTree for BaseDocument {
 
                         let cols = element_data
                             .attr(local_name!("cols"))
-                            .and_then(|val| val.parse::<f32>().ok());
+                            .and_then(|val| val.parse::<u16>().ok()).filter(|&n| n>0)
+                            .unwrap_or(20);
 
                         return compute_leaf_layout(
                             inputs,
                             &*node.style,
                             resolve_calc_value,
                             |_known_size, _available_space| taffy::Size {
-                                width: cols
-                                    .map(|cols| cols * font_size.unwrap_or(16.0) * 0.6)
-                                    .unwrap_or(300.0),
+                                width: cols as f32 * font_size.unwrap_or(16.0) * 0.6,
                                 height: resolved_line_height.unwrap_or(16.0) * rows,
                             },
                         );
@@ -401,14 +425,16 @@ impl LayoutPartialTree for BaseDocument {
                                     },
                                 );
                             }
-                            None | Some("text" | "password" | "email") => {
+                            None | Some("text" | "password" | "email" | "search" | "url" | "tel") => {
+                                let size = element_data.attr(local_name!("size"))
+                                    .and_then(|n| n.parse::<u16>().ok()).filter(|&n| n>0).unwrap_or(20);
                                 return compute_leaf_layout(
                                     inputs,
                                     &*node.style,
                                     resolve_calc_value,
                                     |_known_size, _available_space| taffy::Size {
-                                        width: 300.0,
-                                        height: resolved_line_height.unwrap_or(16.0),
+                                        width: size as f32 * font_size.unwrap_or(16.) * 0.55,
+                                        height: resolved_line_height.unwrap_or(16.),
                                     },
                                 );
                             }
@@ -508,8 +534,14 @@ impl LayoutPartialTree for BaseDocument {
                             doc: tree,
                             ctx: context,
                             resolved: None,
+                            widths: None,
+                            prepared: Vec::new(),
+                            lines: Default::default(),
                         };
                         let inputs = table_wrapper.resolve_columns(inputs);
+                        if cfg!(feature = "headless-pdf") && inputs.run_mode == taffy::RunMode::PerformLayout {
+                            table_wrapper.widths = table_wrapper.regular_columns(inputs.available_space.width.is_definite());
+                        }
                         return compute_grid_layout(&mut table_wrapper, node_id, inputs);
                     }
 
@@ -542,6 +574,13 @@ impl LayoutPartialTree for BaseDocument {
                             output
                         }
                         Display::Block => {
+                            // A multi-column container establishes an independent
+                            // formatting context. Its first/last child margins are
+                            // internal to the columns even in the measurement pass.
+                            let mut inputs = inputs;
+                            if cfg!(feature = "headless-pdf") && node.primary_styles().is_some_and(|s|s.is_multicol()) {
+                                inputs.vertical_margins_are_collapsible = taffy::Line::FALSE;
+                            }
                             let mut result = compute_block_layout(tree, node_id, inputs);
                             if inputs.run_mode == taffy::RunMode::PerformLayout {
                                 let id = usize::from(node_id);
@@ -573,27 +612,42 @@ impl LayoutPartialTree for BaseDocument {
                                 }
                                 let packed = tree.place_floats(id, inputs, &mut result);
                                 tree.nodes[id].flags.set(crate::node::NodeFlags::PACKED_FLOATS, packed);
-                                // Tables may grow beyond the available inline size after
-                                // intrinsic measurement. In RTL the negative free space
-                                // belongs to the left side, before descendant snapping.
+                                // CSS 2.1 §10.3.3 resolves an over-constrained
+                                // inline axis against the containing block's start
+                                // edge. In RTL any residual belongs on the left.
                                 if tree.nodes[id].primary_styles().is_some_and(|s|
                                     !s.writing_mode.is_vertical()
                                     && s.clone_direction() == style::computed_values::direction::T::Rtl)
                                 {
+                                    // The print viewport is ceiled to whole CSS pixels.
+                                    // A physical sheet filling that viewport already
+                                    // receives its fractional offset at paint time.
+                                    let viewport = tree.nodes[id].element_data()
+                                        .is_some_and(|e| e.name.local == local_name!("body"));
                                     let parent = &tree.nodes[id].style;
                                     let right = result.size.width
                                         - parent.padding.resolve_or_zero(inputs.parent_size.width,resolve_calc_value).right
                                         - parent.border.resolve_or_zero(inputs.parent_size.width,resolve_calc_value).right;
                                     for i in 0..tree.child_count(node_id) {
                                         let child = tree.get_child_id(node_id,i);
-                                        let table = &mut tree.nodes[usize::from(child)];
-                                        if table.flags.is_table_root() && table.style.position == taffy::Position::Relative
-                                            && !table.flags.contains(crate::node::NodeFlags::FLOAT_RIGHT)
-                                            && !table.flags.contains(crate::node::NodeFlags::FLOAT_LEFT)
-                                            && table.style.inset.left.is_auto() && table.style.inset.right.is_auto()
+                                        let item = &mut tree.nodes[usize::from(child)];
+                                        if item.style.position == taffy::Position::Relative
+                                            && !item.flags.intersects(crate::node::NodeFlags::FLOAT_RIGHT
+                                                | crate::node::NodeFlags::FLOAT_LEFT)
+                                            && item.style.inset.left.is_auto() && item.style.inset.right.is_auto()
                                         {
-                                            let l = &mut table.unrounded_layout;
-                                            l.location.x = l.location.x.min(right - l.margin.right - l.size.width);
+                                            let l = &mut item.unrounded_layout;
+                                            let start = right - l.margin.right - l.size.width;
+                                            let fills_viewport = viewport && l.size.width.ceil() == result.size.width;
+                                            if start > l.location.x && !fills_viewport
+                                                && !item.style.margin.left.is_auto() && !item.style.margin.right.is_auto()
+                                                && (!item.style.size.width.is_auto() || !item.style.max_size.width.is_auto()
+                                                    || item.flags.is_table_root())
+                                            {
+                                                l.location.x = start;
+                                            } else if item.flags.is_table_root() {
+                                                l.location.x = l.location.x.min(start);
+                                            }
                                         }
                                     }
                                 }
@@ -689,6 +743,87 @@ impl BaseDocument {
         true
     }
 
+    // A leading float's margin box excludes lines in subsequent blocks
+    // until a clearing sibling. The paragraph boxes themselves stay full width.
+    // Validate the entire run before changing any of its shared line data.
+    fn wrap_float_blocks(&mut self, id: usize, children: &[usize], inputs: taffy::tree::LayoutInput,
+        result: &mut taffy::LayoutOutput) -> bool {
+        use crate::node::NodeFlags;
+        use style::values::specified::{TextAlignKeyword, box_::Clear};
+        let &[first, ref paragraphs @ .., end] = children else { return false };
+        let parent = &self.nodes[id];
+        let float = &self.nodes[first];
+        let left = float.flags.contains(NodeFlags::FLOAT_LEFT);
+        let clear = &self.nodes[end];
+        let Some(side) = clear.primary_styles().map(|s| s.get_box().clone_clear()) else { return false };
+        if paragraphs.is_empty() || !(side == Clear::Both || (left && side == Clear::Left) || (!left && side == Clear::Right))
+            || clear.unrounded_layout.size.height != 0. || clear.unrounded_layout.margin != Rect::zero()
+            || clear.style.position == Position::Absolute || clear.flags.intersects(NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT)
+            || parent.style.padding != Rect::zero() || parent.style.border != Rect::zero()
+            || !parent.style.size.height.is_auto() || !parent.style.min_size.height.is_auto()
+            || !parent.style.max_size.height.is_auto() || inputs.known_dimensions.height.is_some()
+            || parent.style.aspect_ratio.is_some() || float.style.position == Position::Absolute
+            || float.style.inset != Rect::auto() || parent.flags.has_sideways_text()
+        {return false;}
+        let l = float.unrounded_layout;
+        let m = l.margin;
+        let width = result.size.width;
+        let inset = l.size.width + m.left + m.right;
+        let bottom = l.size.height + m.top + m.bottom;
+        if inset <= 0. || bottom <= 0. || inset >= width || m.top.min(m.bottom).min(m.left).min(m.right)<0. {return false;}
+        for &item in paragraphs {
+            let n = &self.nodes[item];
+            let b = n.unrounded_layout;
+            if n.style.overflow != (taffy::Point{x:taffy::Overflow::Visible,y:taffy::Overflow::Visible})
+                || !n.flags.is_inline_root() || n.flags.intersects(NodeFlags::FLOAT_LEFT | NodeFlags::FLOAT_RIGHT)
+                || n.style.position == Position::Absolute || n.style.display != Display::Block
+                || n.style.inset != Rect::auto() || b.margin.top != 0. || b.margin.bottom < 0.
+                || b.location.x != 0. || b.size.width != width || b.padding != Rect::zero() || b.border != Rect::zero()
+                || !n.style.size.height.is_auto() || !n.style.min_size.height.is_auto() || !n.style.max_size.height.is_auto()
+                || !n.primary_styles().is_some_and(|s| !s.writing_mode.is_vertical()
+                    && s.get_box().clone_clear() == Clear::None
+                    && matches!(s.clone_text_align(), TextAlignKeyword::Start | TextAlignKeyword::Left)
+                    && s.clone_text_wrap_mode()!=style::computed_values::text_wrap_mode::T::Nowrap)
+            {return false;}
+            let Some(lines) = n.element_data().and_then(|e|e.inline_layout_data.as_ref()) else {return false};
+            let layout = &lines.layout;
+            if layout.is_rtl() || !layout.inline_boxes().is_empty() || layout.is_empty()
+                || layout.calculate_content_widths().min > (width-inset)*layout.scale() {return false;}
+        }
+        let pos = &mut self.nodes[first].unrounded_layout.location;
+        pos.x = if left { m.left } else { width-l.size.width-m.right };
+        pos.y = m.top;
+        let mut cursor = 0.;
+        for &item in paragraphs {
+            let node = &mut self.nodes[item];
+            let layout = &mut node.element_data_mut().unwrap().inline_layout_data.as_mut().unwrap().layout;
+            let scale = layout.scale();
+            if cursor < bottom {
+                layout.wrap_beside_float(width*scale,inset*scale,(bottom-cursor)*scale,left);
+            } else {
+                layout.break_all_lines(Some(width*scale));
+            }
+            if cursor == 0. {result.first_baselines.y = layout.lines().next().map(|line| line.metrics().baseline/scale);}
+            let h = layout.height()/scale;
+            let b = &mut node.unrounded_layout;
+            b.location.y = cursor;
+            b.size.height = h;
+            b.content_size.height = h;
+            cursor += h+b.margin.bottom;
+        }
+        // A float's own top margin contributes to its margin box, not to
+        // the strut exported by its parent. The first paragraph has zero
+        // top margin here. Taffy merges the parent's own margin separately.
+        if inputs.vertical_margins_are_collapsible.start {
+            result.top_margin = taffy::tree::CollapsibleMarginSet::ZERO;
+        }
+        let height = cursor.max(bottom);
+        self.nodes[end].unrounded_layout.location.y = height;
+        result.content_size.height = height;
+        result.size.height = height;
+        true
+    }
+
     // An independent float-only formatting context has no line boxes to
     // reflow. Each child was measured against the full containing width.
     fn place_floats(&mut self, id: usize, inputs: taffy::tree::LayoutInput,
@@ -727,6 +862,12 @@ impl BaseDocument {
         }
         if ids.len() < 2 { return false; }
         let leading = self.nodes[ids[0]].flags.intersects(floating);
+        if leading && ids.len() >= 3 && self.nodes[ids[1]].flags.is_inline_root()
+            && self.nodes[*ids.last().unwrap()].primary_styles().is_some_and(|s| s.get_box().clone_clear()!=Clear::None) {
+            let children = ids.to_vec();
+            drop(list);
+            return self.wrap_float_blocks(id, &children, inputs, result);
+        }
         let ends_on_line = self.nodes[*ids.last().unwrap()].is_anonymous() && leading;
         if !ends_on_line && !leading && !self.nodes[ids[ids.len()-1]].flags.intersects(floating) { return false; }
         if leading && let &[first, text] = ids && self.nodes[text].is_anonymous() && self.nodes[text].flags.is_inline_root() {
@@ -889,6 +1030,16 @@ impl taffy::CacheTree for BaseDocument {
     }
 
     #[inline]
+    fn cache_lookup(&self, node_id: NodeId, inputs: &taffy::tree::LayoutInput) -> taffy::CacheLookup {
+        self.node_from_id(node_id).cache.lookup(inputs)
+    }
+
+    #[inline]
+    fn cache_store_request(&mut self, node_id: NodeId, inputs: &taffy::tree::LayoutInput, output: taffy::LayoutOutput) {
+        self.node_from_id_mut(node_id).cache.store_request(inputs, output)
+    }
+
+    #[inline]
     fn cache_clear(&mut self, node_id: NodeId) {
         self.node_from_id_mut(node_id).cache.clear();
     }
@@ -971,7 +1122,98 @@ impl taffy::LayoutFlexboxContainer for BaseDocument {
     }
 }
 
+// Skipping a measurement is only safe if nothing can tell afterwards. These
+// contents qualify: text without boxes, empty boxes, and flex and grid
+// containers of only those.
+impl BaseDocument {
+    /// Baseline probes can recurse into another baseline group. Reuse only
+    /// intrinsically sized, auto-track groups. A text leaf needs its ordinary
+    /// line layout and mixed tracks can resolve to a different width later.
+    fn reusable_baseline_group(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        let s = &node.style;
+        if s.display != Display::Grid || s.align_items != Some(taffy::AlignItems::Baseline)
+            || !s.size.width.is_auto() || !s.size.height.is_auto() || has_percentages(s)
+            || s.aspect_ratio.is_some() || s.grid_template_columns.is_empty()
+            || !s.grid_template_columns.iter().chain(s.grid_template_rows.iter()).all(|t|
+                matches!(t, taffy::GridTemplateComponent::Single(track)
+                    if track.min.is_auto() && track.max.is_auto()))
+        {
+            return false;
+        }
+        node.layout_children.borrow().iter().flatten().all(|&child| {
+            let n = &self.nodes[child];
+            !has_percentages(&n.style)
+                && n.style.position != Position::Absolute
+                && n.style.align_self.is_none_or(|a| a == taffy::AlignItems::Baseline)
+                && (n.flags.is_inline_root() || n.style.display == Display::Grid)
+        })
+    }
+
+    /// Blocks and tables place their children while they are measured, and
+    /// justification changes how the text measures from then on.
+    pub(crate) fn has_plain_content(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        if node.flags.is_inline_root() {
+            return !inline::is_justified(node)
+                && node.element_data().and_then(|e| e.inline_layout_data.as_ref())
+                    .is_some_and(|text| text.layout.inline_boxes().is_empty());
+        }
+        if node.layout_children.borrow().as_ref().is_none_or(|children| children.is_empty()) {
+            return true;
+        }
+        matches!(node.style.display, Display::Flex | Display::Grid)
+            && !node.element_data().is_some_and(|e| matches!(e.special_data, SpecialElementData::TableRoot(_)))
+            && self.has_only_plain_items(id)
+    }
+
+    /// A baseline probe can also lay out descendants. Skip that work only
+    /// for a self-contained group of text leaves on flexible tracks. Mixed
+    /// tracks can feed intrinsic heights back into the column calculation,
+    /// and an ancestor measuring our baseline needs the full line layout.
+    fn plain_baseline_grid(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        let columns = &node.style.grid_template_columns;
+        node.style.display == Display::Grid
+            && node.style.align_items == Some(taffy::AlignItems::Baseline)
+            && !taffy::LayoutGridContainer::exports_grid_baseline(self, id.into())
+            && !columns.is_empty()
+            && columns.iter().all(|col| match col {
+                taffy::GridTemplateComponent::Single(t) => t.min.is_auto() && t.max.is_fr(),
+                taffy::GridTemplateComponent::Repeat(r) => r.tracks.iter()
+                    .all(|t| t.min.is_auto() && t.max.is_fr()),
+            })
+    }
+
+    fn has_only_plain_items(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        let baseline = Some(taffy::AlignItems::Baseline);
+        let aligned = node.style.align_items == baseline;
+        if aligned && !self.plain_baseline_grid(id) {
+            return false;
+        }
+        node.layout_children.borrow().iter().flatten().all(|&child| {
+            let item = &self.nodes[child];
+            let style = &item.style;
+            let independent = if aligned {
+                item.flags.is_inline_root()
+                    && style.align_self.or(node.style.align_items) == baseline
+                    && style.position != Position::Absolute
+            } else {
+                style.align_self != baseline
+            };
+            independent
+                && (style.aspect_ratio.is_none() || style.item_is_replaced)
+                && !has_percentages(style)
+                && self.has_plain_content(child)
+        })
+    }
+}
+
 impl taffy::LayoutGridContainer for BaseDocument {
+    fn has_plain_items(&self, node: NodeId) -> bool {
+        self.has_only_plain_items(node.into())
+    }
     fn grid_last_baseline(&self, node: NodeId) -> bool {
         self.node_from_id(node).primary_styles().is_some_and(|s|
             s.get_position().align_self.0.0 == style::values::specified::align::AlignFlags::LAST_BASELINE)

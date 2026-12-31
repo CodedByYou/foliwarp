@@ -18,6 +18,7 @@ Usage: foliwarp [--paged-js] render INPUT.html -o OUTPUT.pdf [FONT ...]
        foliwarp --version
 
 --paged-js enables the optional Paged.js CSS conventions without executing JavaScript.
+Use -o - to stream a single PDF to standard output.
 Use trusted, self-contained UTF-8 HTML up to 15 MiB.
 Pass the fonts used by the document. Existing files are never overwritten.
 Batch loads fonts once and writes one PDF per input to an existing directory.";
@@ -90,6 +91,12 @@ fn print_file(input: &Path, output: &Path, assets: AssetBundle, options: RenderO
         .map_err(|e| format!("{}: {e}", input.display()))?
         .take(MAX_HTML_BYTES as u64 + 1)
         .read_to_string(&mut html)?;
+    if output == Path::new("-") {
+        let mut stdout = std::io::stdout().lock();
+        foliwarp::render_to_with_options(&html, assets, options, &mut stdout)?;
+        stdout.flush()?;
+        return Ok(());
+    }
     let pdf = render_with_options(&html, assets, options).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut dest = File::create_new(output).map_err(|e| format!("{}: {e}", output.display()))?;
     dest.write_all(&pdf)?;

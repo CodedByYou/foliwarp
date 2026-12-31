@@ -7,6 +7,12 @@ use std::{
     ptr,
 };
 
+// Use the CLI allocator for Rust-owned buffers on macOS and Windows x64. This leaves the
+// caller's allocator alone, including allocation of managed PDF copies.
+#[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Shared handles are immutable. Fail the build if that guarantee changes.
 const _: () = {
     const fn assert_thread_safe<T: Send + Sync>() {}
@@ -41,10 +47,20 @@ impl Buffer {
 }
 
 // A successful call returns 0, errors return 1 and caught panics return 2.
-// The buffer carries either PDF bytes, an error message, or nothing.
+// The buffer carries either PDF or PNG bytes, an error message, or nothing.
 unsafe fn boundary(out: *mut Buffer, f: impl FnOnce() -> Result<Vec<u8>, String>) -> i32 {
     if out.is_null() {
         return 1;
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        // Configure the DLL's statically linked allocator once, before the
+        // first render handle or error message can allocate. No render lock.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        unsafe extern "C" {
+            fn fw_allocator_defaults();
+        }
+        INIT.call_once(|| unsafe { fw_allocator_defaults() });
     }
     let (status, bytes) = match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(pdf)) => (0, pdf),
@@ -123,6 +139,118 @@ unsafe fn render_mode(
                 return Err("HTML exceeds 15 MiB".into());
             }
             foliwarp::render_with_options(utf8(data, len)?, assets.clone(), foliwarp::RenderOptions { paged_js }).map_err(|e| e.to_string())
+        })
+    }
+}
+
+type WriteCallback = unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize) -> i32;
+
+struct CallbackSink {
+    callback: WriteCallback,
+    context: *mut std::ffi::c_void,
+}
+
+impl std::io::Write for CallbackSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let status = unsafe { (self.callback)(self.context, bytes.as_ptr(), bytes.len()) };
+        if status == 0 {
+            Ok(bytes.len())
+        } else {
+            Err(std::io::Error::other("PDF writer rejected a chunk"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Render to a synchronous, forward-only callback. No buffer is returned on success.
+/// # Safety
+/// As for fw_render. The callback and context must remain live until return.
+/// Consume all bytes synchronously and never unwind across the ABI boundary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_to(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+) -> i32 {
+    unsafe {
+        boundary(out, || {
+            let assets = handle.as_ref().ok_or("Missing renderer")?;
+            if len > foliwarp::MAX_HTML_BYTES {
+                return Err("HTML exceeds 15 MiB".into());
+            }
+            let mut sink = CallbackSink {
+                callback: callback.ok_or("Missing output callback")?,
+                context,
+            };
+            foliwarp::render_to_with_options(
+                utf8(data, len)?,
+                assets.clone(),
+                foliwarp::RenderOptions { paged_js: paged_js != 0 },
+                &mut sink,
+            ).map_err(|e| e.to_string())?;
+            Ok(Vec::new())
+        })
+    }
+}
+
+unsafe fn image_input<'a>(
+    handle: *const AssetBundle, data: *const u8, len: usize, paged_js: i32, dpi: f32,
+) -> Result<(&'a str, AssetBundle, foliwarp::RenderOptions, foliwarp::raster::Options), String> {
+    unsafe {
+        let assets = handle.as_ref().ok_or("Missing renderer")?;
+        if len > foliwarp::MAX_HTML_BYTES {
+            return Err("HTML exceeds 15 MiB".into());
+        }
+        let options = foliwarp::RenderOptions { paged_js: paged_js != 0 };
+        Ok((utf8(data, len)?, assets.clone(), options, foliwarp::raster::Options { dpi }))
+    }
+}
+
+/// Draw every page as a PNG file. The callback gets one whole file per page, in order.
+/// # Safety
+/// As for fw_render_to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_images(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    dpi: f32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+) -> i32 {
+    unsafe {
+        boundary(out, || {
+            let (html, assets, options, image) = image_input(handle, data, len, paged_js, dpi)?;
+            let callback = callback.ok_or("Missing output callback")?;
+            foliwarp::render_images(html, assets, options, &image, |_, page| {
+                let file = page.png()?;
+                if callback(context, file.as_ptr(), file.len()) == 0 { Ok(()) } else { Err("Page image rejected".into()) }
+            }).map_err(|e| e.to_string())?;
+            Ok(Vec::new())
+        })
+    }
+}
+
+/// Draw all pages into one PNG file, each below the one before.
+/// # Safety
+/// As for fw_render.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_image(
+    handle: *const AssetBundle, data: *const u8, len: usize, paged_js: i32, dpi: f32, out: *mut Buffer,
+) -> i32 {
+    unsafe {
+        boundary(out, || {
+            let (html, assets, options, image) = image_input(handle, data, len, paged_js, dpi)?;
+            foliwarp::render_image(html, assets, options, &image).map_err(|e| e.to_string())
         })
     }
 }

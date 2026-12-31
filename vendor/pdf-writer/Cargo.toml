@@ -1,0 +1,18 @@
+[package]
+name = "pdf-writer"
+version = "0.14.0"
+publish = false
+authors = ["Laurenz <laurmaedje@gmail.com>", "Martin Haug <mhaug@live.de>"]
+edition = "2021"
+description = "A step-by-step PDF writer."
+repository = "https://github.com/typst/pdf-writer"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+categories = ["encoding", "multimedia"]
+keywords = ["pdf", "writer"]
+
+[dependencies]
+bitflags = "2"
+itoa = "1"
+memchr = "2"
+ryu = "1"

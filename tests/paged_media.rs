@@ -1,3 +1,4 @@
+mod support;
 use foliwarp::{AssetBundle, RenderOptions, render, render_with_options};
 
 fn document(css: &str, body: &str) -> String {
@@ -147,7 +148,7 @@ fn bottom_aligned_text_keeps_its_sheet_origin_across_upstream_changes() {
     // The auto margin absorbs the difference. On the second sheet the
     // text origin is 301.375px, which only snaps to 302 with its page phase.
     let expected = print(110.);
-    assert!(expected.windows(9).any(|p| p == b"/FontFile"));
+    assert!(support::objects(&expected).windows(9).any(|p| p == b"/FontFile"));
     for h in [110.5, 110.625, 110.75, 110.875] {
         assert!(print(h) == expected, "footer moved at {h}px");
     }
@@ -177,4 +178,53 @@ fn reused_inline_rules_still_follow_each_documents_source_order() {
         assert!(paint(&other, &banner) == visible);
         assert!(paint(&banner, &other) == absent);
     }
+}
+
+#[test]
+fn trailing_page_breaks_open_a_sheet_only_for_following_content() {
+    let a = "<div class='cut'>A</div>";
+    for (body, pages) in [
+        (format!("<main>{a}</main>"), 1),
+        (format!("<main><section>{a}</section></main>"), 1),
+        (format!("<main>{a}{a}{a}</main>"), 3),
+        (format!("<main>{a}</main><p>Next</p>"), 2),
+        (format!("<main><section>{a}</section><p>Next</p></main>"), 2),
+        (format!("<main><section class='cut'>{a}</section><p>Next</p></main>"), 2),
+        (format!("<main class='cut'>{a}</main><p>Next</p>"), 2),
+        (format!("<main>{a}<div class='cut'></div></main>"), 2),
+        (format!("<main>{a}<div style='height:12px;background:blue'></div></main>"), 2),
+    ] {
+        let html = format!(
+            "<!doctype html><style>@page{{size:400px 400px;margin:0}}body,p{{margin:0}}.cut{{height:200px;background:red;break-after:page}}</style>{body}"
+        );
+        for paged_js in [false, true] {
+            let pdf = render_with_options(&html, AssetBundle::new(), RenderOptions { paged_js }).unwrap();
+            let count = format!("/Count {pages}\n");
+            assert!(
+                support::objects(&pdf).windows(count.len()).any(|w| w == count.as_bytes()),
+                "expected {pages} sheets for {body}, paged_js={paged_js}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generated_sheets_already_contain_the_continuation_margin() {
+    let css = ".pagedjs_page:not(:first-child){--pagedjs-margin-top:170px!important}";
+    let page = "<div class='pagedjs_page'><div class='pagedjs_sheet'><div>A</div><div>B</div></div></div>";
+    let sheets = format!("<div class='pagedjs_pages'>{page}{page}</div>");
+    let print = |body: &str, rule: &str| {
+        let html = format!(
+            "<!doctype html><style>@page{{size:400px 400px;margin:0}}body{{margin:0}}.pagedjs_page{{height:360px;break-after:page}}.pagedjs_sheet>div,section{{height:180px;background:red}}{rule}</style>{body}"
+        );
+        render_with_options(&html, AssetBundle::new(), RenderOptions { paged_js: true }).unwrap()
+    };
+    let actual = print(&sheets, css);
+    assert!(actual == print(&sheets, ""));
+    assert!(support::objects(&actual).windows(9).any(|w| w == b"/Count 2\n"));
+
+    // A source template may use selectors, a page number or a page class
+    // without containing generated sheets. Its margin still applies.
+    let raw = "<main data-page-number='1'><section></section><section></section><section></section><section></section></main>";
+    assert!(print(raw, css) != print(raw, ""));
 }

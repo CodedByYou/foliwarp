@@ -1,5 +1,6 @@
 //! Using ICC profiles.
 
+use std::io::Read;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::sync::Arc;
 use pdf_writer::{Chunk, Finish, Name, Ref};
 
 use crate::chunk_container::ChunkContainerFn;
+use crate::replay::Piece;
 use crate::resource;
 use crate::resource::Resourceable;
 use crate::serialize::{Cacheable, SerializeContext};
@@ -68,6 +70,18 @@ pub(crate) enum GenericICCProfile {
 }
 
 impl GenericICCProfile {
+    /// The profile as its file holds it.
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>, String> {
+        let data = match self {
+            GenericICCProfile::Luma(l) => &l.0.data,
+            GenericICCProfile::Rgb(r) => &r.0.data,
+            GenericICCProfile::Cmyk(c) => &c.0.data,
+        };
+        let mut plain = Vec::new();
+        flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut plain).map_err(|e| e.to_string())?;
+        Ok(plain)
+    }
+
     pub(crate) fn metadata(&self) -> &ICCMetadata {
         match self {
             GenericICCProfile::Luma(l) => l.metadata(),
@@ -110,6 +124,11 @@ impl<const C: u8> Cacheable for ICCBasedColorSpace<C> {
         array.finish();
 
         Deferred::new(|| chunk)
+    }
+
+    // Page colors only ever use the bundled sRGB and gray profiles.
+    fn piece(self, _: &mut SerializeContext) -> Option<Piece> {
+        (C != 4).then_some(Piece::Space(C))
     }
 }
 

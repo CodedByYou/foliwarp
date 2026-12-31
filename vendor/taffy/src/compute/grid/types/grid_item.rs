@@ -9,6 +9,27 @@ use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{BoxSizing, GridItemStyle, LengthPercentage};
 use core::ops::Range;
 
+/// Per-axis intrinsic measurements. Group the presence flags so that we
+/// keep all float values (including zero) without three padded Options.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in super::super) struct Contributions {
+    min_content: f32,
+    max_content: f32,
+    minimum: f32,
+    has_min_content: bool,
+    has_max_content: bool,
+    has_minimum: bool,
+}
+
+impl Contributions {
+    /// A new available space invalidates the other two measurements.
+    pub(in super::super) fn replace_min_content(&mut self, value: f32) -> bool {
+        let changed = !self.has_min_content || self.min_content != value;
+        *self = Self { min_content: value, has_min_content: true, ..Self::default() };
+        changed
+    }
+}
+
 /// Represents a single grid item
 #[derive(Debug)]
 pub(in super::super) struct GridItem {
@@ -19,7 +40,7 @@ pub(in super::super) struct GridItem {
     ///
     /// We sort the list of grid items during track sizing. This field allows us to sort back the original order
     /// for final positioning
-    pub source_order: u16,
+    pub source_order: u32,
 
     /// The item's definite row-start and row-end, as resolved by the placement algorithm
     /// (in origin-zero coordinates)
@@ -59,13 +80,6 @@ pub(in super::super) struct GridItem {
     /// TODO: Support last baseline and vertical text baselines
     pub baseline_shim: f32,
 
-    /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
-    /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
-    pub row_indexes: Line<u16>,
-    /// The items definite column-start and column-end (same as `column` field, except in a different coordinate system)
-    /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
-    pub column_indexes: Line<u16>,
-
     /// Whether the item crosses a flexible row
     pub crosses_flexible_row: bool,
     /// Whether the item crosses a flexible column
@@ -78,20 +92,19 @@ pub(in super::super) struct GridItem {
     // Caches for intrinsic size computation. These caches are only valid for a single run of the track-sizing algorithm.
     /// Cache for the known_dimensions input to intrinsic sizing computation
     pub available_space_cache: Option<Size<Option<f32>>>,
-    /// Cache for the min-content size
-    pub min_content_contribution_cache: Size<Option<f32>>,
-    /// Cache for the minimum contribution
-    pub minimum_contribution_cache: Size<Option<f32>>,
-    /// Cache for the max-content size
-    pub max_content_contribution_cache: Size<Option<f32>>,
-
-    /// Final y position. Used to compute baseline alignment for the container.
-    pub y_position: f32,
-    /// Final height. Used to compute baseline alignment for the container.
-    pub height: f32,
+    /// Intrinsic measurements indexed by sizing axis.
+    pub contributions: Size<Contributions>,
 }
 
 impl GridItem {
+    #[inline]
+    fn contributions_mut(&mut self, axis: AbstractAxis) -> &mut Contributions {
+        match axis {
+            AbstractAxis::Inline => &mut self.contributions.width,
+            AbstractAxis::Block => &mut self.contributions.height,
+        }
+    }
+
     /// Create a new item given a concrete placement in both axes
     pub fn new_with_placement_style_and_order<S: GridItemStyle>(
         node: NodeId,
@@ -100,7 +113,7 @@ impl GridItem {
         style: S,
         parent_align_items: AlignItems,
         parent_justify_items: AlignItems,
-        source_order: u16,
+        source_order: u32,
     ) -> Self {
         GridItem {
             node,
@@ -121,22 +134,18 @@ impl GridItem {
             justify_self: style.justify_self().unwrap_or(parent_justify_items),
             baseline: None,
             baseline_shim: 0.0,
-            row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
-            column_indexes: Line { start: 0, end: 0 }, // Properly initialised later
             crosses_flexible_row: false,            // Properly initialised later
             crosses_flexible_column: false,         // Properly initialised later
             crosses_intrinsic_row: false,           // Properly initialised later
             crosses_intrinsic_column: false,        // Properly initialised later
             available_space_cache: None,
-            min_content_contribution_cache: Size::NONE,
-            max_content_contribution_cache: Size::NONE,
-            minimum_contribution_cache: Size::NONE,
-            y_position: 0.0,
-            height: 0.0,
+            contributions: Size { width: Contributions::default(), height: Contributions::default() },
         }
     }
 
-    /// This item's placement in the specified axis in OriginZero coordinates
+    /// During placement the origin is the explicit grid. Once placement
+    /// finishes both axes are rebased to the start of the implicit grid.
+    /// Spans and relative order are invariant under that translation.
     pub fn placement(&self, axis: AbstractAxis) -> Line<OriginZeroLine> {
         match axis {
             AbstractAxis::Block => self.row,
@@ -145,11 +154,10 @@ impl GridItem {
     }
 
     /// This item's placement in the specified axis as GridTrackVec indices
-    pub fn placement_indexes(&self, axis: AbstractAxis) -> Line<u16> {
-        match axis {
-            AbstractAxis::Block => self.row_indexes,
-            AbstractAxis::Inline => self.column_indexes,
-        }
+    pub fn placement_indexes(&self, axis: AbstractAxis) -> Line<usize> {
+        // Tracks alternate with gutters. Derive this doubled index only
+        // at use, without retaining a second set of coordinates per item.
+        self.placement(axis).map(|line| 2 * line.0 as usize)
     }
 
     /// Returns a range which can be used as an index into the GridTrackVec in the specified axis
@@ -157,11 +165,11 @@ impl GridItem {
     /// excluding the lines that bound it.
     pub fn track_range_excluding_lines(&self, axis: AbstractAxis) -> Range<usize> {
         let indexes = self.placement_indexes(axis);
-        (indexes.start as usize + 1)..(indexes.end as usize)
+        (indexes.start + 1)..indexes.end
     }
 
     /// Returns the number of tracks that this item spans in the specified axis
-    pub fn span(&self, axis: AbstractAxis) -> u16 {
+    pub fn span(&self, axis: AbstractAxis) -> u32 {
         match axis {
             AbstractAxis::Block => self.row.span(),
             AbstractAxis::Inline => self.column.span(),
@@ -409,11 +417,16 @@ impl GridItem {
         available_space: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
     ) -> f32 {
-        self.min_content_contribution_cache.get(axis).unwrap_or_else(|| {
+        let cache = self.contributions.get(axis);
+        if cache.has_min_content {
+            cache.min_content
+        } else {
             let size = self.min_content_contribution(axis, tree, available_space, inner_node_size);
-            self.min_content_contribution_cache.set(axis, Some(size));
+            let cache = self.contributions_mut(axis);
+            cache.min_content = size;
+            cache.has_min_content = true;
             size
-        })
+        }
     }
 
     /// Compute the item's max content contribution from the provided parameters
@@ -452,11 +465,16 @@ impl GridItem {
         available_space: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
     ) -> f32 {
-        self.max_content_contribution_cache.get(axis).unwrap_or_else(|| {
+        let cache = self.contributions.get(axis);
+        if cache.has_max_content {
+            cache.max_content
+        } else {
             let size = self.max_content_contribution(axis, tree, available_space, inner_node_size);
-            self.max_content_contribution_cache.set(axis, Some(size));
+            let cache = self.contributions_mut(axis);
+            cache.max_content = size;
+            cache.has_max_content = true;
             size
-        })
+        }
     }
 
     /// The minimum contribution of an item is the smallest outer size it can have.
@@ -575,12 +593,18 @@ impl GridItem {
         auto_min: &mut Option<bool>,
         flexible_max: &mut Option<bool>,
     ) -> f32 {
-        self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
+        let cache = self.contributions.get(axis);
+        if cache.has_minimum {
+            cache.minimum
+        } else {
             let size = self.minimum_contribution(
                 tree, axis, axis_tracks, known_dimensions, inner_node_size, auto_min, flexible_max,
             );
-            self.minimum_contribution_cache.set(axis, Some(size));
+            // The minimum calculation may itself populate min-content.
+            let cache = self.contributions_mut(axis);
+            cache.minimum = size;
+            cache.has_minimum = true;
             size
-        })
+        }
     }
 }

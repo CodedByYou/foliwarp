@@ -48,6 +48,14 @@ impl OutlineBuilder {
         Self(tiny_skia_path::PathBuilder::new())
     }
 
+    /// Finish a single outline, retaining only the empty allocations.
+    pub(crate) fn take_bounds(&mut self) -> Option<tiny_skia_path::Rect> {
+        let path = std::mem::take(&mut self.0).finish()?;
+        let bounds = path.bounds();
+        self.0 = path.clear();
+        Some(bounds)
+    }
+
     pub(crate) fn finish(self) -> Option<tiny_skia_path::Path> {
         self.0.finish()
     }

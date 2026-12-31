@@ -446,7 +446,7 @@ mod tests {
                         height: 0.0_f32.as_px(),
                     },
                 ],
-                local_y: f32::NAN, physical: false, resume_units: 0,
+                local_y: f32::NAN, physical: false, resume_units: 0, trailing_lines: 0,
                 is_repeat: false,
             },
         );
@@ -467,7 +467,7 @@ mod tests {
             7,
             PaginationGeometry {
                 fragments: vec![],
-                local_y: f32::NAN, physical: false, resume_units: 0,
+                local_y: f32::NAN, physical: false, resume_units: 0, trailing_lines: 0,
                 is_repeat: false,
             },
         );

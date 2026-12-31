@@ -1,7 +1,7 @@
 //! A cache for storing the results of layout computation
-use crate::geometry::Size;
+use crate::geometry::{Line, Size};
 use crate::style::AvailableSpace;
-use crate::tree::{LayoutOutput, RunMode};
+use crate::tree::{LayoutInput, LayoutOutput, RequestedAxis, RunMode, SizingMode};
 
 /// The number of cache entries for each node in the tree
 const CACHE_SIZE: usize = 9;
@@ -18,6 +18,129 @@ pub(crate) struct CacheEntry<T> {
     content: T,
 }
 
+/// Where a grid item has its first baseline when it is laid out at its minimum
+/// width. A grid that aligns its items by their baselines asks for this in
+/// every pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct ItemBaseline {
+    /// The size percentages of the item refer to. `None` if it has none.
+    pub parent_size: Option<Size<Option<f32>>>,
+    /// The first baseline
+    pub baseline: Option<f32>,
+    /// The height
+    pub height: f32,
+}
+
+/// A cached measurement. A request for the width alone can leave the height
+/// open. It is NaN then, and the rest of the request is kept to finish it.
+/// Nodes keep up to nine of these, so the fields are packed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+struct MeasureEntry {
+    /// The initial cached size of the node itself. NaN stands for `None`.
+    known_dimensions: Size<f32>,
+    /// The definite part of the available space. The kind is in `flags`.
+    available_space: Size<f32>,
+    /// The cached size of the item
+    size: Size<f32>,
+    /// The size percentages refer to. NaN stands for `None`.
+    parent_size: Size<f32>,
+    /// Whether the size styles of the item were ignored. A `bool` also leaves
+    /// room for the tag of an `Option` around the entry.
+    content_sizing: bool,
+    /// Two bits for each available space, then the switches below
+    flags: u8,
+}
+
+/// The top margin of the item could collapse
+const COLLAPSIBLE_START: u8 = 1 << 4;
+/// The bottom margin of the item could collapse
+const COLLAPSIBLE_END: u8 = 1 << 5;
+
+#[inline(always)]
+fn pack_space(space: AvailableSpace) -> (f32, u8) {
+    match space {
+        AvailableSpace::Definite(value) => (value, 0),
+        AvailableSpace::MinContent => (0., 1),
+        AvailableSpace::MaxContent => (0., 2),
+    }
+}
+
+#[inline(always)]
+fn unpack_space(value: f32, kind: u8) -> AvailableSpace {
+    match kind & 3 {
+        0 => AvailableSpace::Definite(value),
+        1 => AvailableSpace::MinContent,
+        _ => AvailableSpace::MaxContent,
+    }
+}
+
+impl MeasureEntry {
+    #[inline]
+    fn new(inputs: &LayoutInput, size: Size<f32>) -> Self {
+        let (width, width_kind) = pack_space(inputs.available_space.width);
+        let (height, height_kind) = pack_space(inputs.available_space.height);
+        let mut flags = width_kind | height_kind << 2;
+        if inputs.vertical_margins_are_collapsible.start {
+            flags |= COLLAPSIBLE_START;
+        }
+        if inputs.vertical_margins_are_collapsible.end {
+            flags |= COLLAPSIBLE_END;
+        }
+        Self {
+            known_dimensions: inputs.known_dimensions.map(|v| v.unwrap_or(f32::NAN)),
+            available_space: Size { width, height },
+            size,
+            parent_size: inputs.parent_size.map(|v| v.unwrap_or(f32::NAN)),
+            content_sizing: inputs.sizing_mode == SizingMode::ContentSize,
+            flags,
+        }
+    }
+
+    #[inline(always)]
+    fn known_dimensions(&self) -> Size<Option<f32>> {
+        self.known_dimensions.map(|v| (!v.is_nan()).then_some(v))
+    }
+
+    #[inline(always)]
+    fn available_space(&self) -> Size<AvailableSpace> {
+        Size {
+            width: unpack_space(self.available_space.width, self.flags),
+            height: unpack_space(self.available_space.height, self.flags >> 2),
+        }
+    }
+
+    /// The original request, for both axes
+    fn request(&self) -> LayoutInput {
+        LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: if self.content_sizing { SizingMode::ContentSize } else { SizingMode::InherentSize },
+            axis: RequestedAxis::Both,
+            known_dimensions: self.known_dimensions(),
+            parent_size: self.parent_size.map(|v| (!v.is_nan()).then_some(v)),
+            available_space: self.available_space(),
+            vertical_margins_are_collapsible: Line {
+                start: self.flags & COLLAPSIBLE_START != 0,
+                end: self.flags & COLLAPSIBLE_END != 0,
+            },
+        }
+    }
+}
+
+/// The answer of a cache to a layout request
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CacheLookup {
+    /// The stored result
+    Hit(LayoutOutput),
+    /// The height of an earlier measurement is still open and decides this
+    /// request. Compute the enclosed request, store it with the enclosed
+    /// width, which was handed out already, then ask again.
+    Finish(LayoutInput, f32),
+    /// Nothing usable is stored
+    Miss,
+}
+
 /// A cache for caching the results of a sizing a Grid Item or Flexbox Item
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
@@ -26,9 +149,14 @@ pub struct Cache {
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
     /// The cache entries for the node's preliminary size measurements
     #[cfg(all(feature = "std", not(feature = "serde")))]
-    measure_entries: Option<Box<[Option<CacheEntry<Size<f32>>>; CACHE_SIZE]>>,
+    measure_entries: Option<Box<[Option<MeasureEntry>; CACHE_SIZE]>>,
     #[cfg(any(not(feature = "std"), feature = "serde"))]
-    measure_entries: [Option<CacheEntry<Size<f32>>>; CACHE_SIZE],
+    measure_entries: [Option<MeasureEntry>; CACHE_SIZE],
+    /// The baseline of the node as a grid item
+    #[cfg(all(feature = "std", not(feature = "serde")))]
+    item_baseline: Option<Box<ItemBaseline>>,
+    #[cfg(any(not(feature = "std"), feature = "serde"))]
+    item_baseline: Option<ItemBaseline>,
     /// Tracks if all cache entries are empty
     is_empty: bool,
 }
@@ -48,6 +176,7 @@ impl Cache {
             measure_entries: None,
             #[cfg(any(not(feature = "std"), feature = "serde"))]
             measure_entries: [None; CACHE_SIZE],
+            item_baseline: None,
             is_empty: true,
         }
     }
@@ -140,36 +269,85 @@ impl Cache {
                 })
                 .map(|e| e.content),
             RunMode::ComputeSize => {
-                // Text and final-layout-only nodes need no measurement array.
-                #[cfg(all(feature = "std", not(feature = "serde")))]
-                let entries = self.measure_entries.as_deref()?;
-                #[cfg(any(not(feature = "std"), feature = "serde"))]
-                let entries = &self.measure_entries;
-                for entry in entries.iter().flatten() {
-                    let cached_size = entry.content;
-
-                    if (known_dimensions.width == entry.known_dimensions.width
-                        || known_dimensions.width == Some(cached_size.width))
-                        && (known_dimensions.height == entry.known_dimensions.height
-                            // A previously automatic height matching the new
-                            // definite height does not establish intrinsic-width
-                            // equivalence. Descendants may now stretch.
-                            || (known_dimensions.height == Some(cached_size.height)
-                                && (known_dimensions.width.is_some() || available_space.width.is_definite()
-                                    || entry.known_dimensions.height.is_some())))
-                        && (known_dimensions.width.is_some()
-                            || entry.available_space.width.is_roughly_equal(available_space.width))
-                        && (known_dimensions.height.is_some()
-                            || entry.available_space.height.is_roughly_equal(available_space.height))
-                    {
-                        return Some(LayoutOutput::from_outer_size(cached_size));
-                    }
+                let request = LayoutInput {
+                    run_mode,
+                    sizing_mode: SizingMode::InherentSize,
+                    axis: RequestedAxis::Both,
+                    known_dimensions,
+                    parent_size: Size::NONE,
+                    available_space,
+                    vertical_margins_are_collapsible: Line::FALSE,
+                };
+                match self.lookup(&request) {
+                    CacheLookup::Hit(output) => Some(output),
+                    _ => None,
                 }
-
-                None
             }
             RunMode::PerformHiddenLayout => None,
         }
+    }
+
+    /// Look up the result of any request, including one for a single axis
+    #[inline]
+    pub fn lookup(&self, inputs: &LayoutInput) -> CacheLookup {
+        let LayoutInput { known_dimensions, available_space, run_mode, .. } = *inputs;
+        if run_mode != RunMode::ComputeSize {
+            return self.get(known_dimensions, available_space, run_mode).map_or(CacheLookup::Miss, CacheLookup::Hit);
+        }
+        // Text and final-layout-only nodes need no measurement array.
+        #[cfg(all(feature = "std", not(feature = "serde")))]
+        let Some(entries) = self.measure_entries.as_deref() else { return CacheLookup::Miss };
+        #[cfg(any(not(feature = "std"), feature = "serde"))]
+        let entries = &self.measure_entries;
+        for entry in entries.iter().flatten() {
+            let (size, known, space) = (entry.size, entry.known_dimensions(), entry.available_space());
+            if !((known_dimensions.width == known.width
+                || known_dimensions.width == Some(size.width))
+                && (known_dimensions.width.is_some()
+                    || space.width.is_roughly_equal(available_space.width))
+                && (known_dimensions.height.is_some()
+                    || space.height.is_roughly_equal(available_space.height)))
+            {
+                continue;
+            }
+            if known_dimensions.height != known.height {
+                // A previously automatic height matching the new
+                // definite height does not establish intrinsic-width
+                // equivalence. Descendants may now stretch.
+                let comparable = known_dimensions.height.is_some()
+                    && (known_dimensions.width.is_some()
+                        || available_space.width.is_definite()
+                        || known.height.is_some());
+                if !comparable {
+                    continue;
+                }
+                if size.height.is_nan() {
+                    return CacheLookup::Finish(entry.request(), size.width);
+                }
+                if known_dimensions.height != Some(size.height) {
+                    continue;
+                }
+            } else if size.height.is_nan() && !inputs.width_only() {
+                return CacheLookup::Finish(entry.request(), size.width);
+            }
+            return CacheLookup::Hit(LayoutOutput::from_outer_size(size));
+        }
+        CacheLookup::Miss
+    }
+
+    /// Store the result of a request
+    pub fn store_request(&mut self, inputs: &LayoutInput, output: LayoutOutput) {
+        let LayoutInput { known_dimensions, available_space, run_mode, .. } = *inputs;
+        if run_mode != RunMode::ComputeSize {
+            return self.store(known_dimensions, available_space, run_mode, output);
+        }
+        self.is_empty = false;
+        let cache_slot = Self::compute_cache_slot(known_dimensions, available_space);
+        #[cfg(all(feature = "std", not(feature = "serde")))]
+        let entries = self.measure_entries.get_or_insert_with(|| Box::new([None; CACHE_SIZE]));
+        #[cfg(any(not(feature = "std"), feature = "serde"))]
+        let entries = &mut self.measure_entries;
+        entries[cache_slot] = Some(MeasureEntry::new(inputs, output.size));
     }
 
     /// Store a computed size in the cache
@@ -185,18 +363,44 @@ impl Cache {
                 self.is_empty = false;
                 self.final_layout_entry = Some(CacheEntry { known_dimensions, available_space, content: layout_output })
             }
-            RunMode::ComputeSize => {
-                self.is_empty = false;
-                let cache_slot = Self::compute_cache_slot(known_dimensions, available_space);
-                #[cfg(all(feature = "std", not(feature = "serde")))]
-                let entries = self.measure_entries.get_or_insert_with(|| Box::new([None; CACHE_SIZE]));
-                #[cfg(any(not(feature = "std"), feature = "serde"))]
-                let entries = &mut self.measure_entries;
-                entries[cache_slot] =
-                    Some(CacheEntry { known_dimensions, available_space, content: layout_output.size });
-            }
+            RunMode::ComputeSize => self.store_request(
+                &LayoutInput {
+                    run_mode,
+                    sizing_mode: SizingMode::InherentSize,
+                    axis: RequestedAxis::Both,
+                    known_dimensions,
+                    parent_size: Size::NONE,
+                    available_space,
+                    vertical_margins_are_collapsible: Line::FALSE,
+                },
+                layout_output,
+            ),
             RunMode::PerformHiddenLayout => {}
         }
+    }
+
+    /// The stored baseline of a grid item, if it holds for this parent size.
+    /// The final layout goes: measuring a block places its contents, so they
+    /// may have changed since.
+    #[inline]
+    pub fn item_baseline(&mut self, parent_size: Size<Option<f32>>) -> Option<ItemBaseline> {
+        self.final_layout_entry = None;
+        #[cfg(all(feature = "std", not(feature = "serde")))]
+        let stored = self.item_baseline.as_deref().copied();
+        #[cfg(any(not(feature = "std"), feature = "serde"))]
+        let stored = self.item_baseline;
+        stored.filter(|item| item.parent_size.is_none_or(|size| size == parent_size))
+    }
+
+    /// Store the baseline of a grid item. The layout it was taken from is not
+    /// the final one. At its minimum width a text breaks at every opportunity.
+    /// At the same width, but given, it fills its lines.
+    pub fn store_item_baseline(&mut self, item: ItemBaseline) {
+        self.is_empty = false;
+        self.final_layout_entry = None;
+        #[cfg(all(feature = "std", not(feature = "serde")))]
+        let item = Box::new(item);
+        self.item_baseline = Some(item);
     }
 
     /// Clear all cache entries and reports clear operation outcome ([`ClearState`])
@@ -221,3 +425,5 @@ pub enum ClearState {
     /// Everything was already cleared
     AlreadyEmpty,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<MeasureEntry>>() == 36);

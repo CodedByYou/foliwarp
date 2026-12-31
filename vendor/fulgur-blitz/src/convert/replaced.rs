@@ -130,6 +130,7 @@ pub(super) fn make_image_entry(
     let (w, h) = resolve_image_dimensions(&data, format, css_w, css_h);
     crate::drawables::ImageEntry {
         contain: false,
+        cover: false,
         object_position: [0.5; 2],
         origin_x: 0.0,
         fit_delta: [0.0; 4],
@@ -218,12 +219,16 @@ fn convert_image(
         opacity,
         visible,
     );
-    entry.contain = node.primary_styles().is_some_and(|s|
-        s.clone_object_fit() == ::style::computed_values::object_fit::T::Contain);
+    if let Some(style) = node.primary_styles() {
+        use ::style::computed_values::object_fit::T as Fit;
+        let fit = style.clone_object_fit();
+        entry.contain = fit == Fit::Contain;
+        entry.cover = fit == Fit::Cover;
+    }
     entry.origin_x = out.print_origin_x;
     // Fit a positioned replaced element in its fractional containing box.
     // Retain the pagination offsets supplied by the painter.
-    if entry.contain && node.primary_styles().is_some_and(|s|
+    if (entry.contain || entry.cover) && node.primary_styles().is_some_and(|s|
         s.get_box().clone_position().is_absolutely_positioned()) {
         let mut ancestor = Some(node);
         while let Some(c) = ancestor {
@@ -234,7 +239,7 @@ fn convert_image(
         entry.fit_delta[2] = node.unrounded_layout.size.width - node.final_layout.size.width;
         entry.fit_delta[3] = node.unrounded_layout.size.height - node.final_layout.size.height;
     }
-    if entry.contain && let Some(s) = node.primary_styles() {
+    if (entry.contain || entry.cover) && let Some(s) = node.primary_styles() {
         let pos = s.clone_object_position();
         entry.object_position = [
             pos.horizontal.to_percentage().map_or(0.5, |p| p.0),

@@ -11,3 +11,13 @@ crate-type = ["cdylib"]
 [dependencies]
 foliwarp = { path = "../.." }
 serde_json = "1"
+
+[target.'cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))'.dependencies]
+mimalloc = "=0.1.52"
+
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
+foliwarp = { path = "../..", features = ["mapped-system-fonts"] }
+libmimalloc-sys = "=0.1.49"
+
+[build-dependencies]
+cc = "1"

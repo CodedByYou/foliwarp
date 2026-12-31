@@ -45,16 +45,22 @@ pub enum TextDecorationStyle {
     Wavy,
 }
 
+/// Paint attached to a non-atomic inline fragment, in CSS pixels.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum InlinePaint {
+    #[default]
+    None,
+    Edges([f32; 3], [u8; 4]),
+    Background { top: f32, height: f32, width: f32, radius: f32, color: [u8; 4], stroke: f32, edge: [u8;4] },
+}
+
 /// All text-decoration info for a glyph run.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextDecoration {
     /// Unsnapped line origin minus its snapped origin, in CSS pixels.
     pub baseline_fraction: f32,
     pub(crate) trim_space: bool,
-    // Signed edge widths in CSS pixels. A pair of adjoining edges
-    // with a block-axis border describes an empty inline frame.
-    pub(crate) sides: [f32; 3],
-    pub(crate) edge_color: [u8; 4],
+    pub(crate) paint: InlinePaint,
     pub line: TextDecorationLine,
     pub style: TextDecorationStyle,
     pub color: [u8; 4],
@@ -193,7 +199,7 @@ pub struct LinkSpan {
 #[derive(Clone, Debug)]
 pub struct ShapedGlyphRun {
     pub synthetic_italic: bool,
-    pub font_data: Arc<Vec<u8>>,
+    pub font_data: Arc<FontProgram>,
     pub font_index: u32,
     pub font_size: crate::units::Pt,
     pub color: [u8; 4], // RGBA
@@ -738,7 +744,7 @@ struct DecorationSpan {
     width: crate::units::Pt,
     decoration: TextDecoration,
     /// Use metrics from the first run in the span
-    font_data: Arc<Vec<u8>>,
+    font_data: Arc<FontProgram>,
     font_index: u32,
     font_size: crate::units::Pt,
 }
@@ -758,8 +764,8 @@ fn draw_line_decorations(
             LineItem::Image(_) => continue,
             LineItem::InlineBox(_) => continue,
         };
-        let [left,right,frame] = run.decoration.sides;
-        if left>0. || right>0. {
+        if let InlinePaint::Edges([left,right,frame], color) = run.decoration.paint
+            && (left>0. || right>0.) {
             use skrifa::instance::{Size,LocationRef};
             let em = run.font_size.to_f32()/0.75;
             let start = (x+run.x_offset).to_f32()/0.75;
@@ -768,7 +774,7 @@ fn draw_line_decorations(
                 let metrics = font.metrics(Size::new(em),LocationRef::default());
                 let height = metrics.ascent.round()-metrics.descent.round();
                 let top = baseline_y.to_f32() - metrics.ascent.round()*0.75;
-                let [r,g,b,a] = run.decoration.edge_color;
+                let [r,g,b,a] = color;
                 let fill = krilla::paint::Fill {
                     paint: krilla::color::rgb::Color::new(r,g,b).into(),
                     opacity: krilla::num::NormalizedF32::new(a as f32/255.).unwrap_or(krilla::num::NormalizedF32::ONE),
@@ -989,13 +995,29 @@ fn link_span_ptr(link: Option<&Arc<LinkSpan>>) -> Option<usize> {
     link.map(|l| Arc::as_ptr(l) as usize)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub type FontProgram = fulgur_core::asset::RegisteredFont;
+
+#[cfg(target_os = "macos")]
+pub trait FontStorage: AsRef<[u8]> + Send + Sync + std::fmt::Debug {}
+#[cfg(target_os = "macos")]
+impl<T: AsRef<[u8]> + Send + Sync + std::fmt::Debug> FontStorage for T {}
+#[cfg(target_os = "macos")]
+pub type FontProgram = dyn FontStorage;
+#[cfg(target_os = "macos")]
+impl std::ops::Deref for dyn FontStorage {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { self.as_ref() }
+}
+
 // The cache owns the same immutable bytes as the parsed face. Replacing
 // them with every equivalent allocation keeps two full copies alive.
 struct PrintFace {
-    source: Arc<Vec<u8>>,
+    source: Arc<FontProgram>,
     index: u32,
     font: krilla::text::Font,
-    alias: std::sync::Weak<Vec<u8>>,
+    alias: std::sync::Weak<FontProgram>,
+    figures: std::cell::OnceCell<Option<std::rc::Rc<parley::TabularAlphabet>>>,
 }
 
 thread_local! {
@@ -1004,33 +1026,46 @@ thread_local! {
 
 /// A system fallback is usually a new mapping of the same file. Compare
 /// the bytes before copying. A path or family name is not a content key.
-pub(crate) fn fallback_bytes(data: &[u8], index: u32) -> Arc<Vec<u8>> {
+pub(crate) fn fallback_bytes(data: &[u8], index: u32) -> Arc<FontProgram> {
     FACES.with_borrow(|faces| {
-        faces.iter().find(|f| f.index == index && f.source.as_slice() == data)
-            .map(|f| f.source.clone()).unwrap_or_else(|| Arc::new(data.to_vec()))
+        faces.iter().find(|f| f.index == index && &f.source[..] == data)
+            .map(|f| f.source.clone()).unwrap_or_else(|| Arc::new(fulgur_core::asset::RegisteredFont::from(data.to_vec())))
     })
 }
 
-fn print_font(bytes: &Arc<Vec<u8>>, index: u32) -> Option<krilla::text::Font> {
+pub(crate) fn print_font(bytes: &Arc<FontProgram>, index: u32) -> Option<krilla::text::Font> {
     FACES.with_borrow_mut(|cache| {
         for saved in cache.iter_mut() {
             if index != saved.index { continue; }
             // Weak keeps the allocation identity unique until the alias
             // is replaced, without retaining a second font program.
-            if Arc::ptr_eq(&saved.source, bytes) || saved.alias.as_ptr() == Arc::as_ptr(bytes) {
+            if Arc::ptr_eq(&saved.source, bytes) || std::ptr::addr_eq(saved.alias.as_ptr(), Arc::as_ptr(bytes)) {
                 return Some(saved.font.clone());
             }
-            if *saved.source == **bytes {
+            if saved.source[..] == bytes[..] {
                 saved.alias = Arc::downgrade(bytes);
                 return Some(saved.font.clone());
             }
         }
-        let font = krilla::text::Font::new(bytes.clone().into(), index)?;
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes.clone();
+        let font = krilla::text::Font::new(data.into(), index)?;
         if bytes.len() <= 4 * 1024 * 1024 {
             if cache.len() >= 12 { cache.remove(0); }
-            cache.push(PrintFace { source: bytes.clone(), index, font: font.clone(), alias: std::sync::Weak::new() });
+            cache.push(PrintFace { source: bytes.clone(), index, font: font.clone(), alias: std::sync::Weak::<fulgur_core::asset::RegisteredFont>::new(), figures: Default::default() });
         }
         Some(font)
+    })
+}
+
+/// The figures of a face, inspected once while the face stays in use.
+pub(crate) fn tabular_figures(bytes: &Arc<FontProgram>, index: u32) -> Option<std::rc::Rc<parley::TabularAlphabet>> {
+    let read = || parley::TabularAlphabet::inspect(bytes, index).map(std::rc::Rc::new);
+    print_font(bytes, index)?;
+    FACES.with_borrow(|faces| {
+        faces.iter()
+            .find(|f| f.index == index
+                && (Arc::ptr_eq(&f.source, bytes) || std::ptr::addr_eq(f.alias.as_ptr(), Arc::as_ptr(bytes))))
+            .map_or_else(read, |f| f.figures.get_or_init(read).clone())
     })
 }
 
@@ -1066,6 +1101,43 @@ pub fn draw_shaped_lines(
                 LineItem::Text(run) => {
                     if let Some(tracker) = run_region.as_mut() {
                         tracker.transition_to(canvas, link_span_ptr(run.link.as_ref()));
+                    }
+                    if let InlinePaint::Background { top, height, width, radius, color, stroke, edge } = run.decoration.paint {
+                        let start = (x + run.x_offset).to_f32() / 0.75;
+                        let width = ((start + width).round() - start.round()) * 0.75;
+                        let height = height * 0.75;
+                        let r = (radius * 0.75).min(width.min(height) * 0.5);
+                        let y = baseline_y.to_f32() + top * 0.75;
+                        if width > 0. && height > 0.
+                            && let Some(path) = crate::draw_primitives::build_rounded_rect_path(
+                                start.round() * 0.75, y, width, height, &[[r; 2]; 4])
+                        {
+                            let [cr,cg,cb,a] = color;
+                            canvas.surface.set_stroke(None);
+                            canvas.surface.set_fill(Some(krilla::paint::Fill {
+                                paint: krilla::color::rgb::Color::new(cr,cg,cb).into(),
+                                opacity: krilla::num::NormalizedF32::new(a as f32/255.).unwrap(),
+                                rule: Default::default(),
+                            }));
+                            canvas.surface.draw_path(&path);
+                            let w = stroke * 0.75;
+                            let inset = w * 0.5;
+                            if w > 0. && width > w && height > w
+                                && let Some(path) = crate::draw_primitives::build_rounded_rect_path(
+                                    start.round()*0.75+inset, y+inset, width-w, height-w,
+                                    &[[(r-inset).max(0.); 2]; 4])
+                            {
+                                let [red,green,blue,alpha] = edge;
+                                canvas.surface.set_fill(None);
+                                canvas.surface.set_stroke(Some(krilla::paint::Stroke {
+                                    paint: krilla::color::rgb::Color::new(red,green,blue).into(),
+                                    opacity: krilla::num::NormalizedF32::new(alpha as f32/255.).unwrap(),
+                                    width: w, ..Default::default()
+                                }));
+                                canvas.surface.draw_path(&path);
+                                canvas.surface.set_stroke(None);
+                            }
+                        }
                     }
                     // Paint the skip-ink mask under the glyphs. Source-over
                     // coverage at antialiased edges depends on paint order.
@@ -2279,7 +2351,7 @@ mod text_decoration_tests {
     fn text_decoration_same_appearance_identical() {
         let d = TextDecoration {
             trim_space: false,
-            baseline_fraction: 0., sides: [0.;3], edge_color:[0;4],
+            baseline_fraction: 0., paint: Default::default(),
             line: TextDecorationLine::UNDERLINE,
             style: TextDecorationStyle::Solid,
             color: [0, 0, 0, 255],
@@ -2291,7 +2363,7 @@ mod text_decoration_tests {
     fn text_decoration_same_appearance_differs_on_color() {
         let a = TextDecoration {
             trim_space: false,
-            baseline_fraction: 0., sides: [0.;3], edge_color:[0;4],
+            baseline_fraction: 0., paint: Default::default(),
             line: TextDecorationLine::UNDERLINE,
             style: TextDecorationStyle::Solid,
             color: [0, 0, 0, 255],
@@ -2307,7 +2379,7 @@ mod text_decoration_tests {
     fn text_decoration_same_appearance_differs_on_style() {
         let a = TextDecoration {
             trim_space: false,
-            baseline_fraction: 0., sides: [0.;3], edge_color:[0;4],
+            baseline_fraction: 0., paint: Default::default(),
             line: TextDecorationLine::UNDERLINE,
             style: TextDecorationStyle::Solid,
             color: [0, 0, 0, 255],
@@ -2323,13 +2395,13 @@ mod text_decoration_tests {
     fn text_decoration_same_appearance_differs_on_line() {
         let a = TextDecoration {
             trim_space: false,
-            baseline_fraction: 0., sides: [0.;3], edge_color:[0;4],
+            baseline_fraction: 0., paint: Default::default(),
             line: TextDecorationLine::UNDERLINE,
             style: TextDecorationStyle::Solid,
             color: [0, 0, 0, 255],
         };
         let b = TextDecoration {
-            baseline_fraction: 0., sides: [0.;3], edge_color:[0;4],
+            baseline_fraction: 0., paint: Default::default(),
             line: TextDecorationLine::LINE_THROUGH,
             ..a
         };
@@ -2830,7 +2902,7 @@ mod draw_decoration_direct_tests {
     fn draw_line_decorations_adjacent_runs_span_merging_fires() {
         let decoration = TextDecoration {
             trim_space: false,
-            baseline_fraction: 0., sides: [0.;3], edge_color:[0;4],
+            baseline_fraction: 0., paint: Default::default(),
             line: TextDecorationLine::UNDERLINE,
             style: TextDecorationStyle::Solid,
             color: [0, 0, 0, 255],

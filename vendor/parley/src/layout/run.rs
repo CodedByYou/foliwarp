@@ -6,6 +6,33 @@ use super::{
 };
 
 impl<'a, B: Brush> Run<'a, B> {
+    /// Visit the one-glyph clusters of a complete LTR run directly, with the
+    /// glyph, its advance and its horizontal offset.
+    /// A partial visit is discarded by the caller on any complex cluster.
+    pub fn visit_inline_glyphs(&self, window: Range<usize>, mut visit: impl FnMut(u32, f32, f32, Range<usize>)) -> bool {
+        let clusters = &self.layout.data.clusters[self.cluster_range()];
+        if self.is_rtl() || window != (0..clusters.len()) {
+            return false;
+        }
+        for c in clusters {
+            if c.is_ligature_start() || c.is_ligature_component() {
+                return false;
+            }
+            match c.glyph_len {
+                0xff => visit(c.glyph_offset, c.advance, 0., c.text_range(self.data)),
+                1 => {
+                    let g = &self.layout.data.glyphs[self.data.glyph_start + c.glyph_offset as usize];
+                    if g.y != 0. {
+                        return false;
+                    }
+                    visit(g.id, g.advance, g.x, c.text_range(self.data));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(crate) fn new(
         layout: &'a Layout<B>,
         line_index: u32,

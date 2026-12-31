@@ -8,7 +8,9 @@ Foliwarp includes modified source from the following projects. Each directory in
 | [Blitz](https://github.com/DioxusLabs/blitz) | HTML parsing, DOM and CSS layout integration | MIT or Apache-2.0 |
 | [Taffy](https://github.com/DioxusLabs/taffy) | Box, grid and flex layout | MIT |
 | [Parley and Fontique](https://github.com/linebender/parley) | Text layout and font selection | MIT or Apache-2.0 |
-| [Krilla](https://github.com/LaurenzV/krilla) | PDF encoding and font embedding | MIT or Apache-2.0, see [additional notices](vendor/krilla/NOTICE.md) |
+| [usvg 0.45.1](https://github.com/linebender/resvg/tree/v0.45.1/crates/usvg) | SVG parsing with local print text-path changes | [MIT](vendor/usvg/LICENSE-MIT) or [Apache-2.0](vendor/usvg/LICENSE-APACHE) |
+| [pdf-writer 0.14.0](https://github.com/typst/pdf-writer) | PDF objects and cross-reference offsets with a local output drain | [MIT](vendor/pdf-writer/LICENSE-MIT) or [Apache-2.0](vendor/pdf-writer/LICENSE-APACHE) |
+| [Krilla](https://github.com/LaurenzV/krilla) | PDF encoding, font embedding and [SVG output](vendor/krilla-svg) | MIT or Apache-2.0, see [additional notices](vendor/krilla/NOTICE.md) |
 | [tiny-skia-path](https://github.com/RazrFalcon/tiny-skia) | Path geometry | BSD-3-Clause |
 
 Blitz includes Mozilla resources. See the [MPL 2.0](licenses/MPL-2.0.txt) and the notices in the source. Krilla includes [ICC profiles](vendor/krilla/icc/LICENSE). [Cargo.lock](Cargo.lock) lists packages used in the build, including Stylo and the Rust bindings to Skia.

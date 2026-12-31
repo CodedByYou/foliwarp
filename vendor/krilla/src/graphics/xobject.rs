@@ -7,6 +7,7 @@ use crate::chunk_container::ChunkContainerFn;
 use crate::configure::ValidationError;
 use crate::geom::Rect;
 use crate::graphics::color::{rgb, DEVICE_RGB};
+use crate::replay::{Form, Piece, Sheet};
 use crate::resource;
 use crate::resource::{Resource, Resourceable};
 use crate::serialize::{Cacheable, MaybeDeviceColorSpace, SerializeContext};
@@ -142,6 +143,23 @@ impl Cacheable for XObject {
 
             chunk
         })
+    }
+
+    fn piece(self, _: &mut SerializeContext) -> Option<Piece> {
+        Some(Piece::Form(self.form()))
+    }
+}
+
+impl XObject {
+    fn form(self) -> Form {
+        let stream = &self.0.stream;
+        let area = self.bbox().to_pdf_rect();
+        Form {
+            sheet: Sheet::new(stream.content.clone(), &stream.resource_dictionary),
+            bbox: [area.x1, area.y1, area.x2, area.y2],
+            group: self.0.isolated || self.0.transparency_group_color_space,
+            isolated: self.0.isolated,
+        }
     }
 }
 

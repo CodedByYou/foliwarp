@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use markup5ever::{QualName, local_name, ns};
 use parley::{
-    FontContext, InlineBox, LayoutContext, StyleProperty, TreeBuilder, WhiteSpaceCollapse,
+    FontContext, InlineBox, LayoutContext, TreeBuilder, WhiteSpaceCollapse,
 };
 use slab::Slab;
 use style::{
@@ -21,7 +21,7 @@ use crate::{
     layout::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
     node::{
         ListItemLayout, ListItemLayoutPosition, Marker, NodeFlags, NodeKind, SpecialElementData,
-        TextBrush, TextInputData, TextLayout,
+        TextBrush, TextLayout,
     },
     qual_name, stylo_to_parley,
 };
@@ -89,6 +89,29 @@ pub(crate) fn collect_layout_children(
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
+        // A closed menu exposes one option in the box tree. Do not
+        // change the DOM or suppress siblings in a list box.
+        if tag_name == "select" && el.attr(local_name!("multiple")).is_none()
+            && matches!(el.attr(local_name!("size")), None | Some("0" | "1"))
+        {
+            let mut selected = None;
+            for &id in &doc.nodes[container_node_id].children {
+                let Some(option) = doc.nodes[id].element_data() else { continue };
+                if option.name.local.as_ref() == "optgroup" {
+                    selected = None;
+                    break;
+                }
+                if option.name.local.as_ref() == "option"
+                    && (selected.is_none() || option.attr(local_name!("selected")).is_some())
+                {
+                    selected = Some(id);
+                }
+            }
+            if let Some(id) = selected {
+                layout_children.push(id);
+                return;
+            }
+        }
         if matches!(tag_name, "input" | "textarea") {
             let type_attr: Option<&str> = doc.nodes[container_node_id]
                 .data
@@ -111,7 +134,17 @@ pub(crate) fn collect_layout_children(
 
         #[cfg(feature = "svg")]
         if matches!(tag_name, "svg") {
-            let mut outer_html = doc.get_node(container_node_id).unwrap().outer_html();
+            #[cfg(feature = "headless-pdf")]
+            let responsive = [local_name!("width"), local_name!("height")].into_iter()
+                .any(|name| el.attr(name).is_some_and(|s| s.ends_with('%')));
+            let mut outer_html = String::new();
+            #[cfg(feature = "headless-pdf")]
+            let viewport = crate::svg_fonts::intrinsic_viewport(
+                el.attr(local_name!("width")), el.attr(local_name!("height")), el.attr(local_name!("viewBox")),
+            );
+            #[cfg(not(feature = "headless-pdf"))]
+            let viewport = None;
+            doc.nodes[container_node_id].write_outer_with_viewport(&mut outer_html, viewport);
 
             // HACK: usvg fails to parse SVGs that don't have the SVG xmlns set. So inject it
             // if the generated source doesn't have it.
@@ -120,12 +153,101 @@ pub(crate) fn collect_layout_children(
                     outer_html.replace("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"");
             }
 
-            // Remove contruction damage from subtree
+            // Stylo has already matched the document's font rules. When
+            // labels inherit the root face unchanged, usvg needs only the
+            // font defaults and any SVG-specific paint declarations.
+            #[cfg(feature = "headless-pdf")]
+            let has_labels = outer_html.contains("<text");
+            #[cfg(feature = "headless-pdf")]
+            let mut styled_label = false;
+            // Remove construction damage from subtree
             doc.iter_subtree_mut(container_node_id, |id: usize, doc: &mut BaseDocument| {
+                #[cfg(feature = "headless-pdf")]
+                if has_labels && !styled_label && doc.nodes[id].element_data().is_some_and(|e|
+                    matches!(e.name.local.as_ref(), "text" | "tspan" | "textPath")) {
+                    styled_label = match (doc.nodes[container_node_id].primary_styles(), doc.nodes[id].primary_styles()) {
+                        (Some(root), Some(style)) => {
+                            root.get_font() != style.get_font()
+                                || root.clone_letter_spacing() != style.clone_letter_spacing()
+                                || root.clone_word_spacing() != style.clone_word_spacing()
+                                || root.clone_text_decoration_line() != style.clone_text_decoration_line()
+                                || root.clone_color() != style.clone_color()
+                                || root.clone_visibility() != style.clone_visibility()
+                                || style.clone_display().is_none()
+                        }
+                        _ => true,
+                    };
+                }
                 doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
 
-            match crate::util::parse_svg(outer_html.as_bytes()) {
+            #[cfg(feature = "headless-pdf")]
+            let image = {
+                // A standalone SVG parser cannot see the computed family it
+                // inherits from HTML. An explicit inner SVG family still wins.
+                let family = doc.nodes[container_node_id].primary_styles().and_then(|style| {
+                    use style::values::computed::font::SingleFontFamily;
+                    match style.get_font().font_family.families.iter().next()? {
+                        SingleFontFamily::FamilyName(name) => Some(name.name.to_string()),
+                        _ => None,
+                    }
+                });
+                let font_size = doc.nodes[container_node_id].primary_styles()
+                    .map(|s| s.clone_font_size().used_size().px());
+                // usvg parses an isolated subtree. Carry author rules for SVG
+                // text only, leaving text-free icons on the zero-copy path.
+                let mut css = String::new();
+                if has_labels {
+                    for &id in doc.nodes_to_stylesheet.keys() {
+                        let node = &doc.nodes[id];
+                        if node.element_data().is_some_and(|e| e.name.local == local_name!("style")) {
+                            for &child in &node.children {
+                                if let NodeData::Text(t) = &doc.nodes[child].data {
+                                    let source = t.content.as_str();
+                                    // Mixed stylesheets often contain a very large font
+                                    // URL. Forward only parsed style rules to the SVG.
+                                    if styled_label && source.contains("@font-face") {
+                                        use style::shared_lock::ToCssWithGuard;
+                                        use style::stylesheets::{CssRule, StylesheetInDocument};
+                                        let sheet = &doc.nodes_to_stylesheet[&id].0;
+                                        let guard = doc.guard.read();
+                                        for rule in sheet.rules(&guard).iter() {
+                                            if matches!(rule, CssRule::Style(_)) {
+                                                let rule = rule.to_css_string(&guard);
+                                                if css.len() + rule.len() <= 256 * 1024
+                                                    && !rule.contains("url(") && !rule.contains("data:") {
+                                                    css.push_str(&rule);
+                                                    css.push('\n');
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    if !styled_label && !source.contains("fill") && !source.contains("stroke")
+                                        && !source.contains("text-anchor") && !source.contains("baseline-shift")
+                                        && !source.contains("dominant-baseline") && !source.contains("writing-mode")
+                                        && !source.contains("visibility")
+                                    {
+                                        continue;
+                                    }
+                                    if css.len() + source.len() <= 256 * 1024
+                                        && !source.contains("data:") && !source.contains("url(") {
+                                        css.push_str(source);
+                                        css.push('\n');
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if responsive {
+                    doc.svg_fonts.pending.push((container_node_id, family.clone(), font_size, css.clone()));
+                }
+                doc.svg_fonts.parse(outer_html.as_bytes(), family, font_size, css)
+            };
+            #[cfg(not(feature = "headless-pdf"))]
+            let image = crate::util::parse_svg(outer_html.as_bytes());
+            match image {
                 Ok(svg) => {
                     doc.get_node_mut(container_node_id)
                         .unwrap()
@@ -134,9 +256,13 @@ pub(crate) fn collect_layout_children(
                         .special_data = SpecialElementData::Image(Box::new(svg.into()));
                 }
                 Err(err) => {
-                    println!("{container_node_id} SVG parse failed");
-                    println!("{outer_html}");
-                    dbg!(err);
+                    // A zero-size definition container is common. Never dump
+                    // the document or embedded images into host process logs.
+                    static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *REPORT.get_or_init(|| std::env::var_os("FOLIWARP_PARSER_DIAGNOSTICS")
+                        .as_deref() == Some(std::ffi::OsStr::new("1"))) {
+                        eprintln!("Foliwarp: inline SVG {container_node_id} was skipped ({err})");
+                    }
                 }
             };
             return;
@@ -232,6 +358,20 @@ pub(crate) fn collect_layout_children(
             }
 
             // TODO: fix display:contents
+            // Block generated counters on a sheet occupy a full-width
+            // block. Centering a shrink-to-fit inline atom rounds twice.
+            let owner = &doc.nodes[container_node_id];
+            if doc.sheet_counters.is_some() && owner.children.is_empty()
+                && owner.before.into_iter().chain(owner.after).any(|id| {
+                    doc.nodes[id].primary_styles().is_some_and(|s| {
+                        s.clone_display().outside() == DisplayOutside::Block
+                            && matches!(&s.get_counters().content, Content::Items(data)
+                                if data.items.iter().any(|x| matches!(x, ContentItem::Counter(..))))
+                    })
+                })
+            {
+                return push_children_and_pseudos(layout_children, owner);
+            }
             if all_inline {
                 let existing_layout = doc.nodes[container_node_id]
                     .element_data_mut()
@@ -331,6 +471,60 @@ pub(crate) fn collect_layout_children(
     }
 }
 
+fn sheet_counter_index(name: &str) -> Option<usize> {
+    match name {
+        "page" => Some(0),
+        "pages" => Some(1),
+        _ => None,
+    }
+}
+
+impl BaseDocument {
+    // Walk the styled DOM before anonymous blocks and table flattening
+    // change traversal order. Resets live through following siblings and
+    // end on leaving their parent. An increment affects the innermost scope.
+    pub(crate) fn collect_sheet_counters(&mut self, root: usize) {
+        let mut values = self.sheet_counters.take().unwrap();
+        values.clear();
+        let mut scopes = [vec![(usize::MAX, 0i32)], vec![(usize::MAX, 0i32)]];
+        let mut pending = vec![(root, false)];
+        while let Some((id, leaving)) = pending.pop() {
+            if leaving {
+                for stack in &mut scopes {
+                    if stack.last().unwrap().0 == id { stack.pop(); }
+                }
+                continue;
+            }
+            let node = &self.nodes[id];
+            let Some(css) = node.primary_styles() else { continue };
+            if css.clone_display().outside() == style::values::specified::box_::DisplayOutside::None {
+                continue;
+            }
+            let counters = css.get_counters();
+            for pair in counters.counter_reset.iter() {
+                if let Some(i) = sheet_counter_index(&pair.name.0) {
+                    let parent = node.parent.unwrap_or(usize::MAX);
+                    if scopes[i].last().unwrap().0 == parent { scopes[i].pop(); }
+                    scopes[i].push((parent, pair.value));
+                }
+            }
+            for pair in counters.counter_increment.iter() {
+                if let Some(i) = sheet_counter_index(&pair.name.0) {
+                    let n = &mut scopes[i].last_mut().unwrap().1;
+                    *n = n.saturating_add(pair.value);
+                }
+            }
+            if node.stylo_element_data.borrow().as_ref().is_some_and(|d|
+                d.styles.pseudos.as_array().iter().take(2).any(Option::is_some)) {
+                values.insert(id, [scopes[0].last().unwrap().1, scopes[1].last().unwrap().1]);
+            }
+            pending.push((id, true));
+            pending.extend(node.children.iter().rev().map(|&id| (id, false)));
+        }
+        self.sheet_counters = Some(values);
+    }
+}
+
 fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
     let (before_style, after_style, before_node_id, after_node_id) = {
         let node = &doc.nodes[node_id];
@@ -350,9 +544,31 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
         (before_style, after_style, before_node_id, after_node_id)
     };
 
-    fn generated_text(content: &Content) -> Option<std::borrow::Cow<'_, str>> {
+    fn generated_text(content: &Content, pages: Option<[i32; 2]>) -> Option<std::borrow::Cow<'_, str>> {
         let Content::Items(data) = content else {return None;};
         let items = &data.items[..data.alt_start];
+        if let Some(pages) = pages
+            && items.iter().any(|i| matches!(i, ContentItem::Counter(..)))
+            && items.iter().all(|i| match i {
+                ContentItem::String(_) => true,
+                ContentItem::Counter(name, style::computed_values::list_style_type::T::Decimal) =>
+                    sheet_counter_index(&name.0).is_some(),
+                _ => false,
+            })
+        {
+            use std::fmt::Write;
+            let mut text = String::new();
+            for item in items {
+                match item {
+                    ContentItem::String(s) => text.push_str(s),
+                    ContentItem::Counter(name, _) => {
+                        write!(text, "{}", pages[sheet_counter_index(&name.0)?]).ok()?;
+                    }
+                    _ => return None,
+                }
+            }
+            return Some(std::borrow::Cow::Owned(text));
+        }
         let ContentItem::String(first) = items.first()? else {return None;};
         let mut text = std::borrow::Cow::Borrowed(&**first);
         for part in &items[1..] {
@@ -365,6 +581,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
         Some(text)
     }
 
+    let pages = doc.sheet_counters.as_ref().and_then(|m| m.get(&node_id)).copied();
     // Sync pseudo element
     // TODO: Make incremental
     for (idx, pe_style, pe_node_id) in [
@@ -389,7 +606,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
             doc.nodes[new_node_id].layout_parent.set(Some(node_id));
 
             let content = &pe_style.as_ref().get_counters().content;
-            if let Some(value) = generated_text(content) {
+            if let Some(value) = generated_text(content, pages) {
                 let text_node_id = doc.create_text_node(&value);
                 doc.nodes[new_node_id].children.push(text_node_id);
             }
@@ -409,7 +626,7 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
         if let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) {
             // A repagination can update the value of a generated counter
             // without changing whether the pseudo-element exists.
-            if let Some(value) = generated_text(&pe_style.as_ref().get_counters().content)
+            if let Some(value) = generated_text(&pe_style.as_ref().get_counters().content, pages)
                 && let [text_id] = doc.nodes[pe_node_id].children.as_slice()
             {
                 let text_id = *text_id;
@@ -595,9 +812,35 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: usize, is_multil
         .map(|s| stylo_to_parley::style(node.id, s))
         .unwrap_or_default();
 
-    let element = &mut node.data.downcast_element_mut().unwrap();
-    if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
-        let mut text_input_data = TextInputData::new(is_multiline);
+    #[cfg(feature = "headless-pdf")]
+    {
+        // The interactive editor is not part of the PDF display list. Shape
+        // the initial value as ordinary selectable text for static output.
+        let data = node.element_data().unwrap();
+        let value = if is_multiline {
+            node.text_content()
+        } else if data.attr(local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("password")) {
+            "•".repeat(data.attr(local_name!("value")).unwrap_or_default().chars().count())
+        } else {
+            data.attr(local_name!("value")).unwrap_or_default().to_owned()
+        };
+        if !value.is_empty() {
+            let mut layout = Box::new(TextLayout::new());
+            let mut fonts = doc.font_ctx.lock().unwrap();
+            let mut builder = doc.layout_ctx.tree_builder(&mut fonts,
+                doc.viewport.scale_f64() as f32, true, &parley_style);
+            builder.push_text(&value);
+            layout.text = builder.build_into(&mut layout.layout);
+            layout.layout.use_css_line_formation();
+            layout.layout.break_all_lines(None);
+            node.flags.insert(NodeFlags::IS_INLINE_ROOT);
+            node.element_data_mut().unwrap().inline_layout_data = Some(layout);
+        }
+    }
+    #[cfg(not(feature = "headless-pdf"))]
+    if let Some(element) = node.data.downcast_element_mut()
+        && !matches!(element.special_data, SpecialElementData::TextInput(_)) {
+        let mut text_input_data = crate::node::TextInputData::new(is_multiline);
         let editor = &mut text_input_data.editor;
 
         editor.set_text(element.attr(local_name!("value")).unwrap_or(" "));
@@ -605,9 +848,9 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: usize, is_multil
         editor.set_width(None);
 
         let styles = editor.edit_styles();
-        styles.insert(StyleProperty::FontSize(parley_style.font_size));
-        styles.insert(StyleProperty::LineHeight(parley_style.line_height));
-        styles.insert(StyleProperty::Brush(parley_style.brush));
+        styles.insert(parley::StyleProperty::FontSize(parley_style.font_size));
+        styles.insert(parley::StyleProperty::LineHeight(parley_style.line_height));
+        styles.insert(parley::StyleProperty::Brush(parley_style.brush));
 
         editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
 
@@ -852,8 +1095,42 @@ pub(super) fn terminal_insets(n: &Node, nodes: &Slab<Node>) -> Option<f32> {
 #[derive(Default)]
 pub(crate) struct PlainRuns {
     strut: Option<(parley::TextStyle<'static, TextBrush>, f32, f32, f32)>,
+    // A first occurrence only sets a bit. Unique IDs and prices must not
+    // crowd repeated labels out of the bounded shape cache. Collisions
+    // can only change admission, never equivalence.
+    initial: [u64; 8],
+    candidates: Option<Box<[u64; 32]>>,
+    seen: Vec<u64>,
     runs: std::collections::HashMap<String,
     (parley::TextStyle<'static,TextBrush>,Option<bool>,TextLayout)>,
+}
+
+impl PlainRuns {
+    // Compact batches have all their leaves available before shaping. Two
+    // passes over a small presence filter avoid copying a unique run while
+    // still allowing a label's second occurrence to reuse the first one.
+    // A collision can only admit an extra key. Text and style comparisons
+    // still decide reuse. Large batches keep their online admission policy.
+    pub(crate) fn prepare<'a>(&mut self, leaves: impl Iterator<Item = &'a str>) {
+        use std::hash::BuildHasher;
+        let mut seen = [0u64; 32];
+        let mut candidates = Box::new([0u64; 32]);
+        for value in leaves.filter(|v| !v.is_empty() && v.len() <= 256) {
+            let hash = self.runs.hasher().hash_one(value) as usize;
+            let index = (hash >> 6) & 31;
+            let mask = 1u64 << (hash & 63);
+            candidates[index] |= seen[index] & mask;
+            seen[index] |= mask;
+        }
+        self.candidates = Some(candidates);
+    }
+
+    fn may_repeat(&self, value: &str) -> bool {
+        use std::hash::BuildHasher;
+        let Some(bits) = &self.candidates else { return true };
+        let hash = self.runs.hasher().hash_one(value) as usize;
+        bits[(hash >> 6) & 31] & (1u64 << (hash & 63)) != 0
+    }
 }
 
 pub(crate) fn build_inline_layout_into(
@@ -864,6 +1141,9 @@ pub(crate) fn build_inline_layout_into(
     scale: f32,
     inline_context_root_node_id: usize,
     mut plain: Option<&mut PlainRuns>,
+    // The generated digits were replaced and are ahead of the computed style.
+    replaced_digits: bool,
+    sheets: Option<&std::collections::HashMap<usize, [i32; 2]>>,
 ) {
     // Get the inline context's root node's text styles
     let root_node = &nodes[inline_context_root_node_id];
@@ -910,6 +1190,7 @@ pub(crate) fn build_inline_layout_into(
     {
         Some(text.content.as_str())
     } else { None };
+    let key = key.filter(|value| plain.as_ref().is_some_and(|cache| cache.may_repeat(value)));
     if let Some(key) = key && let Some((saved,dir,run)) = plain.as_deref_mut().and_then(|m|m.runs.get_mut(key)) {
         // Brush IDs select decoration and color after shaping. Rebind the
         // copied run to this node, and compare every shaping input.
@@ -938,6 +1219,7 @@ pub(crate) fn build_inline_layout_into(
         }
     };
 
+    let mut shifts = None;
     if let Some(before_id) = root_node.before {
         build_inline_layout_recursive(
             &mut builder,
@@ -945,7 +1227,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             before_id,
             collapse_mode,
-            root_line_height,
+            root_line_height, (parley_style.font_size, 0.), &mut shifts,
         );
     }
     // A closed empty inline is absent from the glyph stream. Record its
@@ -1096,7 +1378,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             child_id,
             collapse_mode,
-            root_line_height,
+            root_line_height, (parley_style.font_size, 0.), &mut shifts,
         );
         if idx + 1 < root_node.children.len() && direction == Some(false)
             && (idx > 0 || nodes[root_node.children[idx+1]].text_data().is_some())
@@ -1114,7 +1396,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             after_id,
             collapse_mode,
-            root_line_height,
+            root_line_height, (parley_style.font_size, 0.), &mut shifts,
         );
     }
 
@@ -1124,6 +1406,11 @@ pub(crate) fn build_inline_layout_into(
     // A generated-only inline may sit inside a wrapper with collapsible
     // whitespace on either side. The formatting root then has no pseudo.
     let generated = root_node.before.or(root_node.after).or_else(|| {
+        if sheets.is_some() && root_node.parent.is_some_and(|p|
+            nodes[p].before == Some(root_node.id) || nodes[p].after == Some(root_node.id))
+        {
+            return Some(root_node.id);
+        }
         let mut children = root_node.children.iter().map(|&id| &nodes[id])
             .filter(|n| n.text_data().is_none_or(|t| !t.content.trim().is_empty()));
         let owner = children.next()?;
@@ -1138,8 +1425,30 @@ pub(crate) fn build_inline_layout_into(
         let mut start = 0;
         let mut ends = Vec::new();
         for part in &data.items[..data.alt_start] {
+            // A generated number is its own text box, even with the same
+            // font as the adjacent literals. Preserve its advance boundary.
+            if let ContentItem::Counter(name, style::computed_values::list_style_type::T::Decimal) = part
+                && let Some(i) = sheet_counter_index(&name.0)
+                && let Some(pages) = nodes[id].parent.and_then(|p| sheets?.get(&p))
+            {
+                let number = pages[i];
+                let digits = number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+                let end = start + digits + usize::from(number < 0);
+                if text_layout.text.get(start..end).and_then(|v| v.parse::<i32>().ok()) != Some(number) {
+                    break;
+                }
+                start = end;
+                ends.push(start);
+                continue;
+            }
             let ContentItem::String(value) = part else {break;};
-            if !text_layout.text[start..].starts_with(&**value) {break;}
+            let matches = if replaced_digits {
+                text_layout.text.get(start..start + value.len())
+                    .is_some_and(|text| crate::document::exchanged_digits(value, text).is_some())
+            } else {
+                text_layout.text[start..].starts_with(&**value)
+            };
+            if !matches {break;}
             start += value.len();
             ends.push(start);
         }
@@ -1156,7 +1465,7 @@ pub(crate) fn build_inline_layout_into(
             if offset == 0 && text_layout.layout.inline_boxes().is_empty() {
                 // A leading empty inline has no previous cluster.
                 let mut start = width;
-                text_layout.layout.apply_inline_edges(false, |_| (std::mem::take(&mut start),0.));
+                text_layout.layout.apply_inline_edges(false, |_| (std::mem::take(&mut start),0.,false));
             } else {
                 text_layout.layout.advance_before(offset, width);
             }
@@ -1167,18 +1476,20 @@ pub(crate) fn build_inline_layout_into(
     {
         text_layout.layout.apply_inline_edges((wrapped || padded) && !min_content, |brush| {
             if let Some(&(_,open,close)) = nested.iter().find(|v| v.0==brush.id) {
-                return (open,close);
+                return (open,close,true);
             }
             let n = &nodes[brush.id];
-            if n.parent != Some(inline_context_root_node_id)
-                && !(root_node.is_anonymous() && root_node.children.contains(&brush.id)
-                    && root_node.layout_parent.get().is_some_and(|p|
-                        nodes[p].children.first().is_some_and(|&first|
-                            nodes[first].primary_styles().is_some_and(|s| s.get_box().clone_float().is_floating()))))
-            { return (0.,0.); }
-            let Some(css) = n.primary_styles() else {return (0.,0.)};
+            if brush.id == inline_context_root_node_id { return (0.,0.,false); }
+            if !padded && n.parent != Some(inline_context_root_node_id)
+                && !(root_node.is_anonymous() && root_node.children.contains(&brush.id))
+            { return (0.,0.,false); }
+            let Some(css) = n.primary_styles() else {return (0.,0.,false)};
             let (left,right) = inline_insets(&css).unwrap_or_default();
-            (left*scale,right*scale)
+            // Collapsing whitespace can change its style ID. Only an
+            // authored space inside the box can hang with its closing edge.
+            let inside = right > 0. && n.children.last().is_some_and(|id|
+                nodes[*id].text_data().is_some_and(|v| v.content.ends_with([' ', '\n', '\t', '\r'])));
+            (left*scale,right*scale,inside)
         });
     }
     let baseline_boxes = !text_layout.layout.inline_boxes().is_empty()
@@ -1189,7 +1500,12 @@ pub(crate) fn build_inline_layout_into(
                         style::values::generics::box_::VerticalAlignKeyword::Baseline))
             })
         });
-    if baseline_boxes || (text_layout.layout.inline_boxes().is_empty()
+    if let Some(shifts) = &shifts {
+        text_layout.layout.set_baseline_shifts(|brush| {
+            shifts.get(&brush.id).copied().unwrap_or(0.) * scale
+        });
+    }
+    if baseline_boxes || shifts.is_some() || (text_layout.layout.inline_boxes().is_empty()
         && (text_layout.layout.has_uniform_fallback() ||
             (text_layout.layout.styles().len() == 1
                 && root_node.parent.is_some_and(|id| nodes[id].style.display == taffy::Display::Flex
@@ -1232,13 +1548,40 @@ pub(crate) fn build_inline_layout_into(
             text_layout.layout.set_baseline_strut(baseline, (line_height - baseline).max(0.0));
         }
     }
-    if let (Some(key),Some(cache)) = (key,plain.map(|p| &mut p.runs))
-        && cache.len() < 128 && !cache.contains_key(key)
+    if let (Some(key),Some(cache)) = (key,plain)
+        && cache.runs.len() < 2048 && !cache.runs.contains_key(key)
         && let [style] = text_layout.layout.styles()
         && style.underline.is_none() && style.strikethrough.is_none()
         && text_layout.layout.inline_boxes().is_empty()
     {
-        cache.insert(key.to_owned(), (parley_style,direction,text_layout.clone()));
+        if cache.candidates.is_some() {
+            text_layout.layout.share_plain();
+            cache.runs.insert(key.to_owned(), (parley_style,direction,text_layout.clone()));
+            return;
+        }
+        // Avoid freezing a whole paragraph for a one-off label. The
+        // first 128 entries use a small inline filter even on short jobs.
+        use std::hash::BuildHasher;
+        let hash = cache.runs.hasher().hash_one(key) as usize;
+        let seen: &mut [u64] = if cache.runs.len() < 128 {
+            &mut cache.initial
+        } else {
+            if root_node.element_data().is_none_or(|e| e.name.local != local_name!("td")) {
+                return;
+            }
+            if cache.seen.is_empty() {
+                cache.seen.resize(1024, 0);
+            }
+            &mut cache.seen
+        };
+        let word = &mut seen[(hash >> 6) & (seen.len() - 1)];
+        let bit = 1u64 << (hash & 63);
+        if *word & bit == 0 {
+            *word |= bit;
+            return;
+        }
+        text_layout.layout.share_plain();
+        cache.runs.insert(key.to_owned(), (parley_style,direction,text_layout.clone()));
     }
     return;
 
@@ -1249,6 +1592,8 @@ pub(crate) fn build_inline_layout_into(
         node_id: usize,
         collapse_mode: WhiteSpaceCollapse,
         root_line_height: f32,
+        parent_baseline: (f32, f32),
+        shifts: &mut Option<std::collections::HashMap<usize, f32>>,
     ) {
         let node = &nodes[node_id];
 
@@ -1287,7 +1632,7 @@ pub(crate) fn build_inline_layout_into(
                                 parent_id,
                                 child_id,
                                 collapse_mode,
-                                root_line_height,
+                                root_line_height, parent_baseline, shifts,
                             );
                         }
                     }
@@ -1326,9 +1671,24 @@ pub(crate) fn build_inline_layout_into(
 
                             let font_size = style.font_size;
 
+                            // Blink InlineBoxState moves the entire inline subtree.
+                            // Division truncates in CSS LayoutUnits before scaling.
+                            use style::values::generics::box_::{VerticalAlign, VerticalAlignKeyword};
+                            let (parent_size, inherited) = parent_baseline;
+                            let shift = inherited + match node.primary_styles().map(|s| s.clone_vertical_align()) {
+                                Some(VerticalAlign::Keyword(VerticalAlignKeyword::Sub)) =>
+                                    ((parent_size * 64.).round() / 5.).trunc() / 64. + 1.,
+                                Some(VerticalAlign::Keyword(VerticalAlignKeyword::Super)) =>
+                                    -(((parent_size * 64.).round() / 3.).trunc() / 64. + 1.),
+                                _ => 0.,
+                            };
+                            if shift != 0. {
+                                shifts.get_or_insert_with(Default::default).insert(node.id, shift);
+                            }
+
                             // Floor the line-height of the span by the line-height of the inline context
                             // See https://www.w3.org/TR/CSS21/visudet.html#line-height
-                            if !matches!(style.line_height, parley::LineHeight::MetricsRelative(_)) {
+                            if shift == 0. && !matches!(style.line_height, parley::LineHeight::MetricsRelative(_)) {
                                 style.line_height = parley::LineHeight::Absolute(
                                     resolve_line_height(style.line_height, font_size)
                                         .max(root_line_height),
@@ -1363,7 +1723,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     before_id,
                                     collapse_mode,
-                                    root_line_height,
+                                    root_line_height, (font_size, shift), shifts,
                                 );
                             }
 
@@ -1374,7 +1734,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     child_id,
                                     collapse_mode,
-                                    root_line_height,
+                                    root_line_height, (font_size, shift), shifts,
                                 );
                             }
                             if let Some(after_id) = node.after {
@@ -1384,7 +1744,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     after_id,
                                     collapse_mode,
-                                    root_line_height,
+                                    root_line_height, (font_size, shift), shifts,
                                 );
                             }
 
@@ -1469,29 +1829,34 @@ pub(super) fn positioned_edges(root: &Node, id: usize, nodes: &Slab<Node>) -> Op
         .then_some((l.value(),r.value()))
 }
 
-// Direct text, single text spans and replaced images. Keep nested
+// Direct text, single text spans and replaced images. Keep atomic
 // formatting, generated content and non-collapsing whitespace out.
 pub(super) fn padded_runs(n: &Node, nodes: &Slab<Node>) -> bool {
-    let mut occupied = false;
-    for &id in &n.children {
-        let c = &nodes[id];
-        if let Some(t) = c.text_data() {
-            if !t.content.is_ascii() { return false; }
-            continue;
+    // A plain formatting wrapper does not own its children's insets.
+    // Only charge edges to a single text leaf and never cross an atom.
+    fn spans(n: &Node, nodes: &Slab<Node>, depth: usize) -> Option<bool> {
+        let mut occupied = false;
+        for &id in &n.children {
+            let c = &nodes[id];
+            if c.text_data().is_some() { continue; }
+            if c.element_data().is_some_and(|e| e.name.local == local_name!("img")) { continue; }
+            if c.before.is_some() || c.after.is_some()
+                || !c.display_style().is_some_and(|d| d.outside()==DisplayOutside::Inline && d.inside()==DisplayInside::Flow)
+            { return None; }
+            let css = c.primary_styles()?;
+            if css.writing_mode.is_vertical() || !matches!(stylo_to_parley::white_space_collapse(
+                css.get_inherited_text().white_space_collapse), WhiteSpaceCollapse::Collapse) {return None;}
+            let (left,right) = inline_insets(&css)?;
+            if matches!(c.children.as_slice(), [t] if nodes[*t].text_data().is_some_and(|v|
+                !v.content.trim().is_empty())) {
+                occupied |= left > 0. || right > 0.;
+            } else if depth < 8 && !c.children.is_empty() && left == 0. && right == 0. {
+                occupied |= spans(c,nodes,depth+1)?;
+            } else { return None; }
         }
-        if c.element_data().is_some_and(|e| e.name.local == local_name!("img")) { continue; }
-        if !matches!(c.children.as_slice(), [t] if nodes[*t].text_data().is_some_and(|v|
-            v.content.is_ascii() && !v.content.trim().is_empty()))
-            || c.before.is_some() || c.after.is_some()
-            || !c.display_style().is_some_and(|d| d.outside()==DisplayOutside::Inline && d.inside()==DisplayInside::Flow)
-        { return false; }
-        let Some(css) = c.primary_styles() else {return false};
-        if css.writing_mode.is_vertical() || !matches!(stylo_to_parley::white_space_collapse(
-            css.get_inherited_text().white_space_collapse), WhiteSpaceCollapse::Collapse) {return false;}
-        let Some((left,right))=inline_insets(&css) else {return false};
-        occupied |= left > 0. || right > 0.;
+        Some(occupied)
     }
-    occupied
+    spans(n,nodes,0).unwrap_or(false)
 }
 
 pub(super) fn simple_intrinsic_spans(n: &Node, nodes: &Slab<Node>) -> bool {

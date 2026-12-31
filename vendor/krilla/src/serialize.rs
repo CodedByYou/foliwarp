@@ -29,6 +29,7 @@ use crate::interchange::tagging::{AnnotationIdentifier, PageTagIdentifier, TagTr
 use crate::page::{InternalPage, PageLabel, PageLabelContainer};
 #[cfg(feature = "pdf")]
 use crate::pdf::{PdfDocument, PdfSerializerContext};
+use crate::replay::{Piece, Recorded, Sheet};
 use crate::resource;
 use crate::resource::{Resource, Resourceable};
 use crate::surface::{Location, Surface};
@@ -106,6 +107,9 @@ pub struct SerializeSettings {
     /// just use the default function which doesn't render them at all. If you do want this, it
     /// is recommended that you use the function provided by the `krilla-svg` crate.
     pub render_svg_glyph_fn: RenderSvgGlyphFn,
+    /// Keep finished pages for `Document::finish_replay`. No PDF can be written.
+    #[doc(hidden)]
+    pub record: bool,
 }
 
 pub type RenderSvgGlyphFn = fn(&[u8], rgb::Color, GlyphId, (f32, f32), &mut Surface) -> Option<()>;
@@ -131,6 +135,7 @@ impl Default for SerializeSettings {
             configuration: Configuration::new(),
             enable_tagging: true,
             render_svg_glyph_fn: |_, _, _, _, _| None,
+            record: false,
         }
     }
 }
@@ -210,6 +215,11 @@ pub(crate) enum MaybeDeviceColorSpace {
 /// - Annotations used in the document.
 ///   etc.
 pub(crate) struct SerializeContext {
+    pub(crate) recorded: Option<Recorded>,
+    pub(crate) row_forms: Option<Box<RowForms>>,
+    /// Bullet radius, how many were drawn and the shared outline.
+    pub(crate) discs: Vec<(u32, u32, Option<resource::XObject>)>,
+    pub(crate) compressor: Option<crate::page::Compressor>,
     /// The ref of the page tree.
     page_tree_ref: Ref,
     /// PDF 2.0 namespaces.
@@ -221,6 +231,8 @@ pub(crate) struct SerializeContext {
     /// Keep track of object hashes and their corresponding reference. This is used for
     /// caching, so that for example same images will not be embedded twice in the document.
     cached_mappings: HashMap<u128, Ref>,
+    #[cfg(feature = "raster-images")]
+    gradient_sheets: Vec<crate::graphics::image::Sheet>,
     /// The current ref in use. All serializers should use the `new_ref` method (which indirectly
     /// is based on this field) to generate a new Ref, instead of creating one manually with
     /// `Ref::new`.
@@ -242,6 +254,82 @@ pub(crate) struct SerializeContext {
     validation_store: ValidationStore,
     /// The current location, if set.
     pub(crate) location: Option<Location>,
+    /// Where the pattern cell being drawn starts, see `Surface::cell_builder`.
+    pub(crate) cell: Option<crate::geom::Transform>,
+}
+
+// Limit admission independently of the number of pages. Every lookup
+// compares the complete, ordered drawing commands, including the fills.
+#[derive(Default)]
+pub(crate) struct RowForms {
+    pub(crate) stitched: bool,
+    pub(crate) has_cell_forms: bool,
+    pub(crate) large_row_stream: bool,
+    prefix: Option<(Box<[u8]>, Ref)>,
+    pub(crate) matrices: [Option<((u32, i32, bool, Option<u32>), pdf_writer::Content)>; 32],
+    pub(crate) placements: [Option<crate::content::CellPlan>; 16],
+    pub(crate) phrases: [Option<crate::content::Phrase>; 16],
+    heading: Option<Box<Heading>>,
+    short_encoding: Option<Ref>,
+    resources: Vec<(Ref, Box<[Ref]>, Ref)>,
+    margin_sample: Vec<u8>,
+    margin_id: Option<Ref>,
+    missed_margin: bool,
+    counter_parts: HashMap<Box<[u8]>, Ref>,
+    bands: HashMap<Box<[crate::content::RectOp]>, (u8, Option<resource::RowForm>)>,
+    dictionary: Option<Ref>,
+    ids: Vec<Ref>,
+    pub(crate) pending: Vec<PendingRow>,
+}
+
+pub(crate) struct MarginPlan {
+    pub(crate) start: usize,
+    pub(crate) refs: Vec<Ref>,
+    pub(crate) pending: Vec<(Ref, std::ops::Range<usize>)>,
+}
+
+impl MarginPlan {
+    fn add(&mut self, id: Ref, fresh: bool, bytes: std::ops::Range<usize>) {
+        self.refs.push(id);
+        if fresh {
+            self.pending.push((id, bytes));
+        }
+    }
+}
+
+// One bounded candidate per document. Compare actual font references,
+// since the same resource name can refer to different subsets on each page.
+struct Heading {
+    x: f32,
+    setup: Box<[u8]>,
+    glyphs: Box<[u8]>,
+    fonts: Box<[Ref]>,
+    form: Option<resource::RowForm>,
+}
+
+pub(crate) struct PendingRow {
+    fonts: Box<[Ref]>,
+    id: Ref,
+    bbox: pdf_writer::Rect,
+    data: Vec<u8>,
+}
+
+impl PendingRow {
+    pub(crate) fn write(self, chunk: &mut Chunk) {
+        let bytes = crate::stream::deflate_member(&self.data, 0);
+        let mut form = chunk.form_xobject(self.id, &bytes);
+        form.filter(pdf_writer::Filter::FlateDecode);
+        form.bbox(self.bbox);
+        let mut resources = form.resources();
+        if !self.fonts.is_empty() {
+            let mut dict = resources.fonts();
+            for (index, &id) in self.fonts.iter().enumerate() {
+                dict.pair(Name(format!("f{index}").as_bytes()), id);
+            }
+        }
+        resources.finish();
+        form.finish();
+    }
 }
 
 impl SerializeContext {
@@ -259,7 +347,14 @@ impl SerializeContext {
         };
 
         Self {
+            recorded: serialize_settings.record.then(Recorded::default),
+            compressor: None,
+            row_forms: None,
+            cell: None,
+            discs: Vec::new(),
             cached_mappings: HashMap::new(),
+            #[cfg(feature = "raster-images")]
+            gradient_sheets: Vec::new(),
             pdf2_ns,
             global_objects: GlobalObjects::default(),
             cur_ref,
@@ -272,6 +367,270 @@ impl SerializeContext {
             limits: Limits::new(),
             validation_store: ValidationStore::new(),
         }
+    }
+
+    pub(crate) fn no_device_cs(&self) -> bool {
+        self.serialize_settings.no_device_cs
+    }
+
+    pub(crate) fn enable_row_forms(&mut self) {
+        if !self.serialize_settings.validator().requires_tagging()
+            && !self.serialize_settings.ascii_compatible
+            && self.serialize_settings.compress_content_streams
+        {
+            self.row_forms.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn compact_encoding(&mut self) -> (Ref, bool) {
+        if let Some(id) = self.row_forms.as_ref().and_then(|rows| rows.short_encoding) {
+            return (id, false);
+        }
+        let id = self.new_ref();
+        self.row_forms
+            .as_mut()
+            .expect("short codes require row forms")
+            .short_encoding = Some(id);
+        (id, true)
+    }
+
+    pub(crate) fn has_row_templates(&self) -> bool {
+        self.row_forms
+            .as_ref()
+            .is_some_and(|rows| rows.stitched || rows.dictionary.is_some())
+    }
+
+    // One bounded sample per document. Keep exceptional pages inline.
+    pub(crate) fn row_prefix(&mut self, bytes: &[u8]) -> Option<(Ref, bool)> {
+        if let Some((sample, id)) = &self.row_forms.as_ref()?.prefix {
+            return (sample.as_ref() == bytes).then_some((*id, false));
+        }
+        let id = self.new_ref();
+        self.row_forms.as_mut()?.prefix = Some((bytes.into(), id));
+        Some((id, true))
+    }
+
+    // Page content arrays concatenate in the original graphics state.
+    // Each page still binds names through its own resource dictionary.
+    // Compare entire command sequences between recorded operator boundaries.
+    pub(crate) fn margin_stream(
+        &mut self, data: &[u8], offsets: &[usize],
+    ) -> Option<(usize, usize, Ref, bool)> {
+        // Raw two-byte glyph IDs replace up to eight bytes of octal
+        // escapes. Keep repeated text margins eligible with the compact
+        // writer, without splitting short labels into separate streams.
+        const MIN_SHARED_MARGIN: usize = 640;
+        let &start = offsets.first()?;
+        let rows = self.row_forms.as_mut()?;
+        for &end in offsets.iter().rev() {
+            if end < start + MIN_SHARED_MARGIN || end >= data.len() || end - start > 16384 {
+                continue;
+            }
+            let bytes = &data[start..end];
+            if let Some(id) = rows.margin_id {
+                if bytes == rows.margin_sample {
+                    rows.missed_margin = false;
+                    return Some((start, end, id, false));
+                }
+            } else if rows.margin_sample.starts_with(bytes) {
+                rows.margin_sample.truncate(bytes.len());
+                let id = self.new_ref();
+                self.row_forms.as_mut()?.margin_id = Some(id);
+                return Some((start, end, id, true));
+            }
+        }
+        // A change of font resources can rename the operands of an
+        // otherwise stable prefix. Tolerate an isolated exceptional page,
+        // then relearn the candidate. Earlier pages keep their original
+        // references and the next match always creates a fresh object.
+        if rows.margin_id.is_some() && !rows.missed_margin {
+            rows.missed_margin = true;
+            return None;
+        }
+        let &end = offsets.last()?;
+        if end >= start + MIN_SHARED_MARGIN && end <= data.len() && end - start <= 16384 {
+            rows.margin_id = None;
+            rows.missed_margin = false;
+            rows.margin_sample.clear();
+            rows.margin_sample.extend_from_slice(&data[start..end]);
+        }
+        None
+    }
+
+    // Contents arrays concatenate in a single graphics state. Intern
+    // only exact byte slices separated by complete text operators.
+    pub(crate) fn margin_plan(
+        &mut self, data: &[u8], offsets: &[usize], cuts: &[usize],
+    ) -> Option<MarginPlan> {
+        let (start, end, id, fresh) = self.margin_stream(data, offsets)?;
+        let mut plan = MarginPlan { start, refs: Vec::new(), pending: Vec::new() };
+        plan.add(id, fresh, start..end);
+        // Keep both the slice count and the bytes held by the document
+        // bounded. Cuts always belong to the last margin box.
+        if cuts.is_empty() || cuts[0] <= end || data.len() - end > 1024
+            || self.row_forms.as_ref()?.counter_parts.len() + cuts.len() + 1 > 64
+        {
+            plan.add(self.new_ref(), true, end..data.len());
+            return Some(plan);
+        }
+        let mut from = end;
+        for to in cuts.iter().copied().chain([data.len()]) {
+            let bytes = &data[from..to];
+            let old = self.row_forms.as_ref()?.counter_parts.get(bytes).copied();
+            let id = old.unwrap_or_else(|| {
+                let id = self.new_ref();
+                self.row_forms.as_mut().unwrap().counter_parts.insert(bytes.into(), id);
+                id
+            });
+            plan.add(id, old.is_none(), from..to);
+            from = to;
+        }
+        Some(plan)
+    }
+
+    // Plain repeated rows reference one document-wide form dictionary.
+    // Resource names are local to the page, so match the ordered font
+    // references too. Complex pages keep their own resource dictionary.
+    pub(crate) fn row_resources(&mut self, rd: &resource::ResourceDictionary) -> Option<Ref> {
+        let (forms, fonts) = rd.row_template()?;
+        let entries = &self.row_forms.as_ref()?.resources;
+        if let Some((_, _, id)) = entries
+            .iter()
+            .find(|(x, f, _)| *x == forms && f.as_ref() == fonts)
+        {
+            return Some(*id);
+        }
+        if entries.len() >= 8 {
+            return None;
+        }
+        let id = self.new_ref();
+        self.row_forms
+            .as_mut()?
+            .resources
+            .push((forms, fonts.into(), id));
+        let mut chunk = Chunk::with_capacity(256);
+        rd.write_dictionary(
+            &mut chunk.indirect(id).start(),
+            self.serialize_settings.pdf_version(),
+        );
+        self.chunk_container
+            .x_objects
+            .push(Deferred::new(move || chunk));
+        Some(id)
+    }
+
+    pub(crate) fn heading_form(
+        &mut self, x: f32, setup: &[u8], glyphs: &[u8], fonts: &[Ref],
+    ) -> Option<(Ref, resource::RowForm)> {
+        // The print adapter enables row forms only on untagged documents.
+        let rows = self.row_forms.as_mut()?;
+        let Some(old) = rows.heading.as_deref().filter(|h| {
+            h.x == x && h.setup.as_ref() == setup && h.glyphs.as_ref() == glyphs
+                && h.fonts.as_ref() == fonts
+        }) else {
+            // A one-off opening strip must not prevent a later heading
+            // from being learned. Keep a form once it has been reused.
+            if rows.heading.as_ref().is_none_or(|h| h.form.is_none()) {
+                rows.heading = Some(Box::new(Heading {
+                    x, setup: setup.into(), glyphs: glyphs.into(), fonts: fonts.into(), form: None,
+                }));
+            }
+            return None;
+        };
+        if let Some(form) = old.form {
+            return Some((rows.dictionary?, form));
+        }
+        // Only build the stream on the second occurrence. Further hits
+        // compare borrowed slices of the writer with no new allocations.
+        let mut inner = pdf_writer::Content::with_capacity(setup.len() + glyphs.len() + 96);
+        inner.op("cm").operand(crate::content::Decimal("0.23999999 0 0 0.23999999 0 0"));
+        inner.transform([3.125, 0., 0., 3.125, x * 3.125, 0.]);
+        let mut bytes = inner.finish().into_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(setup);
+        bytes.extend_from_slice(glyphs);
+        bytes.extend_from_slice(b"\nET");
+        // The baseline lies inside a sheet of at most 2048pt per axis.
+        // Include the complete visible sheet on both sides of the origin.
+        let bbox = pdf_writer::Rect::new(-2050., -2050., 2050., 2050.);
+        let result = self.add_row_form(bytes, bbox, fonts.into())?;
+        self.row_forms.as_mut()?.heading.as_mut()?.form = Some(result.1);
+        Some(result)
+    }
+
+    pub(crate) fn row_form(
+        &mut self, ops: &[crate::content::RectOp], paint: impl FnOnce(&mut pdf_writer::Content),
+    ) -> Option<(Ref, resource::RowForm)> {
+        let rows = self.row_forms.as_mut()?;
+        match rows.bands.get_mut(ops) {
+            Some((_, Some(form))) => return Some((rows.dictionary?, *form)),
+            Some((hits, None)) if *hits < 2 => {
+                *hits += 1;
+                return None;
+            }
+            None => {
+                if rows.bands.len() < 256 {
+                    rows.bands.insert(ops.into(), (1, None));
+                }
+                return None;
+            }
+            _ => {}
+        }
+        let mut content = pdf_writer::Content::with_capacity(ops.len() * 56);
+        paint(&mut content);
+        let buf = content.finish();
+        self.register_limits(buf.limits());
+        // Keep the original scale on the page. Give the BBox a guard
+        // around all painted edges so it cannot clip edge antialiasing.
+        let mut bbox = [i16::MAX, i16::MAX, i16::MIN, i16::MIN];
+        for op in ops {
+            let [x, y, u, v] = crate::content::rect_edges(op);
+            bbox = [bbox[0].min(x), bbox[1].min(y), bbox[2].max(u), bbox[3].max(v)];
+        }
+        let [x, y, u, v] = bbox.map(f32::from);
+        let bbox = pdf_writer::Rect::new(x - 4., y - 4., u + 4., v + 4.);
+        let result = self.add_row_form(buf.into_vec(), bbox, Box::default())?;
+        self.row_forms.as_mut()?.bands.get_mut(ops)?.1 = Some(result.1);
+        Some(result)
+    }
+
+    pub(crate) fn add_row_form(
+        &mut self, data: Vec<u8>, bbox: pdf_writer::Rect, fonts: Box<[Ref]>,
+    ) -> Option<(Ref, resource::RowForm)> {
+        let index = u8::try_from(self.row_forms.as_ref()?.ids.len()).ok()?;
+        let id = self.new_ref();
+        let dict = match self.row_forms.as_ref()?.dictionary {
+            Some(id) => id,
+            None => self.new_ref(),
+        };
+        let rows = self.row_forms.as_mut()?;
+        let form = resource::RowForm { index, object: id };
+        rows.dictionary = Some(dict);
+        rows.ids.push(id);
+        if let Some(recorded) = &mut self.recorded {
+            recorded.rows.push(id);
+            let sheet = Sheet::with_fonts(data, fonts.into_vec());
+            let bbox = [bbox.x1, bbox.y1, bbox.x2, bbox.y2];
+            self.record(id, Piece::Form(crate::replay::Form { sheet, bbox, group: false, isolated: false }));
+        } else {
+            rows.pending.push(PendingRow { id, bbox, data, fonts });
+        }
+        Some((dict, form))
+    }
+
+    fn finish_row_forms(&mut self) {
+        let Some(rows) = self.row_forms.take() else { return };
+        let Some(id) = rows.dictionary else { return };
+        let mut chunk = Chunk::new();
+        for pending in rows.pending {
+            pending.write(&mut chunk);
+        }
+        let mut dict = chunk.indirect(id).dict();
+        for (index, &object) in rows.ids.iter().enumerate() {
+            dict.pair(Name(&resource::row_name(index as u8)), object);
+        }
+        dict.finish();
+        self.chunk_container.x_objects.push(Deferred::new(move || chunk));
     }
 
     pub(crate) fn page_infos(&self) -> &[PageInfo] {
@@ -383,11 +742,37 @@ impl SerializeContext {
             .clone()
     }
 
+    /// Hand the shapes of every used font to the recorded pages.
+    pub(crate) fn record_fonts(&mut self) {
+        for container in self.global_objects.font_map.take().into_values() {
+            let container = container.borrow();
+            for font in container.type3_mapper().fonts() {
+                let id = self.register_font_identifier(font.identifier()).get_ref();
+                let face = font.record(self);
+                self.record(id, Piece::Face(face));
+            }
+            let cid = container.cid_font();
+            if cid.is_empty() {
+                continue;
+            }
+            let id = self.register_font_identifier(cid.identifier()).get_ref();
+            for (alias, face) in cid.record() {
+                self.record(alias.unwrap_or(id), Piece::Face(face));
+            }
+        }
+    }
+
+    pub(crate) fn record(&mut self, id: Ref, piece: Piece) {
+        if let Some(recorded) = &mut self.recorded {
+            recorded.pieces.push((id, piece));
+        }
+    }
+
     pub(crate) fn validation_store(&mut self) -> &mut ValidationStore {
         &mut self.validation_store
     }
 
-    pub(crate) fn finish(mut self) -> KrillaResult<Pdf> {
+    pub(crate) fn finish(mut self, sink: Option<&mut dyn std::io::Write>) -> KrillaResult<Pdf> {
         // We need to be careful here that we serialize the objects in the right order,
         // as in some cases we use MaybeTake::take to remove an object, which means that
         // no object that is serialized afterwards must depend on it.
@@ -407,10 +792,13 @@ impl SerializeContext {
         // and when serializing the parent tree map we need to know the refs of the annotations
         self.serialize_tag_tree()?;
 
+        #[cfg(feature = "raster-images")]
+        self.flush_gradient_sheets();
+        self.finish_row_forms();
         // Create the final PDF.
         let pdf = {
             let chunk_container = std::mem::take(&mut self.chunk_container);
-            chunk_container.finish(&mut self)?
+            chunk_container.finish(&mut self, sink)?
         };
         self.register_limits(pdf.limits());
 
@@ -490,6 +878,8 @@ impl SerializeContext {
     }
 
     pub(crate) fn register_page(&mut self, page: InternalPage) {
+        #[cfg(feature = "raster-images")]
+        self.flush_gradient_sheets();
         let ref_ = self.new_ref();
         self.page_infos.push(PageInfo::Krilla {
             ref_,
@@ -497,7 +887,23 @@ impl SerializeContext {
             // Will be populated when the page is serialized.
             annotations: vec![],
         });
-        self.global_objects.pages.push((ref_, page));
+        self.global_objects.labels.push(page.page_settings.page_label().clone());
+        // Ordinary pages need no future refs. Keep the original slot for pages
+        // with annotations so their destination refs can be resolved at finish.
+        let ready = if page.annotations.is_empty() {
+            Some(page.serialize_plain(self, ref_))
+        } else {
+            self.global_objects.pending_pages.push((self.chunk_container.pages.len(), ref_, page));
+            None
+        };
+        // A rendezvous hands off the next job only after the previous job
+        // has finished. Leave unresolved annotations in their original slots.
+        if let (Some(lane), Some(Some(previous))) =
+            (self.compressor.as_mut(), self.chunk_container.pages.last_mut())
+        {
+            previous.pack(lane);
+        }
+        self.chunk_container.pages.push(ready);
     }
 
     fn register_cached<T: SipHashable>(
@@ -521,6 +927,12 @@ impl SerializeContext {
         T: Cacheable,
     {
         self.register_cached(object, |sc, object, root_ref| {
+            if sc.recorded.is_some() {
+                if let Some(piece) = object.piece(sc) {
+                    sc.record(root_ref, piece);
+                }
+                return;
+            }
             let chunk_container_fn = object.chunk_container();
             let chunk = object.serialize(sc, root_ref);
             chunk_container_fn(&mut sc.chunk_container).push(chunk);
@@ -535,8 +947,63 @@ impl SerializeContext {
     }
 
     #[cfg(feature = "raster-images")]
+    pub(crate) fn flush_gradient_sheets(&mut self) {
+        for sheet in std::mem::take(&mut self.gradient_sheets) {
+            let id = sheet.id;
+            if self.recorded.is_some() {
+                self.record(id, Piece::Image(sheet.image()));
+                continue;
+            }
+            let chunk = sheet.image().serialize_gradient(self, id);
+            self.chunk_container.images.push(chunk);
+        }
+    }
+
+    #[cfg(feature = "raster-images")]
+    pub(crate) fn gradient_mask(&mut self, size: (u32, u32), bytes: &[u8]) -> (Ref, bool) {
+        // Only generated, non-interpolated 8-bit DeviceGray masks reach here.
+        let key = ("gradient-mask", size, bytes.sip_hash()).sip_hash();
+        if let Some(&id) = self.cached_mappings.get(&key) {
+            return (id, false);
+        }
+        let id = self.new_ref();
+        self.cached_mappings.insert(key, id);
+        (id, true)
+    }
+
+    #[cfg(feature = "raster-images")]
+    pub(crate) fn register_band(&mut self, band: crate::graphics::image::GradientBand) -> Ref {
+        let key = band.key();
+        if let Some(id) = self.cached_mappings.get(&key) {
+            return *id;
+        }
+        // Bound the scan even for adversarial overlapping or mixed-width paints.
+        let id = if let Some(s) = self
+            .gradient_sheets
+            .iter_mut()
+            .rev()
+            .find_map(|s| s.append(&band).then_some(s.id))
+        {
+            s
+        } else {
+            if self.gradient_sheets.len() == 8 {
+                self.flush_gradient_sheets();
+            }
+            let id = self.new_ref();
+            self.gradient_sheets
+                .push(crate::graphics::image::Sheet::new(id, band));
+            id
+        };
+        self.cached_mappings.insert(key, id);
+        id
+    }
+
+    #[cfg(feature = "raster-images")]
     pub(crate) fn register_image(&mut self, image: Image) -> Ref {
         self.register_cached(image, |sc, object, root_ref| {
+            if sc.recorded.is_some() {
+                return sc.record(root_ref, Piece::Image(object));
+            }
             let chunk = object.serialize(sc, root_ref);
             sc.chunk_container.images.push(chunk);
         })
@@ -630,14 +1097,8 @@ impl SerializeContext {
     }
 
     fn serialize_page_label_tree(&mut self) {
-        if let Some(container) = PageLabelContainer::new(
-            &self
-                .global_objects
-                .pages
-                .iter()
-                .map(|(_, p)| p.page_settings.page_label().clone())
-                .collect::<Vec<_>>(),
-        ) {
+        let labels = std::mem::take(&mut self.global_objects.labels);
+        if let Some(container) = PageLabelContainer::new(&labels) {
             let page_label_tree_ref = self.new_ref();
             let chunk = container.serialize(self, page_label_tree_ref);
             self.chunk_container.page_label_tree = Some((page_label_tree_ref, chunk));
@@ -690,10 +1151,8 @@ impl SerializeContext {
     }
 
     fn serialize_pages(&mut self) -> KrillaResult<()> {
-        let pages = self.global_objects.pages.take();
-        for (ref_, page) in pages {
-            let chunk = page.serialize(self, ref_)?;
-            self.chunk_container.pages.push(chunk);
+        for (slot, ref_, page) in self.global_objects.pending_pages.take() {
+            self.chunk_container.pages[slot] = Some(page.serialize(self, ref_)?);
         }
 
         Ok(())
@@ -954,11 +1413,9 @@ pub(crate) struct GlobalObjects {
     /// separately is that we can only serialize them in the very end, once all pages
     /// have been written, so that we know the Ref of the page they belong to.
     xyz_destinations: MaybeTaken<Vec<(Ref, XyzDestination)>>,
-    /// All pages and their corresponding chunks. Similarly to destinations, they need
-    /// to be written in the very end, because pages might contain annotations which in turn
-    /// depend on future pages (not written yet), so pages must also only be written in the
-    /// very end.
-    pages: MaybeTaken<Vec<(Ref, InternalPage)>>,
+    labels: Vec<PageLabel>,
+    /// Only annotated pages can depend on later pages.
+    pending_pages: MaybeTaken<Vec<(usize, Ref, InternalPage)>>,
     /// Stores the struct parent elements.
     struct_parents: MaybeTaken<Vec<StructParentElement>>,
     /// Stores the document outline.
@@ -980,7 +1437,7 @@ impl GlobalObjects {
         assert!(self.named_destinations.is_taken());
         assert!(self.font_map.is_taken());
         assert!(self.xyz_destinations.is_taken());
-        assert!(self.pages.is_taken());
+        assert!(self.pending_pages.is_taken());
         assert!(self.struct_parents.is_taken());
         assert!(self.outline.is_taken());
         assert!(self.tag_tree.is_taken());
@@ -993,4 +1450,35 @@ impl GlobalObjects {
 pub(crate) trait Cacheable: SipHashable {
     fn chunk_container(&self) -> ChunkContainerFn;
     fn serialize(self, sc: &mut SerializeContext, root_ref: Ref) -> Deferred<Chunk>;
+    /// The same object for recorded pages, or `None` if they cannot draw it.
+    fn piece(self, _: &mut SerializeContext) -> Option<Piece>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+
+    #[test]
+    fn relearn_until_a_heading_is_confirmed() {
+        let mut sc = SerializeContext::new(SerializeSettings::default());
+        sc.enable_row_forms();
+        let a = sc.new_ref();
+        let b = sc.new_ref();
+        let mut emit = |text: &[u8], font| {
+            sc.heading_form(16., b"BT\n", text, &[font])
+        };
+        assert!(emit(b"(Opening) Tj", a).is_none());
+        assert!(emit(b"(Item) Tj", a).is_none());
+        // Identical operators can refer to a different subset.
+        assert!(emit(b"(Item) Tj", b).is_none());
+        let confirmed = emit(b"(Item) Tj", b).unwrap();
+        assert!(emit(b"(Item) Tj", a).is_none());
+        assert!(emit(b"(Other) Tj", b).is_none());
+        assert_eq!(emit(b"(Item) Tj", b), Some(confirmed));
+    }
 }

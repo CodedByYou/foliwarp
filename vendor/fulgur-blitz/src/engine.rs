@@ -174,7 +174,7 @@ impl Engine {
     /// Font byte-blobs registered on the [`AssetBundle`], or an empty slice
     /// when no assets are set. Shared by every layout / render entry point so
     /// they all parse against the identical font set.
-    fn fonts(&self) -> &[std::sync::Arc<Vec<u8>>] {
+    fn fonts(&self) -> &[std::sync::Arc<fulgur_core::asset::RegisteredFont>] {
         self.assets
             .as_ref()
             .map(|a| a.fonts.as_slice())
@@ -195,6 +195,62 @@ impl Engine {
     /// `CounterPass::with_anchor_map` substitute real values instead of
     /// fixed-width placeholders.
     pub fn render(&self, html: &str) -> Result<Vec<u8>> {
+        self.paint_document(html)?.finish()
+            .map_err(|e| crate::error::Error::PdfGeneration(format!("{e:?}")))
+    }
+
+    /// Serialize into a forward-only sink after layout and paint succeed.
+    /// The caller owns flushing. Discard partial output on a write error.
+    pub fn render_to(&self, html: &str, sink: &mut dyn std::io::Write) -> Result<()> {
+        self.paint_document(html)?.finish_into(sink).map_err(|e| match e {
+            krilla::error::KrillaError::Output(kind, message) =>
+                crate::error::Error::Io(std::io::Error::new(kind, message)),
+            other => crate::error::Error::PdfGeneration(format!("{other:?}")),
+        })
+    }
+
+    /// Prepare for [`Engine::replay`]. This engine can no longer write PDFs.
+    pub fn record_pages(&mut self) {
+        self.serialize_settings.record = true;
+    }
+
+    /// Lay out and paint `html`, but keep the page instructions in memory.
+    pub fn replay(&self, html: &str) -> Result<krilla::replay::Replay> {
+        Ok(self.paint_document(html)?.finish_replay())
+    }
+
+    // Complete all speculative row work before the first irreversible write.
+    fn paint_document(&self, html: &str) -> Result<krilla::Document> {
+        if html.len() >= 16384 && !self.config.effective_tagging()
+            && self.base_path.is_none()
+            && self.assets.as_ref().is_none_or(|a| a.combined_css().is_empty())
+        {
+            let mut extended = false;
+            let mut extra = Vec::new();
+            let scan = crate::row_stream::Scan::new(html);
+            for scan in std::iter::repeat_n(scan.as_ref(), 8).flatten() {
+                let Some((mut stream, preview)) = scan.preview(extended, &extra) else {break};
+                let Ok(mut plan)=self.layout_to_drawables(&preview, None, None, false, Some(&mut stream)) else {break};
+                if plan.needs_pass_two {break}
+                if stream.prepare(&mut plan.pagination_geometry, &mut plan.drawables, &mut plan.running_store, self.assets.as_ref()).is_none() {
+                    if !extended && stream.needs_more_rows {extended = true; continue}
+                    break;
+                }
+                // Automatic columns follow their widest value. Measure once with
+                // the resolved fonts, and lay the missing rows out as well.
+                if extra.is_empty() {
+                    extra = stream.wider_rows();
+                    if !extra.is_empty() {continue}
+                }
+                if let Ok(document) = self.render_artifacts(plan, None, Some(&mut stream)) {
+                    return Ok(document);
+                }
+                match stream.overflow {
+                    Some(row) if extra.len() < 24 && !extra.contains(&row) => extra.push(row),
+                    _ => break,
+                }
+            }
+        }
         // Pass 1: layout only. `layout_to_drawables` parses the full GCPM
         // context (AssetBundle, `<link>`-loaded stylesheets, inline `<style>`
         // blocks) and reports `needs_pass_two` based on that parsed view, so
@@ -204,9 +260,9 @@ impl Engine {
         // Pass 1 does NOT invoke `render_v2` — its PDF output would be
         // discarded on the 2-pass path (fulgur-6vl0). Mirrors `layout()`'s
         // 2-pass loop; the final PDF serialization happens exactly once.
-        let pass1 = self.layout_to_drawables(html, None, None, self.config.effective_tagging())?;
+        let pass1 = self.layout_to_drawables(html, None, None, self.config.effective_tagging(), None)?;
         if !pass1.needs_pass_two {
-            return self.render_artifacts(pass1, None);
+            return self.render_artifacts(pass1, None, None);
         }
         // Pass 2: re-lay-out with the pass-1 AnchorMap so `target-*` resolvers
         // substitute resolved values instead of fixed-width placeholders, then
@@ -215,8 +271,8 @@ impl Engine {
             collected_anchor_map: anchor_map, page_counters,
             ..
         } = pass1;
-        let pass2 = self.layout_to_drawables(html, Some(&anchor_map), page_counters, self.config.effective_tagging())?;
-        self.render_artifacts(pass2, Some(&anchor_map))
+        let pass2 = self.layout_to_drawables(html, Some(&anchor_map), page_counters, self.config.effective_tagging(), None)?;
+        self.render_artifacts(pass2, Some(&anchor_map), None)
     }
 
     /// Run the full parse → style → layout → convert pipeline for a single
@@ -241,6 +297,7 @@ impl Engine {
         anchor_map: Option<&AnchorMap>,
         page_counters: Option<crate::blitz_adapter::PageCounters>,
         record_semantics: bool,
+        workspace: Option<&mut crate::row_stream::Rows<'_>>,
     ) -> Result<LayoutArtifacts> {
         // Reject non-finite/non-positive page size or margin values before
         // they reach Blitz parsing below — an unvalidated f32 here can
@@ -306,10 +363,18 @@ impl Engine {
         if self.paged_js && (html.contains("&:has(") || html.contains("subgrid") || html.contains('+')) { crate::paged_selectors::prepare(&mut doc); }
         let inline_gcpm = crate::blitz_adapter::extract_gcpm_from_inline_styles(&doc);
         gcpm.extend_from(inline_gcpm);
+        let mut sheets = None;
         gcpm.page_settings.retain_mut(|rule| {
             let Some(sel) = rule.page_selector.as_deref() else { return true };
             if let Some(suffix) = sel.strip_prefix(":pagedjs|") {
-                if !self.paged_js { return false; }
+                // This extension maps a Paged.js continuation margin onto a
+                // native page for source HTML. On generated pages the same
+                // rule already applies in the DOM, inside the sheet.
+                if !self.paged_js || (suffix == ":not(:first)"
+                    && *sheets.get_or_insert_with(|| crate::blitz_adapter::has_paged_sheets(&doc)))
+                {
+                    return false;
+                }
                 rule.page_selector = Some(if suffix.is_empty() { ":pagedjs".into() } else { suffix.into() });
             }
             true
@@ -365,20 +430,43 @@ impl Engine {
         // it needs for its layout cache.
         let resolved_content_width_px = resolved_content_width_pt.as_pt().in_px().to_f32();
         let resolved_content_height_px = resolved_content_height_pt.as_pt().in_px().to_f32();
-        // A print viewport has whole CSS pixels. Resolve the size before
-        // subtracting fractional margins, then round the available extent.
-        // The PDF device grid is independent of this fragmentainer.
+        // Blink resolves the CSS sheet and each inset as LayoutUnits, then
+        // takes the ceiling of the available area in PageBorderBoxLayoutAlgorithm.
         let chrome_a4 = crate::gcpm::page_settings::chrome_a4(resolved_page_size);
+        let a4_landscape = resolved_page_size.width == PageSize::A4.height
+            && resolved_page_size.height == PageSize::A4.width;
+        let us_sheet = [PageSize::LETTER, PageSize::LEGAL].iter().any(|s|
+            s.width == resolved_page_size.width && s.height == resolved_page_size.height);
+        let extent = |mm: f32, a: f32, b: f32| {
+            let sheet = (mm * (96. / 25.4) * 64.).round();
+            let inset = |pt: f32| (pt / 0.75 * 64.).trunc();
+            ((sheet - inset(a) - inset(b)) / 64.).ceil().max(0.)
+        };
         let (resolved_content_width_px, resolved_content_height_px) =
-            if chrome_a4 {
+            if !self.paged_js && !chrome_a4 && crate::gcpm::page_settings::chrome_sheet(resolved_page_size) {
+                let m = resolved_page_margin;
+                (extent(148., m.left, m.right), extent(210., m.top, m.bottom))
+            } else if cfg!(feature = "chrome-print") && !self.paged_js
+                && a4_landscape
+            {
+                let m = resolved_page_margin;
+                (extent(297., m.left, m.right), extent(210., m.top, m.bottom))
+            } else if cfg!(feature = "chrome-print") && !self.paged_js
+                && us_sheet
+            {
+                let m = resolved_page_margin;
+                (extent(resolved_page_size.width * 25.4 / 72., m.left, m.right),
+                 extent(resolved_page_size.height * 25.4 / 72., m.top, m.bottom))
+            } else if chrome_a4 && !self.paged_js {
+                let m = resolved_page_margin;
+                (extent(210., m.left, m.right), extent(297., m.top, m.bottom))
+            } else if chrome_a4 {
                 let available = |pt: f32, a: f32, b: f32| {
                     ((pt / 0.75).round() - (a + b) / 0.75).round().max(0.0)
                 };
                 let m = resolved_page_margin;
-                (
-                    available(resolved_page_size.width, m.left, m.right),
-                    available(resolved_page_size.height, m.top, m.bottom),
-                )
+                (available(resolved_page_size.width, m.left, m.right),
+                 available(resolved_page_size.height, m.top, m.bottom))
             } else {
                 (resolved_content_width_px, resolved_content_height_px)
             };
@@ -571,11 +659,32 @@ impl Engine {
         // value is the full nesting chain (`Vec<i32>`, outer-to-inner)
         // per CSS Lists 3 §4.5, so both `counter()` (innermost) and
         // `counters()` (joined) can resolve directly.
+        // Generated sheets are DOM boxes. Let Stylo resolve their counter
+        // directives (including var(), inheritance and complex selectors)
+        // before expanding the content. Native page boxes still bind at print.
+        if *sheets.get_or_insert_with(|| crate::blitz_adapter::has_paged_sheets(&doc)) {
+            doc.enable_sheet_counters();
+            gcpm.content_counter_mappings.retain(|mapping| {
+                use crate::gcpm::{ContentItem, CounterStyle};
+                !mapping.content.iter().all(|item| match item {
+                    ContentItem::String(_) => true,
+                    ContentItem::Counter { name, style: CounterStyle::Decimal } =>
+                        matches!(name.as_str(), "page" | "pages"),
+                    _ => false,
+                })
+            });
+        }
         let bind_pages = page_counters.is_none() && gcpm.content_counter_mappings.iter().any(|m|
             m.content.iter().any(|item| matches!(item,crate::gcpm::ContentItem::Counter {name,..} if name=="page" || name=="pages")));
         let mut page_nodes = Vec::new();
+        // A materialized sheet can consume all counters during layout.
+        // Keep the pre-style walk for remaining generated content, page
+        // margin boxes, bookmarks and target-reference snapshots.
         let (counter_ops_by_node_vec, counter_css, counter_snapshots) =
-            if !gcpm.counter_mappings.is_empty() || !gcpm.content_counter_mappings.is_empty() {
+            if !gcpm.content_counter_mappings.is_empty()
+                || (!gcpm.counter_mappings.is_empty()
+                    && (sheets != Some(true) || record_counter_snapshots || !gcpm.margin_boxes.is_empty()))
+            {
                 let mut pass = crate::blitz_adapter::CounterPass::new(
                     gcpm.counter_mappings.clone(),
                     gcpm.content_counter_mappings.clone(),
@@ -655,6 +764,9 @@ impl Engine {
             };
 
         crate::blitz_adapter::resolve(&mut doc);
+        if let Some(message) = doc.table_limit_error {
+            return Err(crate::error::Error::Layout(message.into()));
+        }
 
         // Second layout pass: re-run Taffy on every `position: fixed` subtree
         // with the page area as available space. Without this, stylo_taffy
@@ -676,6 +788,25 @@ impl Engine {
         // then by the convert pass (for column-rule wrapping).
         let mut column_styles =
             crate::blitz_adapter::extract_column_style_table(&doc, &link_column_css);
+        // Row boxes are flattened to cells in Blitz's table layout tree.
+        // Preserve the row's page constraint on the physical fragments.
+        if column_styles.values().any(|p| p.page.is_some()) {
+            let mut cells = Vec::new();
+            for (&id, props) in &column_styles {
+                let Some(name) = &props.page else { continue };
+                let Some(row) = doc.get_node(id) else { continue };
+                if !row.element_data().is_some_and(|el| el.name.local.as_ref() == "tr") { continue; }
+                for &cell in &row.children {
+                    if doc.get_node(cell).and_then(|n| n.element_data()).is_some_and(|el|
+                        matches!(el.name.local.as_ref(), "td" | "th")) {
+                        cells.push((cell, name.clone()));
+                    }
+                }
+            }
+            for (cell, name) in cells {
+                column_styles.entry(cell).or_default().page.get_or_insert(name);
+            }
+        }
         // Split page wrappers normally discard the adjoining padding.
         // Author-important block padding wins over that reset. Feed the
         // measured insets to the existing cloned-decoration fragmenter,
@@ -764,10 +895,17 @@ impl Engine {
         let mut print_scale = 1.0;
         let mut resolved_content_width_px = resolved_content_width_px;
         let mut resolved_content_height_px = resolved_content_height_px;
-        if chrome_a4 && page_width > 0. && resolved_content_height_px > 0. {
+        let scale_sheet = chrome_a4 || (!self.paged_js
+            && (crate::gcpm::page_settings::chrome_sheet(resolved_page_size)
+                || cfg!(feature = "chrome-print") && (us_sheet || a4_landscape)));
+        if scale_sheet && page_width > 0. && resolved_content_height_px > 0. {
             let root = doc.root_element().unrounded_layout;
             let right = (root.location.x + root.size.width.max(root.content_size.width))
-                .max(crate::multicol_layout::column_right(&doc, &multicol_geometry));
+                .max(crate::multicol_layout::column_right(&doc, &multicol_geometry, resolved_content_height_px));
+            // The scrollable overflow edge and page width are both LayoutUnits.
+            // A fractional floating-point sum below a unit must not cause a
+            // second layout and a nearly-identity PDF transform.
+            let right = if self.paged_js { right } else { (right * 64.).trunc() / 64. };
             if right > page_width
                 && right.is_finite()
                 // Page-specific sizes and margins require per-fragment overflow.
@@ -810,6 +948,9 @@ impl Engine {
                             &mut doc, resolved_content_width_px, resolved_content_height_px,
                         );
                         crate::blitz_adapter::resolve(&mut doc);
+                        if let Some(message) = doc.table_limit_error {
+                            return Err(crate::error::Error::Layout(message.into()));
+                        }
                     } else {
                         // Media queries keep the physical print viewport. Reuse
                         // shaped runs, computed styles and intrinsic measurements.
@@ -920,13 +1061,27 @@ impl Engine {
             if height.is_finite() && height > 0. {
                 running_store.continuation_height = Some(height);
             }
+        } else if !self.paged_js && gcpm.page_settings.iter().any(|r| r.page_selector.as_deref() == Some(":first")) {
+            // Only the first sheet gets its special margins. Keep the same
+            // content-box rounding used by the initial print viewport.
+            let (paper, m, landscape) = crate::gcpm::page_settings::resolve_page_settings(
+                &gcpm.page_settings, 2, 0, &self.config, false);
+            let paper = if landscape { paper.landscape() } else { paper };
+            let height = if crate::gcpm::page_settings::chrome_a4(paper) {
+                extent(297., m.top, m.bottom)
+            } else {
+                (paper.height - m.top - m.bottom) / 0.75
+            };
+            if height.is_finite() && height > 0. && height != resolved_content_height_px {
+                running_store.continuation_height = Some(height);
+            }
         }
-        let mut pagination_geometry = crate::pagination_layout::run_pass_with_break_and_running(
-            doc.deref_mut(),
-            resolved_content_height_px,
-            &column_styles,
-            &running_store,
+        let mut paged_columns = crate::pagination_layout::columns::PagedColumns::default();
+        let mut pagination_geometry = crate::pagination_layout::run_pass_inner(
+            doc.deref_mut(), resolved_content_height_px, Some(&column_styles), Some(&running_store),
+            (!multicol_geometry.is_empty()).then_some((&mut multicol_geometry, &mut paged_columns)),
         );
+        paged_columns.prepare(doc.deref_mut());
 
         // Page references in body pseudos use their nearest fragment.
         // Do not repeat layout for single-page documents, unmatched selectors,
@@ -961,11 +1116,23 @@ impl Engine {
                     pass.bind_body_pages = self.paged_js;
                     pass.page_counters = Some(pages);
                     crate::blitz_adapter::apply_single_pass(&pass,&mut doc,&ctx);
+                    let rebound = pass.rebound.take();
                     let (_,css) = pass.into_parts();
                     if !css.is_empty() {
                         crate::blitz_adapter::apply_single_pass(
                             &crate::blitz_adapter::InjectCssPass{css},&mut doc,&ctx);
+                    }
+                    // Tabular digits usually leave every line as it was. The
+                    // first layout and its fragments then stay valid. The
+                    // injected rule keeps any later style pass consistent.
+                    if !rebound.is_empty()
+                        && (column_styles.values().any(|style| style.line_limit.is_some())
+                            || !doc.replace_generated_digits(&rebound))
+                    {
                         crate::blitz_adapter::resolve(&mut doc);
+                        if let Some(message) = doc.table_limit_error {
+                            return Err(crate::error::Error::Layout(message.into()));
+                        }
                         pagination_geometry = crate::pagination_layout::run_pass_with_break_and_running(
                             doc.deref_mut(),resolved_content_height_px,&column_styles,&running_store);
                     }
@@ -1155,7 +1322,11 @@ impl Engine {
             viewport_size_px: Some((resolved_content_width_px, resolved_content_height_px)),
         };
 
+        // Every reflow (including continuation sheets) has finished.
+        #[cfg(feature = "chrome-print")]
+        doc.finish_print_layout();
         let mut drawables = crate::convert::dom_to_drawables_with_semantics(&doc, &mut convert_ctx, record_semantics);
+        paged_columns.install(&mut drawables);
         drawables.print_scale = print_scale;
         drawables.print_stride_px = if self.paged_js { (resolved_page_size.height / 0.75).round() } else { resolved_content_height_px };
         let html_title = crate::blitz_adapter::extract_html_title(&doc);
@@ -1168,6 +1339,9 @@ impl Engine {
         // to the page renderer without duplicating all names and values.
         let string_set_for_render = std::mem::take(&mut convert_ctx.string_set_by_node);
         drop(convert_ctx);
+        if let Some(stream) = workspace && print_scale == 1.0 {
+            stream.workspace = Some((doc, resolved_content_height_px));
+        }
         Ok(LayoutArtifacts {
             drawables,
             pagination_geometry,
@@ -1191,9 +1365,10 @@ impl Engine {
         &self,
         artifacts: LayoutArtifacts,
         anchor_map: Option<&AnchorMap>,
-    ) -> Result<Vec<u8>> {
+        stream: Option<&mut crate::row_stream::Rows<'_>>,
+    ) -> Result<krilla::Document> {
         let LayoutArtifacts {
-            drawables,
+            mut drawables,
             pagination_geometry,
             gcpm,
             running_store,
@@ -1232,10 +1407,10 @@ impl Engine {
         // value `layout_to_drawables` used for parsing.
         let fonts = self.fonts();
 
-        crate::render::render_v2(
+        let document = crate::render::paint_v2(
             &config,
             &pagination_geometry,
-            &drawables,
+            crate::render::PaintSource::Final(&mut drawables),
             &gcpm,
             &running_store,
             self.assets.as_ref(),
@@ -1246,7 +1421,16 @@ impl Engine {
             self.serialize_settings.clone(),
             anchor_map,
             &implicit_href_map,
-        )
+            stream,
+        )?;
+        // Links and the structure tree are complete. Release paint inputs
+        // before font subsetting, object remapping and output allocation.
+        drop(drawables);
+        drop(pagination_geometry);
+        drop(running_store);
+        drop(string_set_for_render);
+        drop(gcpm);
+        Ok(document)
     }
 
     /// Render an HTML string to a PDF file.
@@ -1276,7 +1460,7 @@ impl Engine {
         // Mirror `render`'s 2-pass loop: pass 1 always runs; when it reports
         // `target-*` cross-references, pass 2 re-lays-out with the pass-1
         // AnchorMap so those resolve. Project the final artifacts once.
-        let pass1 = self.layout_to_drawables(html, None, None, true)?;
+        let pass1 = self.layout_to_drawables(html, None, None, true, None)?;
         let artifacts = if pass1.needs_pass_two {
             // Retain only the AnchorMap across passes (as `render`'s loop
             // does — its pass-1 drawables/geometry are dropped when only
@@ -1288,7 +1472,7 @@ impl Engine {
                 collected_anchor_map, page_counters,
                 ..
             } = pass1;
-            self.layout_to_drawables(html, Some(&collected_anchor_map), page_counters, true)?
+            self.layout_to_drawables(html, Some(&collected_anchor_map), page_counters, true, None)?
         } else {
             pass1
         };
@@ -2157,7 +2341,7 @@ mod tests {
                 node_id,
                 crate::pagination_layout::PaginationGeometry {
                     fragments: vec![frag_on_page(page_index)],
-                    local_y: f32::NAN, physical: false, resume_units: 0,
+                    local_y: f32::NAN, physical: false, resume_units: 0, trailing_lines: 0,
                     is_repeat: false,
                 },
             );
@@ -2275,7 +2459,7 @@ mod tests {
             p_id,
             crate::pagination_layout::PaginationGeometry {
                 fragments: vec![frag_on_page(2)],
-                local_y: f32::NAN, physical: false, resume_units: 0,
+                local_y: f32::NAN, physical: false, resume_units: 0, trailing_lines: 0,
                 is_repeat: false,
             },
         );

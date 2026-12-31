@@ -532,6 +532,8 @@ impl TableTreeWrapper<'_> {
                 let original = self.doc.nodes[id].style.size.width;
                 let border = std::mem::replace(&mut self.doc.nodes[id].style.border, c.style.border);
                 self.doc.nodes[id].style.size.width = style_helpers::auto();
+                // An open height would be finished with the original style.
+                let request = LayoutInput { axis: RequestedAxis::Both, ..request };
                 let size = self.doc.compute_child_layout(id.into(), request).size.width;
                 self.doc.nodes[id].style.size.width = original;
                 self.doc.nodes[id].style.border = border;
@@ -661,8 +663,11 @@ impl TableTreeWrapper<'_> {
                 .map_or(0., |v| v.value());
             groups.push((item.row as usize - 1, height));
         }
+        // The columns above settle the width. A handed-down height alone is
+        // then no reason to size the rows.
+        let settled = inputs.width_only() && self.ctx.collapsed.is_empty() && self.has_plain_cells();
         if style.size.height.tag() == taffy::CompactLength::LENGTH_TAG
-            || (self.doc.print_inline_size.is_some() && inputs.known_dimensions.height.is_some())
+            || (self.doc.print_inline_size.is_some() && inputs.known_dimensions.height.is_some() && !settled)
             || groups.iter().any(|&(_, h)| h > 0.)
             || self.ctx.items.iter().any(|c| {
                 matches!(c.style.grid_row.end,taffy::GridPlacement::Span(s) if s>1)

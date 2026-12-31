@@ -105,6 +105,8 @@ pub use swash;
 mod bidi;
 mod builder;
 mod context;
+mod digits;
+pub use digits::TabularAlphabet;
 mod font;
 mod inline_box;
 mod lru_cache;
@@ -122,7 +124,7 @@ mod tests;
 pub use linebender_resource_handle::FontData;
 pub use util::BoundingBox;
 
-pub use builder::{RangedBuilder, TreeBuilder};
+pub use builder::{PlainStyle, RangedBuilder, TreeBuilder};
 pub use context::LayoutContext;
 pub use font::FontContext;
 pub use inline_box::InlineBox;

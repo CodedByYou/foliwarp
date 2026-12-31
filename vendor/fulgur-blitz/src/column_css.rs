@@ -134,6 +134,8 @@ pub struct ColumnStyleProps {
     /// reason as the other fields: a later rule overwrites only the
     /// properties it declares (see `merge`).
     pub break_inside: Option<BreakInside>,
+    pub orphans: Option<usize>,
+    pub widows: Option<usize>,
     /// `break-after` / `page-break-after` resolved by the sniffer.
     pub break_after: Option<BreakAfter>,
     /// `break-before` / `page-break-before` resolved by the sniffer.
@@ -165,6 +167,8 @@ impl ColumnStyleProps {
         if other.fill.is_some() {
             self.fill = other.fill;
         }
+        self.orphans = other.orphans.or(self.orphans);
+        self.widows = other.widows.or(self.widows);
         if other.break_inside.is_some() {
             self.break_inside = other.break_inside;
         }
@@ -182,6 +186,7 @@ impl ColumnStyleProps {
     fn is_empty(&self) -> bool {
         !self.important_block_padding && self.line_limit.is_none() && self.legacy_box.is_none() && self.vertical_box.is_none() && self.clone_decoration.is_none() && self.rule.is_none()
             && self.fill.is_none()
+            && self.orphans.is_none() && self.widows.is_none()
             && self.break_inside.is_none()
             && self.break_after.is_none()
             && self.break_before.is_none()
@@ -514,6 +519,7 @@ fn parse_break_before_value<'i>(
     let ident = input.expect_ident()?.clone();
     match ident.as_ref().to_ascii_lowercase().as_str() {
         "always" | "page" | "left" | "right" | "recto" | "verso" => Ok(BreakBefore::Page),
+        "column" => Ok(BreakBefore::Column),
         "auto" => Ok(BreakBefore::Auto),
         _ => Err(input.new_error(BasicParseErrorKind::QualifiedRuleInvalid)),
     }
@@ -586,6 +592,8 @@ fn has_print_property(css: &str) -> bool {
             b'\\' => return true,
             b'-' => b"-webkit-",
             b'c' => b"column-",
+            b'o' => b"orphans",
+            b'w' => b"widows",
             b'p' => b"page",
             b'b' => b"break",
             _ => return false,
@@ -693,6 +701,16 @@ impl<'i, 'a> DeclarationParser<'i> for ColumnDeclParser<'a> {
                     self.props.clone_decoration = Some(true);
                 } else if value.eq_ignore_ascii_case("slice") {
                     self.props.clone_decoration = Some(false);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("orphans") || name.eq_ignore_ascii_case("widows") {
+            if let Ok(value) = input.expect_integer()
+                && value > 0 && input.is_exhausted()
+            {
+                if name.eq_ignore_ascii_case("orphans") {
+                    self.props.orphans = Some(value as usize);
+                } else {
+                    self.props.widows = Some(value as usize);
                 }
             }
         } else if name.eq_ignore_ascii_case("break-inside") {
@@ -1134,7 +1152,14 @@ pub(crate) fn build_column_style_table(
     let mut table = ColumnStyleTable::new();
     let root = doc.root_element();
     // The root element has no previous sibling.
-    walk(doc, root.id, None, true, stylesheet_rules, &mut table, &mut std::collections::HashMap::new(), 0);
+    // Repeated report rows commonly share the same small set of selectors.
+    // Only memoize when every match depends on this element alone. Inline
+    // declarations, adjacent siblings and Stylo's complex rules stay local.
+    let reuse = stylesheet_rules.len() >= 8 && doc.tree().len() >= 256
+        && stylesheet_rules.iter().all(|r| r.selectors.iter().all(|s| s.prev_sibling.is_none()));
+    let mut matches = reuse.then(std::collections::HashMap::new);
+    walk(doc, root.id, None, true, stylesheet_rules, &mut table,
+        &mut std::collections::HashMap::new(), &mut matches, 0);
     // The fast selector parser does not accept descendant combinators.
     // Delegate complex clamp overrides to Stylo, once per rule.
     for rule in stylesheet_rules {
@@ -1158,6 +1183,12 @@ fn last_element(doc: &blitz_html::HtmlDocument, node: &blitz_dom::Node) -> Optio
         .find(|&id| doc.get_node(id).and_then(|n| n.element_data()).is_some())
 }
 
+// Complete key for matches_at: tag, id, class list and last-child state.
+// Store borrowed strings only for the duration of this one DOM traversal.
+type MatchedRules<'a> = std::collections::HashMap<
+    (&'a str, Option<&'a str>, Option<&'a str>, bool), ColumnStyleProps,
+>;
+
 /// Recurse into `node_id`, folding matching rules into `table`.
 ///
 /// Returns whether the visited node is an element, so the caller's child loop
@@ -1175,6 +1206,7 @@ fn walk<'a>(
     rules: &[StyleRule],
     table: &mut ColumnStyleTable,
     cache: &mut std::collections::HashMap<&'a str, ColumnStyleProps>,
+    matches: &mut Option<MatchedRules<'a>>,
     depth: usize,
 ) -> bool {
     if depth >= crate::MAX_DOM_DEPTH {
@@ -1187,16 +1219,30 @@ fn walk<'a>(
     let is_element = node.element_data().is_some();
     if is_element {
         let previous_element_sibling = previous_element_sibling_id.and_then(|id| doc.get_node(id));
-        let mut props = ColumnStyleProps::default();
-        for rule in rules {
-            if rule
-                .selectors
-                .iter()
-                .any(|sel| matches_complex_with_prev(sel, node, previous_element_sibling, last))
-            {
-                props.merge(rule.props.clone());
+        let cascade = || {
+            let mut props = ColumnStyleProps::default();
+            for rule in rules {
+                if rule.selectors.iter().any(|sel|
+                    matches_complex_with_prev(sel, node, previous_element_sibling, last))
+                {
+                    props.merge(rule.props.clone());
+                }
             }
-        }
+            props
+        };
+        let mut props = if let (Some(memo), Some(elem)) = (matches.as_mut(), node.element_data()) {
+            use crate::blitz_adapter::get_attr;
+            let key = (elem.name.local.as_ref(), get_attr(elem, "id"), get_attr(elem, "class"), last);
+            if let Some(props) = memo.get(&key) {
+                props.clone()
+            } else {
+                let props = cascade();
+                if memo.len() < 128 { memo.insert(key, props.clone()); }
+                props
+            }
+        } else {
+            cascade()
+        };
         if let Some(elem) = node.element_data() {
             if let Some(inline) = crate::blitz_adapter::get_attr(elem, "style") {
                 // Only cache parsing. Selector precedence remains node-local.
@@ -1231,9 +1277,34 @@ fn walk<'a>(
             rules,
             table,
             cache,
+            matches,
             depth + 1,
         ) {
             prev_child_element_id = Some(child_id);
+        }
+    }
+
+    // A table's fragmentation properties govern the outer box, including
+    // captions. Move them after matching selectors on the original table,
+    // so the inner grid cannot trigger a second forced page break.
+    if node.flags.contains(blitz_dom::node::NodeFlags::CAPTION_WRAPPER) {
+        for child in &node.children {
+            if let Some(p) = table.get_mut(child)
+                && doc.get_node(*child).and_then(|c| c.element_data())
+                    .is_some_and(|el| el.name.local.as_ref() == "table")
+            {
+                let outer = ColumnStyleProps {
+                    break_before: p.break_before.take(),
+                    break_after: p.break_after.take(),
+                    break_inside: p.break_inside.take(),
+                    page: p.page.take(),
+                    ..Default::default()
+                };
+                if !outer.is_empty() {
+                    table.entry(node_id).or_default().merge(outer);
+                }
+                break;
+            }
         }
     }
 

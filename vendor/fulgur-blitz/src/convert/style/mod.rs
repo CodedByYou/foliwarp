@@ -24,11 +24,25 @@ pub(super) struct StyleContext<'a> {
     pub(super) assets: Option<&'a AssetBundle>,
 }
 
+/// Refresh snapped border and padding on an otherwise unchanged cell.
+pub(crate) fn refresh_box_metrics(style: &mut BlockStyle, node: &Node) {
+    box_metrics::apply_to(style, &node.final_layout);
+}
+
 /// Extract visual style (background, borders, padding, background-image) from a node.
 pub(super) fn extract_block_style(node: &Node, assets: Option<&AssetBundle>) -> BlockStyle {
     let layout = node.final_layout;
     let mut style = BlockStyle::default();
     box_metrics::apply_to(&mut style, &layout);
+    if let Some(input) = node.element_data().filter(|e| e.name.local.as_ref() == "input")
+        && input.has_attr(blitz_dom::LocalName::from("checked"))
+    {
+        style.checked_radio = match input.attr(blitz_dom::LocalName::from("type")) {
+            Some("checkbox") => Some(false),
+            Some("radio") => Some(true),
+            _ => None,
+        };
+    }
 
     // Extract colors from computed styles
     if let Some(styles) = node.primary_styles() {
@@ -64,7 +78,7 @@ pub(super) fn extract_block_style(node: &Node, assets: Option<&AssetBundle>) -> 
     style
 }
 
-pub(super) fn absolute_to_rgba(c: style::color::AbsoluteColor) -> [u8; 4] {
+pub(crate) fn absolute_to_rgba(c: style::color::AbsoluteColor) -> [u8; 4] {
     // Stylo keeps a colour in whatever space the author wrote it in — its
     // `color_space` field says which — so `components` is only RGB for the
     // sRGB-component spaces. `hsl()` stores `(hue°, saturation 0-100,

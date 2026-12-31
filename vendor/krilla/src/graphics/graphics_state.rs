@@ -9,6 +9,7 @@ use crate::configure::ValidationError;
 use crate::geom::{Rect, Transform};
 use crate::graphics::mask::Mask;
 use crate::num::NormalizedF32;
+use crate::replay::{Link, Piece, State};
 use crate::resource;
 use crate::resource::Resourceable;
 use crate::serialize::{Cacheable, SerializeContext};
@@ -147,6 +148,15 @@ impl Cacheable for ExtGState {
         ext_st.finish();
 
         Deferred::new(|| chunk)
+    }
+
+    fn piece(self, _: &mut SerializeContext) -> Option<Piece> {
+        Some(Piece::State(State {
+            fill: self.0.non_stroking_alpha.map(|v| v.get()),
+            stroke: self.0.stroking_alpha.map(|v| v.get()),
+            blend: self.0.blend_mode.and_then(crate::graphics::blend::BlendMode::from_pdf),
+            mask: self.0.mask.map(Link),
+        }))
     }
 }
 

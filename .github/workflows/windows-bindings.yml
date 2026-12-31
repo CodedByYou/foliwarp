@@ -47,11 +47,11 @@ jobs:
         run: |
           dotnet pack bindings/dotnet/Foliwarp -c Release -o packages
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.5
+          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.7
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           bindings/dotnet/FrameworkSmoke/bin/Release/net48/FrameworkSmoke.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.5
+          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.7
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -66,5 +66,17 @@ jobs:
             $dir = "bindings/dotnet/StreamSmoke/bin/Release/$tfm"
             Copy-Item target/release/foliwarp_native.dll $dir
             & "$dir/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Check page images on all target frameworks
+        shell: pwsh
+        run: |
+          dotnet build bindings/dotnet/ImageSmoke -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tfm in 'net48','net8.0','net10.0') {
+            $dir = "bindings/dotnet/ImageSmoke/bin/Release/$tfm"
+            Copy-Item target/release/foliwarp_native.dll $dir
+            & "$dir/ImageSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

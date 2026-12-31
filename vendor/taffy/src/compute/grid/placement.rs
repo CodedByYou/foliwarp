@@ -44,16 +44,16 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
         }
     };
 
+    let mut needs_auto_placement = false;
     // 1. Place children with definite positions
-    let mut idx = 0;
     children_iter()
         .map(map_child_style_to_origin_zero_placement)
-        .filter(|(_, _, placement, _)| placement.horizontal.is_definite() && placement.vertical.is_definite())
+        .filter(|(_, _, placement, _)| {
+            let definite = placement.horizontal.is_definite() && placement.vertical.is_definite();
+            needs_auto_placement |= !definite;
+            definite
+        })
         .for_each(|(index, child_node, child_placement, style)| {
-            idx += 1;
-            #[cfg(test)]
-            println!("Definite Item {idx}\n==============");
-
             let (row_span, col_span) = place_definite_grid_item(child_placement, primary_axis);
             record_grid_placement(
                 cell_occupancy_matrix,
@@ -70,18 +70,19 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
             );
         });
 
+    // Explicitly placed grids (including tables) have no remaining children.
+    // Avoid re-resolving all their line names for each auto-placement phase.
+    if !needs_auto_placement {
+        return;
+    }
+
     // 2. Place remaining children with definite secondary axis positions
-    let mut idx = 0;
     children_iter()
         .map(map_child_style_to_origin_zero_placement)
         .filter(|(_, _, placement, _)| {
             placement.get(secondary_axis).is_definite() && !placement.get(primary_axis).is_definite()
         })
         .for_each(|(index, child_node, child_placement, style)| {
-            idx += 1;
-            #[cfg(test)]
-            println!("Definite Secondary Item {idx}\n==============");
-
             let (primary_span, secondary_span) =
                 place_definite_secondary_axis_item(&*cell_occupancy_matrix, child_placement, grid_auto_flow);
 
@@ -121,18 +122,14 @@ pub(super) fn place_grid_items<'a, S, ChildIter>(
     // (which either have definite position only in the secondary axis or indefinite positions in both axis)
     let primary_axis = grid_auto_flow.primary_axis();
     let secondary_axis = primary_axis.other_axis();
-    let primary_neg_tracks = cell_occupancy_matrix.track_counts(primary_axis).negative_implicit as i16;
-    let secondary_neg_tracks = cell_occupancy_matrix.track_counts(secondary_axis).negative_implicit as i16;
+    let primary_neg_tracks = cell_occupancy_matrix.track_counts(primary_axis).negative_implicit as i32;
+    let secondary_neg_tracks = cell_occupancy_matrix.track_counts(secondary_axis).negative_implicit as i32;
     let grid_start_position = (OriginZeroLine(-primary_neg_tracks), OriginZeroLine(-secondary_neg_tracks));
     let mut grid_position = grid_start_position;
-    let mut idx = 0;
     children_iter()
         .map(map_child_style_to_origin_zero_placement)
         .filter(|(_, _, placement, _)| !placement.get(secondary_axis).is_definite())
         .for_each(|(index, child_node, child_placement, style)| {
-            idx += 1;
-            #[cfg(test)]
-            println!("\nAuto Item {idx}\n==============");
 
             // Compute placement
             let (primary_span, secondary_span) = place_indefinitely_positioned_item(
@@ -319,11 +316,6 @@ fn record_grid_placement<S: GridItemStyle>(
     secondary_span: Line<OriginZeroLine>,
     placement_type: CellOccupancyState,
 ) {
-    #[cfg(test)]
-    println!("BEFORE placement:");
-    #[cfg(test)]
-    println!("{cell_occupancy_matrix:?}");
-
     // Mark area of grid as occupied
     cell_occupancy_matrix.mark_area_as(primary_axis, primary_span, secondary_span, placement_type);
 
@@ -339,15 +331,8 @@ fn record_grid_placement<S: GridItemStyle>(
         style,
         parent_align_items,
         parent_justify_items,
-        index as u16,
+        index as u32,
     ));
-
-    #[cfg(test)]
-    println!("AFTER placement:");
-    #[cfg(test)]
-    println!("{cell_occupancy_matrix:?}");
-    #[cfg(test)]
-    println!("\n");
 }
 
 #[cfg(test)]
@@ -364,7 +349,29 @@ mod tests {
 
         use super::super::place_grid_items;
 
-        type ExpectedPlacement = (i16, i16, i16, i16);
+        type ExpectedPlacement = (i32, i32, i32, i32);
+
+        #[test]
+        fn auto_flow_survives_signed_line_and_doubled_gutter_limits() {
+            use crate::geometry::AbstractAxis;
+            let style: Style = Style::DEFAULT;
+            let names = NamedLineResolver::new(&style, 0, 0);
+            for (flow, axis) in [(GridAutoFlow::Row, AbstractAxis::Block),
+                                 (GridAutoFlow::Column, AbstractAxis::Inline)] {
+                let children = || (0usize..65_537).map(|n| (n, NodeId::from(n), &style));
+                let (cols, rows) = compute_grid_size_estimate(0, 0, children().map(|(_, _, s)| s));
+                let mut matrix = CellOccupancyMatrix::with_track_counts(cols, rows);
+                let mut items = Vec::with_capacity(65_537);
+                place_grid_items(&mut matrix, &mut items, children, flow,
+                    AlignSelf::Start, AlignSelf::Start, &names);
+                assert_eq!(items.len(), 65_537);
+                for (n, item) in items.iter().enumerate() {
+                    assert_eq!(item.source_order as usize, n);
+                    assert_eq!(item.placement_indexes(axis).start, n * 2);
+                    assert_eq!(item.placement_indexes(axis).end, (n + 1) * 2);
+                }
+            }
+        }
 
         fn placement_test_runner(
             explicit_col_count: u16,

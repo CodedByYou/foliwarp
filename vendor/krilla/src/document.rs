@@ -38,6 +38,18 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Allow repeated opaque row backgrounds and borders to share
+    /// document-local form objects independently of worker availability.
+    pub fn share_row_geometry(&mut self) {
+        self.serializer_context.enable_row_forms();
+    }
+
+    /// Overlap compression of one completed page with the next page's layout.
+    /// No shared worker pool survives the document, even after a failed render.
+    pub fn pipeline_pages(&mut self) {
+        self.serializer_context.compressor = crate::page::Compressor::start();
+    }
+
     /// Create a new document with default serialize settings.
     pub fn new() -> Self {
         Self {
@@ -123,6 +135,21 @@ impl Document {
             self.start_page();
         }
 
-        Ok(self.serializer_context.finish()?.finish())
+        Ok(self.serializer_context.finish(None)?.finish())
+    }
+
+    /// Serialize a completed document into a caller-owned writer. The caller
+    /// controls flushing and must discard partial output after an I/O error.
+    pub fn finish_into(mut self, mut sink: &mut dyn std::io::Write) -> KrillaResult<()> {
+        if self.serializer_context.page_infos().is_empty() {
+            self.start_page();
+        }
+        // Conformance validators can still reject the completed object graph.
+        let direct = matches!(self.serializer_context.serialize_settings().validator(),
+            crate::configure::Validator::None);
+        let output: Option<&mut dyn std::io::Write> = if direct { Some(&mut sink) } else { None };
+        let suffix = self.serializer_context.finish(output)?.finish();
+        sink.write_all(&suffix).map_err(|error|
+            crate::error::KrillaError::Output(error.kind(), error.to_string()))
     }
 }

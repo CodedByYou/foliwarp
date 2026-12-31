@@ -15,11 +15,101 @@ pub(super) fn try_convert(
     let Some(elem_data) = node.element_data() else {
         return false;
     };
-    if elem_data.name.local.as_ref() != "table" {
+    if elem_data.name.local.as_ref() != "table" && !(node.flags.is_table_root() && positioned::is_absolutely_positioned(node)) {
         return false;
     }
     convert_table(doc, node, ctx, depth, out);
     true
+}
+
+// Row decorations occupy the full strip on a break. A cell's line cursor
+// advances by only the lines that fit, and may finish before its siblings.
+// Keep the original line fragments for the paragraph painter.
+fn extend_row_frames(
+    doc: &BaseDocument,
+    ids: &[usize],
+    ctx: &mut ConvertContext<'_>,
+    out: &mut crate::drawables::Drawables,
+) {
+    let Some((_, height)) = ctx.viewport_size_px else {
+        return;
+    };
+    let geometry = &mut ctx.pagination_geometry;
+    for row in ids.chunk_by(|a, b| {
+        doc.get_node(*a)
+            .zip(doc.get_node(*b))
+            .is_some_and(|(a, b)| {
+                a.final_layout.location.y == b.final_layout.location.y
+                    && a.final_layout.size.height == b.final_layout.size.height
+            })
+    }) {
+        let Some(cell) = doc.get_node(row[0]) else {
+            continue;
+        };
+        if cell.final_layout.size.height <= height {
+            continue;
+        }
+        let Some(reference) = row
+            .iter()
+            .filter_map(|id| geometry.get(id))
+            .filter(|g| g.is_split())
+            .max_by_key(|g| g.fragments.len())
+        else {
+            continue;
+        };
+        let frames = &reference.fragments;
+        if !row.iter().all(|&id| {
+            doc.get_node(id).is_some_and(|c| c.flags.is_inline_root())
+                && geometry.get(&id).is_some_and(|g| {
+                    !g.is_repeat
+                        && !g.fragments.is_empty()
+                        && g.fragments.len() <= frames.len()
+                        && g.fragments
+                            .iter()
+                            .zip(frames)
+                            .all(|(f, r)| f.page_index == r.page_index && f.y == r.y)
+                })
+        }) {
+            continue;
+        }
+        let Some((end, head)) = frames.split_last() else {
+            continue;
+        };
+        let mut frames = head.to_vec();
+        for f in &mut frames {
+            f.height = (height - f.y.to_f32()).max(0.).as_px();
+        }
+        let mut end = end.clone();
+        for &id in row {
+            let Some(last) = geometry[&id].fragments.last() else {
+                continue;
+            };
+            if last.page_index == end.page_index {
+                let Some(cell) = doc.get_node(id) else {
+                    continue;
+                };
+                let l = cell.final_layout;
+                if cell.attr(blitz_dom::LocalName::from("rowspan")).is_some()
+                    && last.height.to_f32() > cell.element_data().and_then(|e| e.inline_layout_data.as_ref())
+                        .map_or(0., |t| t.layout.height()) { continue; }
+                end.height = end
+                    .height
+                    .max(last.height + (l.padding.bottom + l.border.bottom).as_px());
+            }
+        }
+        frames.push(end);
+        for &id in row {
+            let Some(g) = geometry.get_mut(&id) else {
+                continue;
+            };
+            let original = std::mem::replace(&mut g.fragments, frames.clone());
+            for f in &mut g.fragments {
+                f.x = original[0].x;
+                f.width = original[0].width;
+            }
+            out.cell_line_fragments.insert(id, original);
+        }
+    }
 }
 
 fn convert_table(
@@ -80,8 +170,14 @@ fn convert_table(
         if !ctx.column_styles.get(&node.id).is_some_and(|s|s.clone_decoration==Some(true)) {
             out.split_cells.insert(node.id);
         }
-        for &id in ids {
-            if ctx.pagination_geometry.get(&id).is_some_and(|g| g.is_split() && !g.is_repeat) {
+        // Ordinary multipage tables split between rows. Avoid building
+        // row groups unless at least one cell actually crossed a sheet.
+        if ids.iter().any(|id| ctx.pagination_geometry.get(id).is_some_and(|g| g.is_split() && !g.is_repeat)) {
+            extend_row_frames(doc, ids, ctx, out);
+            for &id in ids {
+                if !ctx.pagination_geometry.get(&id).is_some_and(|g| g.is_split() && !g.is_repeat) {
+                    continue;
+                }
                 out.split_cells.insert(id);
                 if node.collapsed_borders.is_none() && out.split_cells.contains(&node.id)
                     && !ctx.column_styles.get(&id).is_some_and(|s| s.clone_decoration == Some(true))
@@ -162,9 +258,28 @@ fn convert_table(
             let phase = doc.print_offset.1 - doc.print_offset.1.round();
             repeated_end = repeated_end.map(|end| end + outer + phase);
         }
+        // A top caption can move with the first fragment of a table.
+        // Its previous sibling's fractional end then belongs to the old
+        // sheet. Preserve only the caption-to-grid distance on the new one.
+        let fresh_grid = first.page_index > 0 && !generated_grid
+            && node.layout_parent.get().and_then(|id| doc.get_node(id)).is_some_and(|wrapper| {
+                wrapper.flags.contains(blitz_dom::node::NodeFlags::CAPTION_WRAPPER)
+                    && wrapper.children.last() == Some(&node.id)
+                    && wrapper.children.first().and_then(|id| ctx.pagination_geometry.get(id))
+                        .and_then(|g| g.fragments.first())
+                        .is_some_and(|caption| caption.page_index == first.page_index
+                            && caption.y.to_f32() == 0.)
+            });
         for &id in ids {
             let Some(cell) = doc.get_node(id) else { continue };
             let Some(geom) = ctx.pagination_geometry.get(&id) else { continue };
+            if fresh_grid && let Some(f) = geom.fragments.first()
+                && f.page_index == first.page_index && cell.collapsed_borders.is_some()
+            {
+                let y = node.unrounded_layout.location.y + cell.unrounded_layout.location.y;
+                let phase = y - f.y.to_f32();
+                if phase.abs() <= 1. { out.cell_y.insert(id, phase); }
+            }
             if geom.is_repeat || geom.fragments.len() != 1 { continue; }
             let f = &geom.fragments[0];
             if f.page_index <= first.page_index { continue; }
@@ -273,13 +388,40 @@ fn convert_table(
                 s.clone_background_color().resolve_to_absolute(&s.clone_color()).is_transparent()
                 && s.clone_background_image().0.iter().all(|i|
                     matches!(i, ::style::values::computed::image::Image::None)))));
+    // An early footer moves after all body groups in the content stream
+    // as well as in the grid. Keep source IDs intact for CSS and links.
+    let mut footer_order = None;
+    let footer = crate::pagination_layout::footer_group(node);
     // Walk table children to recurse cells.
     for &child_id in &node.children {
         let Some(child_node) = doc.get_node(child_id) else {
             continue;
         };
+        let start = (footer == Some(child_id) && node.children.last() != Some(&child_id))
+            .then(|| out.draw_mark());
         let is_thead = is_table_section(child_node, "thead");
         collect_table_cells(doc, child_id, is_thead, join, ctx, depth, out);
+        // Layout flattens rows into cells, but their paint layers survive.
+        // Resolve each part once, in group → row → cell paint order.
+        if is_thead || is_table_section(child_node, "tbody") || is_table_section(child_node, "tfoot") {
+            paint_table_part(doc, child_node, true, ctx, out);
+            for &row in &child_node.children {
+                if let Some(row) = doc.get_node(row).filter(|n| is_table_section(n, "tr")) {
+                    paint_table_part(doc, row, false, ctx, out);
+                }
+            }
+        } else if is_table_section(child_node, "tr") {
+            paint_table_part(doc, child_node, false, ctx, out);
+        }
+        if let Some(mark) = start {
+            footer_order = Some((out.drawn_since(mark), out.draw_mark()));
+        }
+    }
+    if let Some((footer, mark)) = footer_order
+        && let Some(&last) = out.drawn_since(mark).last()
+    {
+        let anchor = last.saturating_add(1);
+        out.anonymous_order.extend(footer.into_iter().map(|id| (anchor, id)));
     }
 
     // A shared border must follow all cell backgrounds. Anchor it at the
@@ -406,15 +548,8 @@ fn convert_table(
             let raw = &cell.unrounded_layout;
             if (raw.location.y + raw.size.height - end).abs() < 0.01
                 && let Some(block) = out.block_styles.get_mut(&id)
-                && let Some(edges) = block.style.collapsed_borders.as_mut()
-                && edges[2].0.to_f32() > 0.0
             {
-                // At a break between rows the vertical rule stops at
-                // the snapped row centre. The closing horizontal rule
-                // starts at the snapped outer edge, half a CSS px above.
-                block.style.trim_fragment_end = edges[2].0.to_f32() == 0.75
-                    && !block.style.edge_phase[2];
-                edges[2].1 = true;
+                close_row_edge(&mut block.style);
             }
         }
     }
@@ -844,6 +979,64 @@ fn joinable_anchor(doc: &BaseDocument, ctx: &ConvertContext<'_>,
     (!geom.is_repeat && geom.fragments.len()==1).then_some(child)
 }
 
+fn paint_table_part(doc: &BaseDocument, part: &Node, group: bool,
+    ctx: &ConvertContext<'_>, out: &mut crate::drawables::Drawables) {
+    let Some(styles) = part.primary_styles() else { return };
+    if styles.clone_background_color().resolve_to_absolute(&styles.clone_color()).is_transparent()
+        && styles.get_background().background_image.0.iter().all(|i|
+            matches!(i, ::style::values::computed::image::Image::None)) { return; }
+    let mut paint = extract_block_style(part, ctx.assets);
+    let paint = std::sync::Arc::new(crate::draw_primitives::BlockStyle {
+        background_color: paint.background_color,
+        background_layers: std::mem::take(&mut paint.background_layers),
+        ..Default::default()
+    });
+    let mut raw_origin = [f32::INFINITY; 2];
+    let mut cells = Vec::new();
+    let (mut left, mut top, mut right, mut bottom) =
+        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let rows = if group { part.children.as_slice() } else { std::slice::from_ref(&part.id) };
+    for &row in rows {
+        let Some(row) = doc.get_node(row) else { continue };
+        for &id in &row.children {
+            let Some(cell) = doc.get_node(id) else { continue };
+            if !(is_table_section(cell, "td") || is_table_section(cell, "th"))
+                || cell.flags.contains(blitz_dom::node::NodeFlags::COLLAPSED_CELL) { continue; }
+            let l = &cell.final_layout;
+            if l.size.width <= 0. || l.size.height <= 0. { continue; }
+            left = left.min(l.location.x);
+            top = top.min(l.location.y);
+            right = right.max(l.location.x + l.size.width);
+            bottom = bottom.max(l.location.y + l.size.height);
+            let raw = cell.unrounded_layout.location;
+            raw_origin[0] = raw_origin[0].min(raw.x);
+            raw_origin[1] = raw_origin[1].min(raw.y);
+            cells.push(cell);
+        }
+    }
+    for cell in cells {
+        let l = &cell.final_layout;
+        if !out.block_styles.contains_key(&cell.id) {
+            let (w, h) = size_in_pt(l.size);
+            super::block::insert_block_entry(cell, extract_block_style(cell, ctx.assets), w, h, out);
+        }
+        if let Some(entry) = out.block_styles.get_mut(&cell.id) {
+            // Painting a second opaque fill under an opaque cell can
+            // double the antialiased coverage at its outer edges.
+            if entry.style.background_color.is_some_and(|c| c[3] == 255) { continue; }
+            entry.style.table_backgrounds.get_or_insert_with(Default::default)
+                .push(crate::draw_primitives::TableBackground {
+                    unsnapped_offset: [cell.unrounded_layout.location.x - raw_origin[0],
+                        cell.unrounded_layout.location.y - raw_origin[1]].map(|v|v*0.75),
+                    unsnapped_size: [cell.unrounded_layout.size.width, cell.unrounded_layout.size.height].map(|v|v*0.75),
+                    paint: paint.clone(),
+                    area: [left - l.location.x, top - l.location.y, right - left, bottom - top]
+                        .map(|v| v * 0.75),
+                });
+        }
+    }
+}
+
 fn collect_table_cells(
     doc: &BaseDocument,
     node_id: usize,
@@ -898,83 +1091,118 @@ fn collect_table_cells(
         // Actual cell — recurse via convert_node so its block / paragraph
         // entries land in the standard maps.
         convert_node(doc, child_id, ctx, depth + 1, out);
-        // A stretched row may grow on the next page. A rebased row
-        // can also shrink when its two edges snap on a new sheet.
-        // Empty cells use layout_size directly when painting borders.
+        // A detached table owns its own edges and row geometry.
+        if !child_node.flags.is_table_root() {
+            finish_cell(doc, child_node, ctx, out, join);
+        }
+    }
+}
+
+// Closing rule ownership is shared by full and streamed fragments.
+pub(crate) fn close_row_edge(style: &mut crate::draw_primitives::BlockStyle) {
+    if let Some(edges) = style.collapsed_borders.as_mut()
+        && edges[2].0.to_f32() > 0.0
+    {
+        // The vertical rule stops at the snapped row centre. The closing
+        // horizontal rule starts at the outer edge, half a CSS px above.
+        style.trim_fragment_end = edges[2].0.to_f32() == 0.75 && !style.edge_phase[2];
+        edges[2].1 = true;
+    }
+}
+
+pub(crate) fn finish_cell(doc: &BaseDocument, child_node: &Node, ctx: &ConvertContext<'_>,
+    out: &mut crate::drawables::Drawables, join: bool) {
+    let child_id = child_node.id;
+    // A stretched row may grow on the next page. A rebased row
+    // can also shrink when its two edges snap on a new sheet.
+    // Empty cells use layout_size directly when painting borders.
+    if let Some(g) = ctx.pagination_geometry.get(&child_id)
+        && let [frag] = g.fragments.as_slice()
+        && frag.page_index > 0
+        && (frag.height.to_f32() > child_node.final_layout.size.height || g.moved_box().is_some())
+        && let Some(size) = out.block_styles.get_mut(&child_id).and_then(|e|e.layout_size.as_mut())
+    {
+        size.height = frag.height.in_pt();
+    }
+    if let Some(entry) = out.block_styles.get_mut(&child_id)
+        && entry.style.collapsed_borders.is_some()
+    {
+        // A leading edge owned by this cell is painted after its own
+        // background, even if earlier cells have opaque backgrounds.
+        let owns_leading = entry.style.collapsed_borders.is_some_and(|edges|
+            edges.iter().all(|(w,_)|w.to_f32()==0.75) &&
+            ((edges[3].1 && child_node.flags.contains(blitz_dom::node::NodeFlags::JOIN_LEFT))
+            || (edges[1].1 && child_node.flags.contains(blitz_dom::node::NodeFlags::JOIN_RIGHT))));
+        use blitz_dom::node::NodeFlags as Flags;
+        // An interior transparent cell can join on both axes. The
+        // preceding vertical segment already paints the intersection.
+        // A cell background may conceal it, so retain the overlap there.
+        let clear_cell = entry.style.background_color.is_none_or(|c|c[3] == 0)
+            && entry.style.background_layers.is_empty();
+        let owns_top = child_node.flags.contains(Flags::JOIN_TOP)
+            && (clear_cell || !child_node.flags.intersects(Flags::JOIN_LEFT | Flags::JOIN_RIGHT))
+            && entry.style.collapsed_borders.is_some_and(|edges| edges[0].1
+                && edges.iter().all(|(w,_)|w.to_f32()==0.75))
+            && entry.style.border_colors[0][3] == 255
+            && entry.style.border_colors == [entry.style.border_colors[0];4];
+        if join || owns_leading || owns_top {
+            use blitz_dom::node::NodeFlags;
+            let flags = child_node.flags;
+            // A row-spanning edge can own the closing intersection
+            // ahead of the preceding cell of the final row.
+            entry.style.join_open_only = child_node.attr("rowspan".into())
+                .is_some_and(|v| v.parse::<u16>().is_ok_and(|n| n>1));
+            entry.style.join_trim = [flags.contains(NodeFlags::JOIN_LEFT),
+                flags.contains(NodeFlags::JOIN_RIGHT), (join || owns_top) && flags.contains(NodeFlags::JOIN_TOP)
+                    && ctx.pagination_geometry.get(&child_id).is_some_and(|g|g.fragments.first()
+                        .is_some_and(|f| f.y.to_f32()>0.))];
+        }
+        let mut cursor = Some(child_node);
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        while let Some(n) = cursor {
+            dx += n.unrounded_layout.location.x - n.final_layout.location.x;
+            dy += n.unrounded_layout.location.y - n.final_layout.location.y;
+            cursor = n.layout_parent.get().and_then(|id| doc.get_node(id));
+        }
+        dy = out.cell_y.get(&child_id).copied().unwrap_or(dy);
+        let size = child_node.unrounded_layout.size;
+        let snap = child_node.final_layout.size;
+        let mut height = snap.height;
         if let Some(g) = ctx.pagination_geometry.get(&child_id)
-            && let [frag] = g.fragments.as_slice()
-            && frag.page_index > 0
-            && (frag.height.to_f32() > child_node.final_layout.size.height || g.moved_box().is_some())
-            && let Some(size) = out.block_styles.get_mut(&child_id).and_then(|e|e.layout_size.as_mut())
+            && let Some(f) = g.moved_box()
         {
-            size.height = frag.height.in_pt();
+            dy = g.local_y - f.y.to_f32();
+            height = f.height.to_f32();
+            if let Some(s) = entry.layout_size.as_mut() { s.height = f.height.in_pt(); }
         }
-        if let Some(entry) = out.block_styles.get_mut(&child_id)
-            && entry.style.collapsed_borders.is_some()
-        {
-            // A leading edge owned by this cell is painted after its own
-            // background, even if earlier cells have opaque backgrounds.
-            let owns_leading = entry.style.collapsed_borders.is_some_and(|edges|
-                edges.iter().all(|(w,_)|w.to_f32()==0.75) &&
-                ((edges[3].1 && child_node.flags.contains(blitz_dom::node::NodeFlags::JOIN_LEFT))
-                || (edges[1].1 && child_node.flags.contains(blitz_dom::node::NodeFlags::JOIN_RIGHT))));
-            use blitz_dom::node::NodeFlags as Flags;
-            // An interior transparent cell can join on both axes. The
-            // preceding vertical segment already paints the intersection.
-            // A cell background may conceal it, so retain the overlap there.
-            let clear_cell = entry.style.background_color.is_none_or(|c|c[3] == 0)
-                && entry.style.background_layers.is_empty();
-            let owns_top = child_node.flags.contains(Flags::JOIN_TOP)
-                && (clear_cell || !child_node.flags.intersects(Flags::JOIN_LEFT | Flags::JOIN_RIGHT))
-                && entry.style.collapsed_borders.is_some_and(|edges| edges[0].1
-                    && edges.iter().all(|(w,_)|w.to_f32()==0.75))
-                && entry.style.border_colors[0][3] == 255
-                && entry.style.border_colors == [entry.style.border_colors[0];4];
-            if join || owns_leading || owns_top {
-                use blitz_dom::node::NodeFlags;
-                let flags = child_node.flags;
-                // A row-spanning edge can own the closing intersection
-                // ahead of the preceding cell of the final row.
-                entry.style.join_open_only = child_node.attr("rowspan".into())
-                    .is_some_and(|v| v.parse::<u16>().is_ok_and(|n| n>1));
-                entry.style.join_trim = [flags.contains(NodeFlags::JOIN_LEFT),
-                    flags.contains(NodeFlags::JOIN_RIGHT), (join || owns_top) && flags.contains(NodeFlags::JOIN_TOP)
-                        && ctx.pagination_geometry.get(&child_id).is_some_and(|g|g.fragments.first()
-                            .is_some_and(|f| f.y.to_f32()>0.))];
-            }
-            let mut cursor = Some(child_node);
-            let mut dx = 0.0;
-            let mut dy = 0.0;
-            while let Some(n) = cursor {
-                dx += n.unrounded_layout.location.x - n.final_layout.location.x;
-                dy += n.unrounded_layout.location.y - n.final_layout.location.y;
-                cursor = n.layout_parent.get().and_then(|id| doc.get_node(id));
-            }
-            dy = out.cell_y.get(&child_id).copied().unwrap_or(dy);
-            let size = child_node.unrounded_layout.size;
-            let snap = child_node.final_layout.size;
-            let mut height = snap.height;
-            if let Some(g) = ctx.pagination_geometry.get(&child_id)
-                && let Some(f) = g.moved_box()
-            {
-                dy = g.local_y - f.y.to_f32();
-                height = f.height.to_f32();
-                if let Some(s) = entry.layout_size.as_mut() { s.height = f.height.in_pt(); }
-            }
-            // Collapsed edges are floored in physical sheet coordinates.
-            dx += doc.print_offset.0 - doc.print_offset.0.round();
-            dy += doc.print_offset.1 - doc.print_offset.1.round();
-            let raw = [dy, dx + size.width - snap.width, dy + size.height - height, dx];
-            for (i, value) in raw.into_iter().enumerate() {
-                let origin = if i % 2 == 1 { out.print_origin_x } else { 0.0 };
-                let outer = (value - origin).floor() + origin;
-                entry.style.edge_delta[i] = outer * 0.75;
-                entry.style.edge_phase[i] = value - outer >= 0.5;
-                if ctx.running_store.paged_js && i%2==1 && entry.style.collapsed_borders.is_some_and(|edges|edges[i].0.to_f32()==0.) {
-                    entry.style.edge_delta[i] = ((value + 0.5).floor() - if i==1 {1.} else {0.})*0.75;
-                }
+        // Collapsed edges are floored in physical sheet coordinates.
+        dx += doc.print_offset.0 - doc.print_offset.0.round();
+        vertical_edges(&mut entry.style,dy,doc.print_offset.1,size.height,height);
+        for (i, value) in [(1,dx + size.width - snap.width),(3,dx)] {
+            let origin = out.print_origin_x;
+            let outer = (value - origin).floor() + origin;
+            entry.style.edge_delta[i] = outer * 0.75;
+            entry.style.edge_phase[i] = value - outer >= 0.5;
+            if ctx.running_store.paged_js && entry.style.collapsed_borders.is_some_and(|edges|edges[i].0.to_f32()==0.) {
+                entry.style.edge_delta[i] = ((value + 0.5).floor() - if i==1 {1.} else {0.})*0.75;
             }
         }
+    }
+}
+
+pub(crate) fn vertical_edges(
+    style: &mut crate::draw_primitives::BlockStyle,
+    mut dy: f32,
+    offset: f32,
+    raw_height: f32,
+    height: f32,
+) {
+    dy += offset - offset.round();
+    for (i, value) in [(0, dy), (2, dy + raw_height - height)] {
+        let outer = value.floor();
+        style.edge_delta[i] = outer * 0.75;
+        style.edge_phase[i] = value - outer >= 0.5;
     }
 }
 

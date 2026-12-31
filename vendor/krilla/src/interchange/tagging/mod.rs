@@ -582,6 +582,30 @@ pub enum Node {
     Leaf(Identifier),
 }
 
+// Keep thousands of leaf dictionaries in bounded blocks rather than
+// reserving a separate kilobyte and offset vector for every cell.
+// Only the order of the indirect objects changes. K arrays and the
+// parent tree are built from the original traversal and identifiers.
+#[derive(Default)]
+pub(crate) struct StructureChunks {
+    lanes: [Vec<Chunk>; 3],
+}
+
+impl StructureChunks {
+    fn next(&mut self, kind: &TagKind) -> &mut Chunk {
+        let lane = match kind {
+            TagKind::TD(_) => 1,
+            TagKind::TR(_) => 2,
+            _ => 0,
+        };
+        let blocks = &mut self.lanes[lane];
+        if blocks.last().is_none_or(|c| c.len() >= 24 * 1024) {
+            blocks.push(Chunk::with_capacity(1024));
+        }
+        blocks.last_mut().unwrap()
+    }
+}
+
 impl Node {
     pub(crate) fn serialize(
         &self,
@@ -590,7 +614,7 @@ impl Node {
         id_tree: &mut BTreeMap<TagId, Ref>,
         parent: Ref,
         note_id: &mut u32,
-        struct_elems: &mut Vec<Chunk>,
+        struct_elems: &mut StructureChunks,
     ) -> KrillaResult<Option<Reference>> {
         match self {
             Node::Group(g) => Ok(Some(g.serialize(
@@ -665,7 +689,7 @@ impl TagGroup {
         id_tree: &mut BTreeMap<TagId, Ref>,
         parent_ref: Ref,
         note_id: &mut u32,
-        struct_elems: &mut Vec<Chunk>,
+        struct_elems: &mut StructureChunks,
     ) -> KrillaResult<Reference> {
         let elem_ref = sc.new_ref();
         let mut children_refs = vec![];
@@ -684,7 +708,7 @@ impl TagGroup {
             }
         }
 
-        let mut chunk = Chunk::new();
+        let chunk = struct_elems.next(&self.tag);
         let mut struct_elem = chunk.struct_element(elem_ref);
         self.tag.write_kind(&mut struct_elem, sc);
         struct_elem.parent(parent_ref);
@@ -968,8 +992,6 @@ impl TagGroup {
             &mut struct_elem,
         )?;
         struct_elem.finish();
-        struct_elems.push(chunk);
-
         Ok(Reference::Ref(elem_ref))
     }
 
@@ -1041,7 +1063,7 @@ impl TagTree {
         struct_tree_ref: Ref,
     ) -> KrillaResult<(Ref, Vec<Chunk>)> {
         let root_ref = sc.new_ref();
-        let mut struct_elems = vec![];
+        let mut struct_elems = StructureChunks::default();
 
         // Keeps track of the ID of notes in the IDTree. We currently only write IDs for notes,
         // which is why we use this simple variable, but this should be refactored if we write
@@ -1083,12 +1105,11 @@ impl TagTree {
         )?;
 
         struct_elem.finish();
-        struct_elems.push(chunk);
-
-        // Not strictly necessary, but it's nicer to have them in DFS-order instead
-        // of in reverse.
-        struct_elems = struct_elems.into_iter().rev().collect::<Vec<_>>();
-
+        let blocks = struct_elems;
+        let mut struct_elems = vec![chunk];
+        for lane in blocks.lanes {
+            struct_elems.extend(lane);
+        }
         Ok((root_ref, struct_elems))
     }
 

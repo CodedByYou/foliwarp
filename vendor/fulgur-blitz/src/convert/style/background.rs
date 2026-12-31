@@ -96,7 +96,9 @@ pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
                 _ => None,
             };
 
-            if let Some((content, intrinsic_width, intrinsic_height)) = resolved {
+            if let Some((content, width, height)) = resolved {
+                // Pictures are measured in CSS pixels, layers in points.
+                let [intrinsic_width, intrinsic_height] = [width, height].map(|px: f32| px.as_px().in_pt().to_f32());
                 let size = convert_bg_size(&bg_sizes.0, i);
                 let (px, py) = convert_bg_position(&bg_pos_x.0, &bg_pos_y.0, i);
                 let (rx, ry) = convert_bg_repeat(&bg_repeats.0, i);

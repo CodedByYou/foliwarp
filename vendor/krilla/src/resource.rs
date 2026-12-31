@@ -173,8 +173,26 @@ impl Resource for Font {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct RowForm {
+    pub(crate) index: u8,
+    pub(crate) object: Ref,
+}
+
+pub(crate) fn row_name(index: u8) -> [u8; 3] {
+    [b'R', b'A' + (index >> 4), b'A' + (index & 15)]
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct RowResources {
+    dictionary: Ref,
+    used: Vec<RowForm>,
+    seen: [u64; 4],
+}
+
 #[derive(Debug)]
 pub(crate) struct ResourceDictionaryBuilder {
+    rows: Option<Box<RowResources>>,
     pub(crate) color_spaces: ResourceMapper<ColorSpace>,
     pub(crate) ext_g_states: ResourceMapper<ExtGState>,
     pub(crate) patterns: ResourceMapper<Pattern>,
@@ -186,12 +204,25 @@ pub(crate) struct ResourceDictionaryBuilder {
 impl ResourceDictionaryBuilder {
     pub(crate) fn new() -> Self {
         Self {
+            rows: None,
             color_spaces: ResourceMapper::new(),
             ext_g_states: ResourceMapper::new(),
             patterns: ResourceMapper::new(),
             x_objects: ResourceMapper::new(),
             shadings: ResourceMapper::new(),
             fonts: ResourceMapper::new(),
+        }
+    }
+
+    pub(crate) fn register_row(&mut self, dictionary: Ref, form: RowForm) {
+        let rows = self.rows.get_or_insert_with(|| Box::new(RowResources {
+            dictionary, used: Vec::new(), seen: [0; 4],
+        }));
+        let mask = 1 << (form.index % 64);
+        let word = &mut rows.seen[form.index as usize / 64];
+        if *word & mask == 0 {
+            *word |= mask;
+            rows.used.push(form);
         }
     }
 
@@ -204,6 +235,7 @@ impl ResourceDictionaryBuilder {
 
     pub(crate) fn finish(self) -> ResourceDictionary {
         ResourceDictionary {
+            rows: self.rows,
             color_spaces: self.color_spaces.into_resource_list(),
             ext_g_states: self.ext_g_states.into_resource_list(),
             patterns: self.patterns.into_resource_list(),
@@ -216,6 +248,7 @@ impl ResourceDictionaryBuilder {
 
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
 pub(crate) struct ResourceDictionary {
+    rows: Option<Box<RowResources>>,
     pub(crate) color_spaces: ResourceList<ColorSpace>,
     pub(crate) ext_g_states: ResourceList<ExtGState>,
     pub(crate) patterns: ResourceList<Pattern>,
@@ -227,6 +260,7 @@ pub(crate) struct ResourceDictionary {
 impl Default for ResourceDictionary {
     fn default() -> Self {
         Self {
+            rows: None,
             color_spaces: ResourceList::empty(),
             ext_g_states: ResourceList::empty(),
             patterns: ResourceList::empty(),
@@ -240,11 +274,45 @@ impl Default for ResourceDictionary {
 pub(crate) type ResourceNumber = u32;
 
 impl ResourceDictionary {
+    /// Named objects by kind, in the order of `replay::KINDS`.
+    pub(crate) fn references(&self) -> [Vec<Ref>; 6] {
+        [
+            self.fonts.entries.clone(),
+            self.x_objects.entries.clone(),
+            self.ext_g_states.entries.clone(),
+            self.shadings.entries.clone(),
+            self.patterns.entries.clone(),
+            self.color_spaces.entries.clone(),
+        ]
+    }
+
+    pub(crate) fn has_rows(&self) -> bool {
+        self.rows.is_some()
+    }
+
     pub fn to_pdf_resources<T>(&self, parent: &mut T, version: PdfVersion)
     where
         T: ResourcesExt,
     {
-        let resources = &mut parent.resources();
+        self.write_dictionary(&mut parent.resources(), version);
+    }
+
+    pub(crate) fn row_template(&self) -> Option<(Ref, &[Ref])> {
+        let rows = self.rows.as_ref()?;
+        (self.color_spaces.len() == 0
+            && self.ext_g_states.len() == 0
+            && self.patterns.len() == 0
+            && self.x_objects.len() == 0
+            && self.shadings.len() == 0
+            && self.fonts.len() <= 16)
+            .then_some((rows.dictionary, self.fonts.entries.as_slice()))
+    }
+
+    pub(crate) fn write_dictionary(
+        &self,
+        resources: &mut writers::Resources<'_>,
+        version: PdfVersion,
+    ) {
         if !version.deprecates_proc_sets() {
             resources.proc_sets([
                 ProcSet::Pdf,
@@ -256,7 +324,22 @@ impl ResourceDictionary {
         write_resource_type::<ColorSpace>(resources, &self.color_spaces);
         write_resource_type::<ExtGState>(resources, &self.ext_g_states);
         write_resource_type::<Pattern>(resources, &self.patterns);
-        write_resource_type::<XObject>(resources, &self.x_objects);
+        match &self.rows {
+            None => write_resource_type::<XObject>(resources, &self.x_objects),
+            Some(rows) if self.x_objects.len() == 0 => {
+                resources.pair(pdf_writer::Name(b"XObject"), rows.dictionary);
+            }
+            Some(rows) => {
+                // A page with images needs one combined XObject dictionary.
+                let mut dict = resources.x_objects();
+                for (name, entry) in self.x_objects.get_entries() {
+                    dict.pair(name.to_pdf_name(), entry);
+                }
+                for form in &rows.used {
+                    dict.pair(pdf_writer::Name(&row_name(form.index)), form.object);
+                }
+            }
+        }
         write_resource_type::<Shading>(resources, &self.shadings);
         write_resource_type::<Font>(resources, &self.fonts);
     }
@@ -327,6 +410,10 @@ where
             backward: HashMap::new(),
             phantom: PhantomData,
         }
+    }
+
+    pub(crate) fn references(&self) -> &[Ref] {
+        &self.forward
     }
 
     pub(crate) fn remap(&mut self, ref_: Ref) -> ResourceNumber {

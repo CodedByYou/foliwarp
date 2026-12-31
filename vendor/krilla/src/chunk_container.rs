@@ -1,6 +1,9 @@
 use pdf_writer::{Chunk, Finish, Name, Pdf, Ref, Str, TextStr};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::hash::Hasher;
+use base64::Engine;
+use siphasher::sip128::{Hasher128, SipHasher13};
 use xmp_writer::{RenditionClass, XmpWriter};
 
 use crate::configure::{PdfVersion, ValidationError};
@@ -36,7 +39,7 @@ pub(crate) struct ChunkContainer {
     pub(crate) x_objects: Vec<DChunk>,
     pub(crate) shading_functions: Vec<DChunk>,
     pub(crate) patterns: Vec<DChunk>,
-    pub(crate) pages: Vec<DChunk>,
+    pub(crate) pages: Vec<Option<crate::page::PageChunks>>,
     pub(crate) images: Vec<Deferred<KrillaResult<Chunk>>>,
     pub(crate) embedded_files: Vec<DChunk>,
     pub(crate) embedded_pdfs: Vec<Deferred<KrillaResult<EmbeddedPdfChunk>>>,
@@ -49,9 +52,11 @@ impl ChunkContainer {
         Self::default()
     }
 
-    pub(crate) fn finish(self, sc: &mut SerializeContext) -> KrillaResult<Pdf> {
+    pub(crate) fn finish(mut self, sc: &mut SerializeContext, sink: Option<&mut dyn std::io::Write>) -> KrillaResult<Pdf> {
         let mut remapped_ref = Ref::new(1);
-        let mut remapper = HashMap::new();
+        // Our source IDs are allocated consecutively. A missing slot still
+        // detects a dangling reference, without hashing every link in a tag tree.
+        let mut ids = vec![None; sc.cur_ref.get() as usize];
 
         // Allows us to estimate the capacity we will need for the new PDF.
         let mut chunks_byte_len = 0;
@@ -63,20 +68,39 @@ impl ChunkContainer {
         // easier down the road.
         //
         // It also allows us to estimate the capacity we will need for the new PDF.
-        self.visit(sc, &mut |chunk| {
+        self.visit_chunks(sc, false, &mut |chunk| {
             for object_ref in chunk.refs() {
-                let existing = remapper.insert(object_ref, remapped_ref.bump());
+                let index = object_ref.get() as usize;
+                // Importing an embedded PDF can allocate IDs during this pass.
+                if index >= ids.len() {
+                    ids.resize(index + 1, None);
+                }
+                let existing = ids[index].replace(remapped_ref.bump());
                 debug_assert!(existing.is_none());
             }
             chunks_byte_len += chunk.len();
         })?;
 
+        let remap = |old: Ref| ids[old.get() as usize].expect("dangling object reference");
         // Chunk length is not an exact number because the length might change as we renumber,
         // so we add a bit of a padding by multiplying with 1.1. The 200 is additional padding
         // for the document catalog. This hopefully allows us to avoid re-alloactions in the general
         // case, and thus give us better performance.
+        // Pack only fully resolved, binary print jobs. Small files benefit too,
+        // especially when they include multiple font descriptors.
+        let settings = sc.serialize_settings();
+        let pack = cfg!(feature = "chrome-print")
+            && settings.pdf_version() >= PdfVersion::Pdf15
+            && settings.compress_content_streams && !settings.ascii_compatible
+            && matches!(settings.validator(), crate::configure::Validator::None);
         let capacity = (chunks_byte_len as f32 * 1.1 + 200.0) as usize;
-        let mut pdf = Pdf::with_capacity(capacity);
+        const BATCH: usize = 64 * 1024;
+        // The streaming workspace needs room for the next object across a
+        // batch boundary. When the whole estimate fits, write it once and
+        // hash it directly without a sizing pass or a larger workspace.
+        const WORKSPACE: usize = 2 * BATCH;
+        let mut sink = sink.filter(|_| capacity > WORKSPACE);
+        let mut pdf = Pdf::with_capacity(if sink.is_some() { WORKSPACE } else { capacity });
         sc.serialize_settings().pdf_version().set_version(&mut pdf);
 
         if sc.serialize_settings().ascii_compatible
@@ -85,10 +109,53 @@ impl ChunkContainer {
             pdf.set_binary_marker(b"AAAA")
         }
 
-        // Write the chunks in all the fields.
-        self.visit(sc, &mut |chunk| {
-            chunk.renumber_into(&mut pdf, |old| remapper[&old]);
+        // Stable IDs hash the length *before* the bytes. Renumbering may
+        // change digit counts. Count the remapped prefix and serialize only
+        // the optional Info dictionary into scratch storage.
+        let mut hash = SipHasher13::new();
+        if pack {
+            // The packed byte length depends on compression. Hash exactly
+            // the bytes emitted in either mode, without compressing twice.
+            // Even tiny cross-reference streams can use the existing worker
+            // compressor instead of allocating a second DEFLATE workspace.
+            pdf.enable_object_streams(remapped_ref, |data| crate::stream::deflate_member(data, 0));
+        } else if sink.is_some() {
+            let mut len = pdf.len();
+            self.visit_chunks(sc, false, &mut |chunk| {
+                len += chunk.renumbered_len(remap);
+            })?;
+            if let Some(metadata) = &self.metadata {
+                let mut next = remapped_ref;
+                let mut measure = Pdf::with_capacity(512);
+                let header = measure.len();
+                metadata.serialize_document_info(&mut next, &mut measure, sc.serialize_settings().configuration);
+                len += measure.len() - header;
+            }
+            hash.write_u64(len as u64);
+        }
+
+        let mut failure = None;
+        self.visit_chunks(sc, true, &mut |chunk| {
+            if failure.is_some() { return; }
+            if pack {
+                pdf.append_packed(chunk, &mut remapped_ref, remap);
+            } else {
+                chunk.renumber_into(&mut pdf, remap);
+            }
+            if let Some(writer) = sink.as_deref_mut() {
+                if pdf.len() >= BATCH {
+                    hash.write(pdf.as_bytes());
+                    failure = pdf.drain_to(writer).err();
+                }
+            }
         })?;
+        if let Some(e) = failure {
+            return Err(crate::error::KrillaError::Output(e.kind(), e.to_string()));
+        }
+
+        if pack {
+            pdf.flush_object_stream(&mut remapped_ref);
+        }
 
         let missing_title = self.metadata.as_ref().is_none_or(|m| m.title.is_none());
 
@@ -105,7 +172,12 @@ impl ChunkContainer {
             );
         }
 
-        let instance_id = stable_hash_base64(pdf.as_bytes());
+        let instance_id = if pack || sink.is_some() {
+            hash.write(pdf.as_bytes());
+            base64::engine::general_purpose::STANDARD.encode(hash.finish128().as_u128().to_be_bytes())
+        } else {
+            stable_hash_base64(pdf.as_bytes())
+        };
 
         let document_id = if let Some(metadata) = &self.metadata {
             if let Some(document_id) = &metadata.document_id {
@@ -170,7 +242,7 @@ impl ChunkContainer {
             let mut catalog = pdf.catalog(catalog_ref);
 
             if let Some(pt) = &self.page_tree {
-                catalog.pages(remapper[&pt.0]);
+                catalog.pages(remap(pt.0));
             }
 
             if let Some(meta_ref) = meta_ref {
@@ -178,11 +250,11 @@ impl ChunkContainer {
             }
 
             if let Some(pl) = &self.page_label_tree {
-                catalog.pair(Name(b"PageLabels"), remapper[&pl.0]);
+                catalog.pair(Name(b"PageLabels"), remap(pl.0));
             }
 
             if let Some(oi) = &self.destination_profiles {
-                catalog.pair(Name(b"OutputIntents"), remapper[&oi.0]);
+                catalog.pair(Name(b"OutputIntents"), remap(oi.0));
             }
 
             if let Some(lang) = self.metadata.as_ref().and_then(|m| m.language.as_ref()) {
@@ -192,7 +264,7 @@ impl ChunkContainer {
             }
 
             if let Some(st) = &self.struct_tree_root {
-                catalog.pair(Name(b"StructTreeRoot"), remapper[&st.0]);
+                catalog.pair(Name(b"StructTreeRoot"), remap(st.0));
                 let mut mark_info = catalog.mark_info();
                 mark_info.marked(true);
                 if sc.serialize_settings().pdf_version() >= PdfVersion::Pdf16
@@ -233,7 +305,7 @@ impl ChunkContainer {
             }
 
             if let Some(ol) = &self.outline {
-                catalog.outlines(remapper[&ol.0]);
+                catalog.outlines(remap(ol.0));
             }
 
             let write_embedded_files = sc
@@ -262,7 +334,7 @@ impl ChunkContainer {
                     sorted.sort_by(|a, b| a.0.name.as_bytes().cmp(b.0.name.as_bytes()));
 
                     for (name, dest_ref) in sorted {
-                        dest_name_entries.insert(Str(name.name.as_bytes()), remapper[&dest_ref]);
+                        dest_name_entries.insert(Str(name.name.as_bytes()), remap(dest_ref));
                     }
 
                     dest_name_entries.finish();
@@ -274,7 +346,7 @@ impl ChunkContainer {
                     let mut embedded_name_entries = embedded_files_name_tree.names();
 
                     for (name, _ref) in &embedded_files {
-                        embedded_name_entries.insert(Str(name.as_bytes()), remapper[_ref]);
+                        embedded_name_entries.insert(Str(name.as_bytes()), remap(*_ref));
                     }
                 }
             }
@@ -287,7 +359,7 @@ impl ChunkContainer {
             {
                 let mut associated_files = catalog.insert(Name(b"AF")).array().typed();
                 for _ref in embedded_files.values() {
-                    associated_files.item(remapper[_ref]).finish();
+                    associated_files.item(remap(*_ref)).finish();
                 }
             }
 
@@ -335,8 +407,13 @@ impl Visit for EmbeddedPdfChunk {
     }
 }
 
-impl Visit for ChunkContainer {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+impl ChunkContainer {
+    fn visit_chunks(
+        &mut self,
+        sc: &mut SerializeContext,
+        consume_pages: bool,
+        f: &mut impl FnMut(&Chunk),
+    ) -> KrillaResult<()> {
         self.page_tree.visit(sc, f)?;
         self.outline.visit(sc, f)?;
         self.page_label_tree.visit(sc, f)?;
@@ -354,7 +431,15 @@ impl Visit for ChunkContainer {
         self.x_objects.visit(sc, f)?;
         self.shading_functions.visit(sc, f)?;
         self.patterns.visit(sc, f)?;
-        self.pages.visit(sc, f)?;
+        for slot in &mut self.pages {
+            let page = slot.as_ref().expect("page dictionaries resolved before remapping");
+            f(&page.dictionary);
+            if let Some(stream) = &page.stream { f(stream.wait()); }
+            if consume_pages {
+                // Release each input after writing it. Keep the count for XMP.
+                *slot = None;
+            }
+        }
         self.images.visit(sc, f)?;
         self.embedded_files.visit(sc, f)?;
         self.embedded_pdfs.visit(sc, f)?;

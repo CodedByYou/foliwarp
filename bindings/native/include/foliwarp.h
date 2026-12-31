@@ -23,6 +23,20 @@ uint32_t fw_abi_version(void);
 int32_t fw_create(const uint8_t *paths, size_t len, fw_renderer **handle, fw_buffer *out);
 int32_t fw_render(const fw_renderer *handle, const uint8_t *html, size_t len, fw_buffer *out);
 int32_t fw_render_paged_js(const fw_renderer *handle, const uint8_t *html, size_t len, fw_buffer *out);
+/* Consume the complete borrowed slice before returning 0. A nonzero return
+ * stops output. Never throw across this boundary. The callback runs on the
+ * calling thread. Discard incomplete output on failure. Free out as usual. */
+typedef int32_t (*fw_write_fn)(void *context, const uint8_t *data, size_t len);
+int32_t fw_render_to(const fw_renderer *handle, const uint8_t *html, size_t len,
+                     int32_t paged_js, fw_write_fn write, void *context, fw_buffer *out);
+/* Draw pages with Skia at dpi pixels to the inch. 96 gives CSS pixels.
+ * fw_render_images calls write once for each page, in order, with one whole
+ * PNG file. fw_render_image returns one PNG file with all pages, each below
+ * the one before. A page may have up to 2^28 pixels. */
+int32_t fw_render_images(const fw_renderer *handle, const uint8_t *html, size_t len, int32_t paged_js,
+                         float dpi, fw_write_fn write, void *context, fw_buffer *out);
+int32_t fw_render_image(const fw_renderer *handle, const uint8_t *html, size_t len, int32_t paged_js,
+                        float dpi, fw_buffer *out);
 void fw_buffer_free(fw_buffer buffer);
 /* Call exactly once after all renders complete. */
 void fw_destroy(fw_renderer *handle);

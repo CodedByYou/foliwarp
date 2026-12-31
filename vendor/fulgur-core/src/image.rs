@@ -8,6 +8,7 @@ pub enum ImageFormat {
     Png,
     Jpeg,
     Gif,
+    WebP,
 }
 
 impl ImageFormat {
@@ -17,6 +18,7 @@ impl ImageFormat {
         match self {
             ImageFormat::Png => krilla::image::Image::from_png(data, true).map_err(|_| ()),
             ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, true).map_err(|_| ()),
+            ImageFormat::WebP => krilla::image::Image::from_webp(data, false).map_err(|_| ()),
             ImageFormat::Gif => krilla::image::Image::from_gif(data, true).map_err(|_| ()),
         }
     }
@@ -25,7 +27,7 @@ impl ImageFormat {
 /// Classification of an asset's bytes for rendering path selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetKind {
-    /// Raster image (PNG/JPEG/GIF) → renders via `ImageRender`.
+    /// Raster image (PNG/JPEG/GIF/WebP) → renders via `ImageRender`.
     Raster(ImageFormat),
     /// SVG vector image → renders via `SvgRender`.
     Svg,
@@ -108,6 +110,10 @@ impl ImageRender {
                 let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
                 Some((w, h))
             }
+            ImageFormat::WebP => {
+                let decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data)).ok()?;
+                Some(decoder.dimensions())
+            }
             ImageFormat::Gif => {
                 // GIF header: bytes 6..8 = width (LE u16), 8..10 = height (LE u16)
                 if data.len() < 10 {
@@ -159,6 +165,8 @@ impl ImageRender {
             Some(ImageFormat::Png)
         } else if data.starts_with(b"\xFF\xD8\xFF") {
             Some(ImageFormat::Jpeg)
+        } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+            Some(ImageFormat::WebP)
         } else if data.starts_with(b"GIF") {
             Some(ImageFormat::Gif)
         } else {

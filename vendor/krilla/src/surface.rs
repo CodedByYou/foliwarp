@@ -6,6 +6,7 @@
 
 use std::num::NonZeroU64;
 
+pub use crate::content::PositionedText;
 use crate::color::rgb;
 use crate::content::ContentBuilder;
 use crate::geom::Path;
@@ -94,9 +95,54 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Paint an opaque, untagged left-to-right run under a simple
+    /// page translation. A miss leaves the ordinary writer in charge.
+    pub fn try_table_text(
+        &mut self,
+        start: Point,
+        font: &Font,
+        size: f32,
+        glyphs: &[impl Glyph],
+        text: &str,
+        color: rgb::Color,
+    ) -> bool {
+        self.stroke.is_none()
+            && self
+                .bd
+                .get_mut()
+                .try_table_text(self.sc, start, font, size, glyphs, text, color, None)
+    }
+
+    /// Replay a positioned cell at a fresh origin with its current source
+    /// text. Unsupported page transforms use the ordinary glyph renderer.
+    pub fn draw_positioned_text(
+        &mut self,
+        start: Point,
+        cell: &PositionedText,
+        text: &str,
+        color: rgb::Color,
+    ) {
+        if self.stroke.is_none() && self.bd.get_mut().try_table_text(
+            self.sc, start, &cell.font, cell.size, cell.glyphs(), text, color, cell.layout.as_ref(),
+        ) {
+            return;
+        }
+        self.set_fill(Some(crate::paint::Fill { paint: color.into(), ..Default::default() }));
+        self.draw_glyphs(start, cell.glyphs(), cell.font.clone(), text, cell.size, false);
+    }
+
     /// Return a `StreamBuilder` to allow drawing on a sub-context.
     pub fn stream_builder(&mut self) -> StreamBuilder<'_> {
         StreamBuilder::new(self.sc)
+    }
+
+    /// Return a `StreamBuilder` for the cell of a pattern at `place`.
+    ///
+    /// PDFium keeps every gradient where it first drew it, so cells at
+    /// different places must not share the gradients inside them.
+    pub fn cell_builder(&mut self, place: Transform) -> StreamBuilder<'_> {
+        let place = self.bd.get().cur_transform_with_root_transform().pre_concat(place);
+        StreamBuilder::new(self.sc).in_cell(place)
     }
 
     /// Set the fill that should be used for the next drawing operation.
@@ -123,6 +169,35 @@ impl<'a> Surface<'a> {
     /// Get the currently active stroke.
     pub fn get_stroke(&mut self) -> Option<&Stroke> {
         self.stroke.as_ref()
+    }
+
+    /// Fill a rectangle with a solid device color, without changing the active paint.
+    pub fn fill_opaque_rect(&mut self, rect: crate::geom::Rect, color: rgb::Color) {
+        if self.bd.get_mut().try_opaque_rect(rect, &color, self.sc) {
+            return;
+        }
+        let old_stroke = self.stroke.take();
+        let old_fill = self.fill.replace(Fill { paint: color.into(), ..Default::default() });
+        self.draw_rect(rect);
+        self.stroke = old_stroke;
+        self.fill = old_fill;
+    }
+
+    /// Draw a rectangle with the current paint. Equivalent to pushing
+    /// the rectangle into a fresh path and calling `draw_path`.
+    pub fn draw_rect(&mut self, rect: crate::geom::Rect) {
+        if self.stroke.is_none() {
+            if let Some(fill) = &self.fill {
+                if self.bd.get_mut().try_device_rect(rect, fill, self.sc) {
+                    return;
+                }
+            }
+        }
+        let mut path = crate::geom::PathBuilder::new();
+        path.push_rect(rect);
+        if let Some(path) = path.finish() {
+            self.draw_path(&path);
+        }
     }
 
     /// Draw a path using the currently active fill and/or stroke.
@@ -381,6 +456,45 @@ impl<'a> Surface<'a> {
         self.sc.reset_location();
     }
 
+    /// Retain the pre-point rotation for Skia's device-space text matrix.
+    pub fn push_svg_glyph(&mut self, transform: &Transform) {
+        if self.bd.get().print_svg && (transform.kx() != 0. || transform.ky() != 0.) {
+            let parent = self.cur_transform();
+            if parent.kx() == 0. && parent.ky() == 0. {
+                let x = parent.sx() / 0.75 * 3.125;
+                let y = parent.sy() / 0.75 * 3.125;
+                self.bd.get_mut().svg_glyph_basis = Some([
+                    x * transform.sx(), y * transform.ky(), x * transform.kx(), y * transform.sy(),
+                ]);
+            }
+        }
+        self.push_transform(transform);
+    }
+
+    /// End a single SVG glyph's transform.
+    pub fn pop_svg_glyph(&mut self) {
+        self.pop();
+        self.bd.get_mut().svg_glyph_basis = None;
+    }
+
+    /// End the viewport started by push_svg_origin.
+    pub fn pop_svg_origin(&mut self) {
+        self.pop();
+        self.bd.get_mut().print_svg = false;
+    }
+
+    /// Start a vector viewport after resolving the native print transform.
+    pub fn push_svg_origin(&mut self, x: f32, y: f32) {
+        let tx = self.bd.get_mut().cur_transform();
+        let k = (3.125_f64 * 0.23999999 / 0.75) as f32;
+        if cfg!(feature = "chrome-print") && tx == Transform::from_scale(k, k) {
+            self.bd.get_mut().print_svg = true;
+            self.push_transform(&Transform::from_row(1./k, 0., 0., 1./k, x/k, y/k));
+        } else {
+            self.push_transform(&Transform::from_translate(x, y));
+        }
+    }
+
     /// Preserve the product of the two serialized device scales for this page.
     pub fn set_print_scale(&mut self, paint: f32, exact: f64) {
         self.bd.get_mut().print_scale = Some((paint, format!("{exact:.15}")));
@@ -401,9 +515,29 @@ impl<'a> Surface<'a> {
         self.bd.get_mut().print_inline_origin = x;
     }
 
+    /// Record a safe split between independently painted page margin boxes.
+    pub fn mark_margin_boundary(&mut self) {
+        if self.sc.row_forms.is_some() {
+            self.bd.get_mut().mark_margin_boundary();
+        }
+    }
+
+    /// Keep streamed print rectangles in the same coordinate space as text.
+    pub fn preserve_row_origin(&mut self) {
+        if let Some(rows) = self.sc.row_forms.as_mut() {
+            rows.stitched = true;
+        }
+    }
+
+    /// Scope solid root paths to the sheet origin independently of text.
+    pub fn set_frame_origin(&mut self, origin: Option<(f32, f32)>) {
+        self.bd.get_mut().frame_origin = origin;
+    }
+
     /// Preserve the print area's stitched origin for untransformed body text.
     pub fn set_page_text_origin(&mut self, origin:Option<(f32,f32)>) {
-        self.bd.get_mut().page_text_origin = origin;
+        let rows = self.sc.row_forms.as_deref();
+        self.bd.get_mut().set_print_origin(origin, rows.is_some(), rows.is_some_and(|r| r.stitched));
     }
 
     /// Set the unsnapped bounds of the print viewport in CSS pixels.
@@ -438,10 +572,36 @@ impl<'a> Surface<'a> {
         self.bd.get().local_paint_basis().map(|b| b.0)
     }
 
+    /// Does the active print transform include the physical content clip?
+    pub fn has_page_clip(&self) -> bool {
+        self.bd.get().clip_rows
+    }
+
+    /// Fill a local CSS rectangle through two device-space border clips.
+    pub fn draw_clipped_edge(
+        &mut self,
+        outer: &Path,
+        side: &Path,
+        rect: [f32; 4],
+        color: crate::color::rgb::Color,
+    ) -> bool {
+        self.bd.get_mut().draw_clipped_edge(&outer.0, &side.0, rect, color, self.sc)
+    }
+
     /// Emit a solid fill whose path was constructed at local_fill_origin.
     pub fn draw_local_fill(&mut self, path: &Path) {
         if let Some(fill) = &self.fill {
             self.bd.get_mut().draw_local_fill(&path.0, fill, self.sc);
+        }
+    }
+
+    /// Fill a list bullet in the units of local_fill_origin. `outline` builds
+    /// it around the given center.
+    pub fn draw_local_disc(
+        &mut self, center: (f32, f32), radius: f32, outline: impl Fn((f32, f32)) -> Option<Path>,
+    ) {
+        if let Some(fill) = &self.fill {
+            self.bd.get_mut().draw_local_disc(center, radius, fill, outline, self.sc);
         }
     }
 
@@ -594,6 +754,14 @@ impl<'a> Surface<'a> {
         self.bd.get_mut().draw_image(image, size, self.sc);
     }
 
+    #[cfg(feature = "raster-images")]
+    /// Paint the visible rows of a gradient. The caller clips to the band.
+    pub fn draw_gradient_band(&mut self, band: crate::graphics::image::GradientBand, size: Size) {
+        self.bd
+            .get_mut()
+            .draw_image_ref(band.size(), size, self.sc, |sc| sc.register_band(band));
+    }
+
     /// Draw a new graphic.
     ///
     /// Drawing the same graphic multiple times is very cheap in terms of
@@ -616,6 +784,32 @@ impl<'a> Surface<'a> {
 
     pub(crate) fn draw_opacified_stream(&mut self, opacity: NormalizedF32, stream: Stream) {
         self.bd.get_mut().draw_opacified(self.sc, opacity, stream)
+    }
+
+    /// Fill a rectangular CSS background in the page's original print units.
+    pub fn draw_gradient_rect(&mut self, path: &Path) {
+        if let Some(fill) = &self.fill {
+            if self.stroke.is_none() && self.bd.get_mut().draw_gradient_rect(&path.0, fill, self.sc)
+            {
+                return;
+            }
+        }
+        self.draw_path(path);
+    }
+
+    /// Bounds of the print content area for Skia shader fallback, in points.
+    pub fn set_shader_bounds(&mut self, bounds: [f32; 4]) {
+        self.bd.get_mut().shader_bounds = Some(bounds);
+    }
+
+    /// The page content area before local transforms.
+    pub fn shader_bounds(&self) -> Option<[f32; 4]> {
+        self.bd.get().shader_bounds
+    }
+
+    /// Local coordinates to PDF user space, including the page's vertical flip.
+    pub fn pdf_transform(&self) -> Transform {
+        self.bd.get().cur_transform_with_root_transform()
     }
 
     /// Return the current transformation matrix of the surface.

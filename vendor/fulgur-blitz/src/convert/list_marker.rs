@@ -73,6 +73,7 @@ pub(super) fn resolve_list_marker(
             let (width, height) = size_raster_marker(data, format, line_height)?;
             let entry = crate::drawables::ImageEntry {
                 contain: false,
+                cover: false,
                 object_position: [0.5; 2],
                 origin_x: 0.0,
                 fit_delta: [0.0; 4],
@@ -287,7 +288,7 @@ pub(super) fn find_marker_font(
     marker: &Marker,
     assets: Option<&AssetBundle>,
     drawables: &crate::drawables::Drawables,
-) -> Option<(Arc<Vec<u8>>, u32)> {
+) -> Option<(Arc<crate::paragraph::FontProgram>, u32)> {
     let marker_text = marker_to_string(marker);
     let check_chars: Vec<char> = marker_text.chars().filter(|c| !c.is_whitespace()).collect();
 
@@ -299,7 +300,7 @@ pub(super) fn find_marker_font(
                 if let Ok(font_ref) = skrifa::FontRef::from_index(font_arc, idx) {
                     let charmap = font_ref.charmap();
                     if check_chars.iter().all(|&c| charmap.map(c).is_some()) {
-                        return Some((Arc::clone(font_arc), idx));
+                        return Some((font_arc.clone(), idx));
                     }
                 } else {
                     break; // No more sub-fonts
@@ -346,7 +347,7 @@ pub(super) fn find_marker_font(
 /// (see `extract_marker_lines`).
 pub(super) fn shape_marker_with_skrifa(
     marker: &Marker,
-    font_data: &Arc<Vec<u8>>,
+    font_data: &Arc<crate::paragraph::FontProgram>,
     font_index: u32,
     font_size: crate::units::Pt,
     color: [u8; 4],

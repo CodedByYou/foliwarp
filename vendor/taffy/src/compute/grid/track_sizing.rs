@@ -4,11 +4,10 @@ use super::types::{GridItem, GridTrack, TrackCounts};
 use crate::geometry::{AbstractAxis, Line, Size};
 use crate::style::{AlignContent, AlignSelf, AvailableSpace};
 use crate::style_helpers::TaffyMinContent;
-use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
+use crate::tree::{ItemBaseline, LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
 use crate::util::sys::{f32_max, f32_min, Vec};
 use crate::util::{MaybeMath, ResolveOrZero};
 use crate::CompactLength;
-use core::cmp::Ordering;
 
 /// Takes an axis, and a list of grid items sorted firstly by whether they cross a flex track
 /// in the specified axis (items that don't cross a flex track first) and then by the number
@@ -19,7 +18,7 @@ struct ItemBatcher {
     /// The starting index of the current batch
     index_offset: usize,
     /// The span of the items in the current batch
-    current_span: u16,
+    current_span: u32,
     /// Whether the current batch of items cross a flexible track
     current_is_flex: bool,
 }
@@ -159,29 +158,6 @@ where
     }
 }
 
-/// To make track sizing efficient we want to order tracks
-/// Here a placement is either a Line<i16> representing a row-start/row-end or a column-start/column-end
-#[inline(always)]
-pub(super) fn cmp_by_cross_flex_then_span_then_start(
-    axis: AbstractAxis,
-) -> impl FnMut(&GridItem, &GridItem) -> Ordering {
-    move |item_a: &GridItem, item_b: &GridItem| -> Ordering {
-        match (item_a.crosses_flexible_track(axis), item_b.crosses_flexible_track(axis)) {
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            _ => {
-                let placement_a = item_a.placement(axis);
-                let placement_b = item_b.placement(axis);
-                match placement_a.span().cmp(&placement_b.span()) {
-                    Ordering::Less => Ordering::Less,
-                    Ordering::Greater => Ordering::Greater,
-                    Ordering::Equal => placement_a.start.cmp(&placement_b.start),
-                }
-            }
-        }
-    }
-}
-
 /// When applying the track sizing algorithm and estimating the size in the other axis for content sizing items
 /// we should take into account align-content/justify-content if both the grid container and all items in the
 /// other axis have definite sizes. This function computes such a per-gutter additional size adjustment.
@@ -243,12 +219,17 @@ pub(super) fn compute_alignment_gutter_adjustment(
     0.0
 }
 
-/// Convert origin-zero coordinates track placement in grid track vector indexes
+/// Normalize once, after the last expansion of the implicit grid.
 #[inline(always)]
-pub(super) fn resolve_item_track_indexes(items: &mut [GridItem], column_counts: TrackCounts, row_counts: TrackCounts) {
+pub(super) fn rebase_items(items: &mut [GridItem], column_counts: TrackCounts, row_counts: TrackCounts) {
+    if column_counts.negative_implicit == 0 && row_counts.negative_implicit == 0 {
+        return;
+    }
+    let x = column_counts.implicit_start_line();
+    let y = row_counts.implicit_start_line();
     for item in items {
-        item.column_indexes = item.column.map(|line| line.into_track_vec_index(column_counts) as u16);
-        item.row_indexes = item.row.map(|line| line.into_track_vec_index(row_counts) as u16);
+        item.column = item.column.map(|line| line - x);
+        item.row = item.row.map(|line| line - y);
     }
 }
 
@@ -324,16 +305,26 @@ pub(super) fn track_sizing_algorithm<Tree: crate::tree::LayoutGridContainer>(
     }
 
     // 11.5 Resolve Intrinsic Track Sizes
-    resolve_intrinsic_track_sizes(
-        tree,
-        axis,
-        axis_tracks,
-        other_axis_tracks,
-        items,
-        available_grid_space.get(axis),
-        inner_node_size,
-        get_track_size_estimate,
-    );
+    if let Some(widths) = tree
+        .regular_table_columns()
+        .filter(|w| !w.is_empty() && items.is_empty() && axis == AbstractAxis::Inline)
+    {
+        for (t, &(min, max)) in axis_tracks.iter_mut().skip(1).step_by(2).zip(widths) {
+            t.base_size = min;
+            t.growth_limit = max.max(min);
+        }
+    } else {
+        resolve_intrinsic_track_sizes(
+            tree,
+            axis,
+            axis_tracks,
+            other_axis_tracks,
+            items,
+            available_grid_space.get(axis),
+            inner_node_size,
+            get_track_size_estimate,
+        );
+    }
 
     // 11.6. Maximise Tracks
     // Distributes free space (if any) to tracks with FINITE growth limits, up to their limits.
@@ -366,6 +357,27 @@ pub(super) fn track_sizing_algorithm<Tree: crate::tree::LayoutGridContainer>(
                 t.base_size += share;
                 rest -= share;
                 if rest <= 0.0 { break; }
+            }
+        } else if max.is_finite() && max > 0.0 && width > max {
+            // Every column fits its preferred width. Share the surplus in
+            // proportion to those widths, as in the automatic table solver.
+            // An equal stretch would over-allocate narrow columns.
+            let extra = (width - max) as f64 * 64.0;
+            let mut rest = width;
+            for t in axis_tracks.iter_mut() {
+                let share = (extra * t.growth_limit as f64 / max as f64).floor() / 64.0;
+                t.base_size = t.growth_limit + share as f32;
+                t.growth_limit = t.base_size;
+                rest -= t.base_size;
+            }
+            // Rounding residue belongs to the last logical column.
+            // Collapsed gutters are zero-width entries in the same list.
+            let rtl = tree.table_rtl();
+            let mut columns = axis_tracks.iter_mut().filter(|t| t.growth_limit > 0.0);
+            let last = if rtl { columns.next() } else { columns.last() };
+            if let Some(t) = last {
+                t.base_size += rest.max(0.0);
+                t.growth_limit = t.base_size;
             }
         }
     }
@@ -539,17 +551,24 @@ fn resolve_item_baselines(
 
         // Compute the baselines of all items in the row
         for item in row_items.iter_mut() {
-            let measured_size_and_baselines = tree.perform_child_layout(
-                item.node,
-                Size::NONE,
-                inner_node_size,
-                Size::MIN_CONTENT,
-                SizingMode::InherentSize,
-                Line::FALSE,
-            );
-
-            let baseline = measured_size_and_baselines.first_baselines.y;
-            let height = measured_size_and_baselines.size.height;
+            let ItemBaseline { baseline, height, .. } =
+                tree.item_baseline(item.node, inner_node_size).unwrap_or_else(|| {
+                    let output = tree.perform_child_layout(
+                        item.node,
+                        Size::NONE,
+                        inner_node_size,
+                        Size::MIN_CONTENT,
+                        SizingMode::InherentSize,
+                        Line::FALSE,
+                    );
+                    let stored = ItemBaseline {
+                        parent_size: Some(inner_node_size),
+                        baseline: output.first_baselines.y,
+                        height: output.size.height,
+                    };
+                    tree.store_item_baseline(item.node, stored);
+                    stored
+                });
 
             item.baseline = Some(
                 baseline.unwrap_or(height)
@@ -589,7 +608,10 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     // The track sizing algorithm requires us to iterate through the items in ascending order of the number of
     // tracks they span (first items that span 1 track, then items that span 2 tracks, etc).
     // To avoid having to do multiple iterations of the items, we pre-sort them into this order.
-    items.sort_by(cmp_by_cross_flex_then_span_then_start(axis));
+    super::sort_for_layout(items, |item| {
+        let placement = item.placement(axis);
+        (item.crosses_flexible_track(axis), placement.span(), placement.start)
+    });
 
     // Step 2, Step 3 and Step 4
     // 2 & 3. Iterate over items that don't cross a flex track. Items should have already been sorted in ascending order
@@ -615,7 +637,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
         if !is_flex && batch_span == 1 {
             for item in batch.iter_mut() {
                 let track_index = item.placement_indexes(axis).start + 1;
-                let track = &axis_tracks[track_index as usize];
+                let track = &axis_tracks[track_index];
 
                 // Handle base sizes
                 let new_base_size = match track.min_track_sizing_function.0.tag() {
@@ -673,7 +695,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                     }
                     _ => unreachable!(),
                 };
-                let track = &mut axis_tracks[track_index as usize];
+                let track = &mut axis_tracks[track_index];
                 track.base_size = new_base_size;
 
                 // Handle growth limits

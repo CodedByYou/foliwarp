@@ -103,7 +103,6 @@ impl ClusterInfo {
         self.source_char.is_whitespace()
     }
 
-    #[cfg(test)]
     pub(crate) fn source_char(&self) -> char {
         self.source_char
     }
@@ -145,6 +144,7 @@ pub(crate) struct RunData {
     pub(crate) word_spacing: f32,
     /// Additional letter spacing.
     pub(crate) letter_spacing: f32,
+    cursive: bool,
     /// Total advance of the run.
     pub(crate) advance: f32,
 }
@@ -213,6 +213,14 @@ impl LineItemData {
             LayoutItemKind::TextRun => {
                 let mut line_height = 0_f32;
                 let run = &layout.runs[self.index];
+                // All clusters of a single-style paragraph have the same
+                // line height within this run. Avoid rescanning the run for
+                // every wrapped line.
+                if let [style] = layout.styles.as_slice() {
+                    if !run.cluster_range.is_empty() {
+                        return style.line_height.resolve(run).max(0.);
+                    }
+                }
                 let glyph_start = run.glyph_start;
                 for cluster in &layout.clusters[run.cluster_range.clone()] {
                     if cluster.glyph_len != 0xFF && cluster.has_divergent_styles() {
@@ -275,6 +283,7 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) styles: Vec<Style<B>>,
     pub(crate) rtl_edges: Vec<(usize, usize, f32, f32)>,
     pub(crate) inline_boxes: Vec<InlineBox>,
+    pub(crate) shifted_spans: bool,
     pub(crate) baseline_strut: Option<(f32, f32)>,
     pub(crate) inline_box_baselines: Vec<Option<f32>>,
 
@@ -313,6 +322,7 @@ impl<B: Brush> Default for LayoutData<B> {
             styles: Vec::new(),
             rtl_edges: Vec::new(),
             inline_boxes: Vec::new(),
+            shifted_spans: false,
             baseline_strut: None,
             inline_box_baselines: Vec::new(),
             runs: Vec::new(),
@@ -344,6 +354,7 @@ impl<B: Brush> LayoutData<B> {
         self.rtl_edges.clear();
         self.inline_boxes.clear();
         self.terminal_placeholder = false;
+        self.shifted_spans = false;
         self.baseline_strut = None;
         self.inline_box_baselines.clear();
         self.runs.clear();
@@ -369,19 +380,21 @@ impl<B: Brush> LayoutData<B> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_run(
         &mut self,
+        cache: &mut StaticMetrics,
         font: FontData,
         font_size: f32,
         synthesis: fontique::Synthesis,
         mac_web_ascent: bool,
-        glyph_buffer: &harfrust::GlyphBuffer,
+        shaped: Shaped<'_>,
         bidi_level: u8,
         word_spacing: f32,
         letter_spacing: f32,
+        cursive: bool,
         source_text: &str,
         char_infos: &[(swash::text::cluster::CharInfo, u16)], // From text analysis
         text_range: Range<usize>,                             // The text range this run covers
         coords: &[harfrust::NormalizedCoord],
-    ) {
+    ) -> bool {
         let coords_start = self.coords.len();
         self.coords.extend(coords.iter().map(|c| c.to_bits()));
         let coords_end = self.coords.len();
@@ -396,45 +409,55 @@ impl<B: Brush> LayoutData<B> {
                 index
             });
 
-        let (metrics, fractional, advances) = {
-            use skrifa::raw::TableProvider;
-            let font = &self.fonts[font_index];
-            let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+        // Same scope and face identity as the shaper cache. The cache
+        // stores only values, never references to the font or glyph data.
+        use skrifa::raw::TableProvider;
+        let font = &self.fonts[font_index];
+        let face = || skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+        let measure = || {
+            let font_ref = face();
             let metrics = skrifa::metrics::Metrics::new(&font_ref, skrifa::prelude::Size::new(font_size), coords);
-            let fractional = font_ref.table_data(skrifa::Tag::new(b"Fadv")).map(|t| t.as_bytes());
+            let fractional = font_ref.table_data(skrifa::Tag::new(b"Fadv")).is_some();
             let variable_print = font_ref.table_data(skrifa::Tag::new(b"Fsrc"))
                 .is_some_and(|t| t.as_bytes().get(..2).is_some_and(|id| id != [0,0]));
-            (metrics, fractional, if variable_print { font_ref.hmtx().ok() } else { None })
-        };
-        let units_per_em = metrics.units_per_em as f32;
+            let units_per_em = metrics.units_per_em as f32;
 
-        let metrics = {
-            let (underline_offset, underline_size) = if let Some(underline) = metrics.underline {
-                (underline.offset, underline.thickness)
-            } else {
-                // Default values from Harfbuzz: https://github.com/harfbuzz/harfbuzz/blob/00492ec7df0038f41f78d43d477c183e4e4c506e/src/hb-ot-metrics.cc#L334
-                let default = units_per_em / 18.0;
-                (default, default)
-            };
-            let (strikethrough_offset, strikethrough_size) =
-                if let Some(strikeout) = metrics.strikeout {
-                    (strikeout.offset, strikeout.thickness)
+            let metrics = {
+                let (underline_offset, underline_size) = if let Some(underline) = metrics.underline {
+                    (underline.offset, underline.thickness)
                 } else {
-                    // Default values from HarfBuzz: https://github.com/harfbuzz/harfbuzz/blob/00492ec7df0038f41f78d43d477c183e4e4c506e/src/hb-ot-metrics.cc#L334-L347
-                    (metrics.ascent / 2.0, units_per_em / 18.0)
+                    // Default values from Harfbuzz: https://github.com/harfbuzz/harfbuzz/blob/00492ec7df0038f41f78d43d477c183e4e4c506e/src/hb-ot-metrics.cc#L334
+                    let default = units_per_em / 18.0;
+                    (default, default)
                 };
+                let (strikethrough_offset, strikethrough_size) =
+                    if let Some(strikeout) = metrics.strikeout {
+                        (strikeout.offset, strikeout.thickness)
+                    } else {
+                        // Default values from HarfBuzz: https://github.com/harfbuzz/harfbuzz/blob/00492ec7df0038f41f78d43d477c183e4e4c506e/src/hb-ot-metrics.cc#L334-L347
+                        (metrics.ascent / 2.0, units_per_em / 18.0)
+                    };
 
-            RunMetrics {
-                // Blink FontMetrics::AscentDescentWithHacks on macOS.
-                ascent: super::print_ascent(&metrics, mac_web_ascent),
-                descent: -metrics.descent,
-                leading: metrics.leading,
-                underline_offset,
-                underline_size,
-                strikethrough_offset,
-                strikethrough_size,
-            }
+                RunMetrics {
+                    // Blink FontMetrics::AscentDescentWithHacks on macOS.
+                    ascent: super::print_ascent(&metrics, mac_web_ascent),
+                    descent: -metrics.descent,
+                    leading: metrics.leading,
+                    underline_offset,
+                    underline_size,
+                    strikethrough_offset,
+                    strikethrough_size,
+                }
+            };
+            (metrics, units_per_em, fractional, variable_print)
         };
+        let (metrics, units_per_em, fractional, variable_print) = if coords.is_empty() {
+            *cache.entry((font.data.id(), font.index, font_size.to_bits(), mac_web_ascent), measure)
+        } else {
+            measure()
+        };
+        let fractional = fractional.then(|| face().table_data(skrifa::Tag::new(b"Fadv")).map(|t| t.as_bytes())).flatten();
+        let advances = variable_print.then(|| face().hmtx().ok()).flatten();
 
         let cluster_range = self.clusters.len()..self.clusters.len();
 
@@ -450,20 +473,40 @@ impl<B: Brush> LayoutData<B> {
             metrics,
             word_spacing,
             letter_spacing,
+            cursive,
             advance: 0.,
         };
 
         // `HarfRust` returns glyphs in visual order, so we need to process them as such while
         // maintaining logical ordering of clusters.
 
-        let glyph_infos = glyph_buffer.glyph_infos();
-        if glyph_infos.is_empty() {
-            return;
-        }
-        let glyph_positions = glyph_buffer.glyph_positions();
         let cluster_range_start = self.clusters.len();
+        // Reserve before either path writes clusters. The plain path
+        // appends directly, so reserving afterwards would request room
+        // for the same run a second time in every short table cell.
+        self.clusters.reserve(char_infos.len());
+        let (glyph_infos, glyph_positions) = match shaped {
+            Shaped::Glyphs(infos, positions) => (infos, positions),
+            // Prepared faces keep advances the pair table does not know.
+            Shaped::Plain(face, infos, positions) if advances.is_some() || fractional.is_some() => {
+                if !face.place(source_text.as_bytes(), infos, positions) {
+                    return false;
+                }
+                (infos.as_slice(), positions.as_slice())
+            }
+            Shaped::Plain(face, ..) => {
+                let Some(advance) = face.lay(
+                    source_text.as_bytes(), char_infos, font_size / units_per_em,
+                    &mut self.clusters, &mut self.glyphs,
+                ) else { return false };
+                run.advance = advance;
+                (&[][..], &[][..])
+            }
+        };
         let is_rtl = bidi_level & 1 == 1;
-        if !is_rtl {
+        if glyph_infos.is_empty() {
+            // Nothing was shaped, or the clusters are in place already.
+        } else if !is_rtl {
             run.advance = process_clusters(
                 Direction::Ltr,
                 &mut self.clusters,
@@ -503,6 +546,7 @@ impl<B: Brush> LayoutData<B> {
                 bidi_level,
             });
         }
+        true
     }
 
     pub(crate) fn finish(&mut self) {
@@ -514,7 +558,11 @@ impl<B: Brush> LayoutData<B> {
             }
             let clusters = &mut self.clusters[run.cluster_range.clone()];
             for cluster in clusters {
-                let mut spacing = letter;
+                // Connected scripts keep joins intact. Word separators
+                // still receive letter spacing (CSS Text §8.2.1).
+                let mut spacing = if run.cursive && !cluster.info.whitespace().is_space_or_nbsp() {
+                    0.
+                } else { letter };
                 if !nearly_zero(word) && cluster.info.whitespace().is_space_or_nbsp() {
                     spacing += word;
                 }
@@ -551,7 +599,10 @@ impl<B: Brush> LayoutData<B> {
         let mut min_width = 0.0_f32;
         let mut max_width = 0.0_f32;
 
-        let mut running_max_width = 0.0;
+        // Keep the full advance across long unbroken runs. Rounding the
+        // accumulated position to f32 per cluster can move a table track
+        // by a layout unit even when all individual advances are exact.
+        let mut running_max_width = 0.0_f64;
         let mut prev_cluster: Option<&ClusterData> = None;
         for item in &self.items {
             match item.kind {
@@ -567,7 +618,7 @@ impl<B: Brush> LayoutData<B> {
                         {
                             let trailing_whitespace = whitespace_advance(prev_cluster);
                             min_width = min_width.max(segment(
-                                running_max_width - running_min_width,
+                                (running_max_width - f64::from(running_min_width)) as f32,
                                 running_min_width - trailing_whitespace,
                             ));
                             running_min_width = 0.0;
@@ -576,25 +627,25 @@ impl<B: Brush> LayoutData<B> {
                             }
                         }
                         running_min_width += cluster.advance;
-                        running_max_width += cluster.advance;
+                        running_max_width += f64::from(cluster.advance);
                         // The stored cluster sequence is logical for both directions.
                         prev_cluster = Some(cluster);
                     }
                     let trailing_whitespace = whitespace_advance(prev_cluster);
                     min_width = min_width.max(segment(
-                                running_max_width - running_min_width,
+                                (running_max_width - f64::from(running_min_width)) as f32,
                                 running_min_width - trailing_whitespace,
                             ));
                 }
                 LayoutItemKind::InlineBox => {
                     let ibox = &self.inline_boxes[item.index];
                     min_width = min_width.max(ibox.width);
-                    running_max_width += ibox.width;
+                    running_max_width += f64::from(ibox.width);
                     prev_cluster = None;
                 }
             }
             let trailing_whitespace = whitespace_advance(prev_cluster);
-            max_width = max_width.max(running_max_width - trailing_whitespace);
+            max_width = max_width.max((running_max_width - f64::from(trailing_whitespace)) as f32);
         }
 
         ContentWidths {
@@ -1008,4 +1059,66 @@ fn push_cluster(
         text_offset: cluster_start_char.0 as u16,
         advance: final_advance,
     });
+}
+
+/// Where the glyphs of a run come from.
+pub(crate) enum Shaped<'a> {
+    Glyphs(&'a [harfrust::GlyphInfo], &'a [harfrust::GlyphPosition]),
+    /// Printable ASCII in a face that places it pair by pair, with storage
+    /// for the glyphs in case they are needed. The run is refused if it holds
+    /// a pair the face has not met.
+    Plain(
+        &'a crate::shape::plain::Face,
+        &'a mut Vec<harfrust::GlyphInfo>,
+        &'a mut Vec<harfrust::GlyphPosition>,
+    ),
+}
+
+pub(crate) type StaticMetrics = crate::lru_cache::LruCache<
+    (u64, u32, u32, bool),
+    (RunMetrics, f32, bool, bool),
+>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clusters laid straight from the pair table equal the ones built from
+    /// the glyphs of the same text.
+    #[test]
+    fn plain_clusters_match_shaped_ones() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let face = crate::shape::plain::Face::sample(&mut next);
+        let (mut infos, mut positions) = (vec![], vec![]);
+        let (mut laid, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let text: alloc::string::String = (0..1 + next(12)).map(|_| (b' ' + next(95) as u8) as char).collect();
+            let chars: Vec<_> = swash::text::analyze(text.chars()).enumerate()
+                .map(|(i, (p, b))| (swash::text::cluster::CharInfo::new(p, b), (i / 5) as u16)).collect();
+            let size = [0., 9.33, 12., 14., 48.5][next(5)];
+            // An earlier run shares the storage.
+            let old = Glyph { id: 1, style_index: 0, x: 1., y: 1., advance: 1. };
+            let (mut clusters, mut glyphs) = (vec![], vec![old]);
+            let got = face.lay(text.as_bytes(), &chars, size / 2048., &mut clusters, &mut glyphs);
+            if !face.place(text.as_bytes(), &mut infos, &mut positions) {
+                assert!(got.is_none() && clusters.is_empty() && glyphs.len() == 1);
+                refused += 1;
+                continue;
+            }
+            let (mut want, mut want_glyphs) = (vec![], vec![]);
+            let advance = process_clusters(Direction::Ltr, &mut want, &mut want_glyphs, (size, 2048.), None, None,
+                &infos, &positions, &chars, text.char_indices());
+            assert_eq!(got.map(f32::to_bits), Some(advance.to_bits()), "{text:?}");
+            assert_eq!(alloc::format!("{clusters:?}"), alloc::format!("{want:?}"));
+            assert_eq!(alloc::format!("{:?}", &glyphs[1..]), alloc::format!("{want_glyphs:?}"));
+            laid += 1;
+        }
+        assert!(laid > 5_000 && refused > 1_000);
+    }
 }

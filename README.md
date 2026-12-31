@@ -14,18 +14,20 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 **Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.
 
-[NuGet preview.5](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) improves repeated headings across page breaks, overflowing right-to-left text and PNG color handling.
+[NuGet preview.7](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) adds PNG previews of printed pages. It also improves streaming, pagination and Windows font memory use. Check page breaks in long tables and multi-column templates when upgrading.
 
 | C# API | Targets | Use it for |
 | --- | --- | --- |
 | `Render` | .NET 8, .NET 10 and .NET Framework 4.8 | A complete PDF as a byte array |
 | `RenderTo` | All three targets | File and synchronous response streams |
 | `RenderToAsync` | .NET 8 and .NET 10 | Asynchronous ASP.NET Core delivery |
+| `RenderPageImages` | All three targets | One PNG per printed page |
+| `RenderImage` | All three targets | All pages stacked in one PNG |
 
-For preview.5, enable **Include prerelease** in Visual Studio or run the following command.
+For preview.7, enable **Include prerelease** in Visual Studio or run the following command.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.5
+dotnet add package Foliwarp --version 0.1.1-preview.7
 ```
 
 For an ASP.NET Core endpoint using an injected singleton, write to the response directly.
@@ -34,6 +36,18 @@ For an ASP.NET Core endpoint using an injected singleton, write to the response 
 response.ContentType = "application/pdf";
 await renderer.RenderToAsync(html, response.Body, cancellationToken);
 ```
+
+For a print preview, choose either per-page PNGs or one stacked image. Both use the document’s print CSS. Each call renders the document independently.
+
+```csharp
+var pages = renderer.RenderPageImages(html, dpi: 144);
+File.WriteAllBytes("first-page.png", pages[0]);
+
+// Alternatively, save one image of the entire document.
+File.WriteAllBytes("document.png", renderer.RenderImage(html));
+```
+
+See the [complete C# page image example](bindings/dotnet/README.md#page-images) and [Rust example](examples/page_images.rs). Use separate pages for long documents and keep preview DPI modest.
 
 See [ASP.NET Core setup and load testing](docs/aspnet-core.md), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs). The .NET bindings support Windows x64 and Apple silicon. Framework 4.8 requires Windows x64.
 
@@ -62,6 +76,8 @@ Here's the sample invoice on macOS with Arial installed.
 
 Open `invoice.pdf` and look for the signature at the bottom of the page. To try another typeface, change the CSS family in the example and pass its regular and bold font files. Use a fresh output filename for each render. The CLI refuses to overwrite existing files.
 
+For pipelines, use `-o -` to write PDF bytes to stdout. Rust callers can pass a writer to `foliwarp::render_to`. See [streaming and memory](docs/memory-streaming.md#direct-pdf-output-after-paint) for buffering and error handling.
+
 ## Choosing a font format
 
 **Prefer TTF or OTF for local server fonts** when startup time matters. Foliwarp can read them directly. **Choose WOFF2** when a smaller download or deployment package matters more. If you already have WOFF2 files, load them once at startup and reuse the decoded fonts. WOFF1 is unsupported.
@@ -69,6 +85,8 @@ Open `invoice.pdf` and look for the signature at the bottom of the page. To try 
 Use the exact font family, version and weights your template was designed for. Changing from a variable font to a static face can change the printed result even at the same nominal weight.
 
 ## Reuse fonts across documents
+
+Foliwarp shares the installed font catalog across threads in each process. After installing or replacing a system font, restart the application. On IIS, recycle the application pool that hosts the renderer.
 
 For a set of invoices with the same fonts, use one process. The CLI loads each font once, then renders the inputs in order. Each document keeps its own HTML and images.
 
@@ -125,18 +143,17 @@ We printed seven [Napkin Canvas documents](https://github.com/rassul-red/napkin-
 
 We compared the two PDFs from each input at four resolutions using PDFium 152 in viewing and print-preview modes, PDFium 153 with default settings, Poppler and Apple Quartz. A change in any RGB channel counted. Each renderer compared the two PDFs independently. Other templates, fonts and viewers can produce different results.
 
-### Rendering time
+### Time to a PDF in memory
 
-Milliseconds per complete document, from 4 to 20 pages each. Each row summarizes a separate run of the same seven inputs on macOS.
+**2.80 ms median with a reused renderer** across seven documents of 4–20 pages. These are elapsed times on Apple silicon with macOS, .NET 10 and Foliwarp `0.1.1-preview.3`.
 
-| Renderer | Reused median | Reused p95 | Fresh median | Fresh p95 |
-| --- | ---: | ---: | ---: | ---: |
-| .NET 10 · NuGet `0.1.1-preview.3` | 2.80 | 14.52 | 4.49 | 14.94 |
-| Native API · development build | 2.97 | 15.00 | 4.88 | 15.73 |
+| What the timer includes | Samples | Median | p95 |
+| --- | ---: | ---: | ---: |
+| Render HTML with fonts already loaded | 5,040 | 2.80 ms | 14.52 ms |
+| Create a renderer, load four fonts and render | 2,520 | 4.49 ms | 14.94 ms |
+| Launch a new process, read HTML, load fonts and render | 210 | 39.64 ms | 52.03 ms |
 
-Each run timed 7,560 renders. A fresh renderer loads four local font files inside a running process. A reused renderer already has the fonts loaded. The timings exclude process startup and file output. Chrome supplied the visual reference only.
-
-**Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching.
+The first two tests ran inside a running process. All three ended when the PDF bytes were available. For server capacity planning, measure request latency and CPU time per completed request separately. Template generation, queueing and response delivery add work outside `Render(html)`.
 
 [ASP.NET Core streaming and integration pitfalls](docs/aspnet-core.md) · [Per-document results and methodology](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
 

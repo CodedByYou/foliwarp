@@ -47,10 +47,13 @@ fn font_sets_preserve_order_across_groups_and_match_sequential_decoding() {
     for f in &files {
         reference.add_font_file(f).unwrap();
     }
-    assert_ne!(reference.fonts[0], reference.fonts[1]);
+    assert_ne!(reference.fonts[0].as_slice(), reference.fonts[1].as_slice());
     for n in 0..=files.len() {
         let got = AssetBundle::from_font_files(&files[..n]).unwrap();
-        assert_eq!(got.fonts, reference.fonts[..n]);
+        assert_eq!(got.fonts.len(), n);
+        for (actual, expected) in got.fonts.iter().zip(&reference.fonts[..n]) {
+            assert_eq!(actual.as_slice(), expected.as_slice());
+        }
     }
     // A broken font cannot silently disappear or shift subsequent indices.
     let mut broken = sample(2);

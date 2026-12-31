@@ -10,7 +10,7 @@
 
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::ops::DerefMut;
 use std::sync::Arc;
 
@@ -97,9 +97,13 @@ struct SampledRepr {
     color_channel: Vec<u8>,
     alpha_channel: Option<Vec<u8>>,
     bits_per_component: BitsPerComponent,
+    // Bytes per pixel of the PNG row predictor, or 0 for raw rows.
+    color_predictor: u8,
+    alpha_predictor: u8,
 }
 
 struct JpegRepr {
+    deflated: bool,
     data: Data,
     bits_per_component: BitsPerComponent,
     invert_cmyk: bool,
@@ -108,6 +112,16 @@ struct JpegRepr {
 enum Repr {
     Sampled(SampledRepr),
     Jpeg(JpegRepr),
+}
+
+fn sampled(color: (Vec<u8>, u8), alpha: Option<(Vec<u8>, u8)>, bits: BitsPerComponent) -> Repr {
+    Repr::Sampled(SampledRepr {
+        color_channel: color.0,
+        color_predictor: color.1,
+        alpha_predictor: alpha.as_ref().map_or(0, |a| a.1),
+        alpha_channel: alpha.map(|a| a.0),
+        bits_per_component: bits,
+    })
 }
 
 impl Repr {
@@ -201,8 +215,13 @@ impl Image {
         let hash = data.as_ref().sip_hash();
         let metadata = png_metadata(data.as_ref())?;
 
+        // Omit invalid images before registering any page resources.
+        let inner = Deferred::new(move || decode_png(data.as_ref()));
+        if let Err(error) = inner.wait() {
+            return Err(error.clone());
+        }
         Ok(Self(Arc::new(ImageRepr {
-            inner: Deferred::new(move || decode_png(data.as_ref())),
+            inner,
             metadata,
             sip: hash,
             interpolate,
@@ -219,6 +238,33 @@ impl Image {
             metadata,
             sip: hash,
             interpolate,
+        })))
+    }
+
+    /// Cache the encoded mask, including its optional outer Flate stream.
+    /// This is for generated shadow masks with repeated constant DCT blocks.
+    #[doc(hidden)]
+    pub fn from_shadow_mask(data: Data) -> Result<Image, String> {
+        let hash = data.as_ref().sip_hash();
+        let metadata = jpeg_metadata(data.as_ref())?;
+        Ok(Self(Arc::new(ImageRepr {
+            inner: Deferred::new(move || {
+                let mut repr = decode_jpeg(data)?;
+                if let Repr::Jpeg(image) = &mut repr {
+                    let raw = image.data.as_ref();
+                    if raw.len() >= 1024 {
+                        let encoded = deflate_encode(raw);
+                        if encoded.len() + 32 < raw.len() {
+                            image.data = encoded.into();
+                            image.deflated = true;
+                        }
+                    }
+                }
+                Ok(repr)
+            }),
+            metadata,
+            sip: hash,
+            interpolate: false,
         })))
     }
 
@@ -248,8 +294,13 @@ impl Image {
         let hash = data.as_ref().sip_hash();
         let metadata = gif_metadata(data.as_ref())?;
 
+        // Omit invalid images before registering any page resources.
+        let inner = Deferred::new(move || decode_gif(data));
+        if let Err(error) = inner.wait() {
+            return Err(error.clone());
+        }
         Ok(Self(Arc::new(ImageRepr {
-            inner: Deferred::new(move || decode_gif(data)),
+            inner,
             metadata,
             sip: hash,
             interpolate,
@@ -263,8 +314,13 @@ impl Image {
         let hash = data.as_ref().sip_hash();
         let metadata = webp_metadata(data.as_ref())?;
 
+        // Omit invalid images before registering any page resources.
+        let inner = Deferred::new(move || decode_webp(data));
+        if let Err(error) = inner.wait() {
+            return Err(error.clone());
+        }
         Ok(Self(Arc::new(ImageRepr {
-            inner: Deferred::new(move || decode_webp(data)),
+            inner,
             metadata,
             sip: hash,
             interpolate,
@@ -306,6 +362,8 @@ impl Image {
                 Ok(Repr::Sampled(SampledRepr {
                     color_channel: deflate_encode(color_channel),
                     alpha_channel: image.alpha_channel().map(deflate_encode),
+                    color_predictor: 0,
+                    alpha_predictor: 0,
                     bits_per_component: image.bits_per_component(),
                 }))
             }),
@@ -317,7 +375,9 @@ impl Image {
 
     /// Create a new RGB image from raw RGBA pixels.
     pub fn from_rgba8(data: Vec<u8>, width: u32, height: u32) -> Self {
-        let hash = data.sip_hash();
+        // Raw samples have no header. The same bytes in a different
+        // rectangle must not alias a previously embedded XObject.
+        let hash = (width, height, data.sip_hash()).sip_hash();
         let metadata = ImageMetadata {
             has_alpha: true,
             size: (width, height),
@@ -329,19 +389,18 @@ impl Image {
         Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || {
                 let (color_channel, alpha_channel, bits_per_component) =
-                    handle_u8_image(&data, ColorSpace::RGBA);
+                    handle_u8_image(&data, ColorSpace::RGBA, width as usize);
 
-                Ok(Repr::Sampled(SampledRepr {
-                    color_channel,
-                    alpha_channel,
-                    bits_per_component,
-                }))
+                Ok(sampled(color_channel, alpha_channel, bits_per_component))
             }),
             metadata,
             sip: hash,
             interpolate: false,
         }))
     }
+
+    /// Whether viewers should smooth the image when they enlarge it.
+    pub fn interpolate(&self) -> bool { self.0.interpolate }
 
     /// Return the size of the image.
     pub fn size(&self) -> (u32, u32) {
@@ -361,9 +420,34 @@ impl Image {
         sc: &mut SerializeContext,
         root_ref: Ref,
     ) -> Deferred<KrillaResult<Chunk>> {
+        self.serialize_image(sc, root_ref, None)
+    }
+
+    pub(crate) fn serialize_gradient(
+        self,
+        sc: &mut SerializeContext,
+        root_ref: Ref,
+    ) -> Deferred<KrillaResult<Chunk>> {
+        let mask = if let Ok(Repr::Sampled(samples)) = self.0.inner.wait() {
+            samples
+                .alpha_channel
+                .as_ref()
+                .map(|bytes| sc.gradient_mask(self.size(), bytes))
+        } else {
+            None
+        };
+        self.serialize_image(sc, root_ref, mask)
+    }
+
+    fn serialize_image(
+        self,
+        sc: &mut SerializeContext,
+        root_ref: Ref,
+        gradient_mask: Option<(Ref, bool)>,
+    ) -> Deferred<KrillaResult<Chunk>> {
         let soft_mask_id = self.0.metadata.has_alpha.then(|| {
             sc.register_validation_error(ValidationError::Transparency(sc.location));
-            sc.new_ref()
+            gradient_mask.unwrap_or_else(|| (sc.new_ref(), true))
         });
 
         let icc_ref = self.icc().and_then(|ic| {
@@ -436,7 +520,10 @@ impl Image {
 
             let alpha_mask = match repr {
                 Repr::Sampled(sampled) => sampled.alpha_channel.as_ref().map(|mask_data| {
-                    let soft_mask_id = soft_mask_id.unwrap();
+                    let (soft_mask_id, write_mask) = soft_mask_id.unwrap();
+                    if !write_mask {
+                        return soft_mask_id;
+                    }
                     let mask_stream = FilterStreamBuilder::new_from_deflated(mask_data)
                         .finish(&serialize_settings);
                     let mut s_mask = chunk.image_xobject(soft_mask_id, mask_stream.encoded_data());
@@ -453,6 +540,7 @@ impl Image {
                         s_mask.interpolate(true);
                     }
 
+                    write_predictor(s_mask.deref_mut(), sampled.alpha_predictor, self.size().0, serialize_settings.ascii_compatible);
                     s_mask.bits_per_component(repr.bits_per_component().as_u8() as i32);
                     soft_mask_id
                 }),
@@ -462,7 +550,7 @@ impl Image {
             let filter_stream = match repr {
                 Repr::Sampled(s) => FilterStreamBuilder::new_from_deflated(&s.color_channel)
                     .finish(&serialize_settings),
-                Repr::Jpeg(j) => FilterStreamBuilder::new_from_jpeg_data(j.data.as_ref())
+                Repr::Jpeg(j) => FilterStreamBuilder::new_from_jpeg_data(j.data.as_ref(), j.deflated)
                     .finish(&serialize_settings),
             };
 
@@ -493,6 +581,9 @@ impl Image {
                 }
             }
 
+            if let Repr::Sampled(s) = repr {
+                write_predictor(image_x_object.deref_mut(), s.color_predictor, self.size().0, serialize_settings.ascii_compatible);
+            }
             image_x_object.bits_per_component(repr.bits_per_component().as_u8() as i32);
             if let Some(soft_mask_id) = alpha_mask {
                 image_x_object.s_mask(soft_mask_id);
@@ -502,6 +593,76 @@ impl Image {
             Ok(chunk)
         })
     }
+}
+
+/// Plain eight bit samples of a picture, top row first.
+pub struct Samples {
+    /// Red, green and blue for every pixel.
+    pub rgb: Vec<u8>,
+    /// Opacity for every pixel, unless all are opaque.
+    pub alpha: Option<Vec<u8>>,
+    /// The ICC profile of the colors, unless they are sRGB.
+    pub profile: Option<Vec<u8>>,
+}
+
+impl Image {
+    /// Unpack the samples that a PDF would embed.
+    pub fn samples(&self) -> Result<Samples, String> {
+        let (w, h) = (self.size().0 as usize, self.size().1 as usize);
+        let channels = usize::from(self.color_space().num_components());
+        let (colors, alpha) = match self.0.inner.wait().as_ref().map_err(Clone::clone)? {
+            Repr::Sampled(s) => {
+                let depth = usize::from(s.bits_per_component.as_u8() / 8);
+                (
+                    unpack(&s.color_channel, s.color_predictor, w * channels, h, depth)?,
+                    s.alpha_channel.as_ref().map(|a| unpack(a, s.alpha_predictor, w, h, depth)).transpose()?,
+                )
+            }
+            Repr::Jpeg(j) => {
+                let plain;
+                let data = if j.deflated { plain = inflate(j.data.as_ref())?; &plain } else { j.data.as_ref() };
+                (JpegDecoder::new(Cursor::new(data)).decode().map_err(|e| e.to_string())?, None)
+            }
+        };
+        let rgb = if colors.len() == w * h { colors.iter().flat_map(|&v| [v; 3]).collect() } else { colors };
+        // CMYK photos were already converted by the JPEG decoder.
+        if rgb.len() != w * h * 3 { return Err("unsupported picture".into()) }
+        let profile = self.icc().filter(|icc| self.color_space().matches_icc_profile(icc)).map(|icc| icc.bytes());
+        Ok(Samples { rgb, alpha, profile: profile.transpose()? })
+    }
+}
+
+fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut plain = Vec::new();
+    flate2::read::ZlibDecoder::new(data).read_to_end(&mut plain).map_err(|e| e.to_string())?;
+    Ok(plain)
+}
+
+/// Undo `encode_samples`. Of two byte samples only the high byte stays.
+fn unpack(data: &[u8], predictor: u8, samples: usize, height: usize, depth: usize) -> Result<Vec<u8>, String> {
+    let (row, left) = (samples * depth, usize::from(predictor));
+    let mut out = vec![0; (row + usize::from(predictor != 0)) * height];
+    let len = libdeflater::Decompressor::new().zlib_decompress(data, &mut out).map_err(|e| format!("{e:?}"))?;
+    if len != out.len() { return Err("short picture".into()) }
+    if predictor != 0 {
+        let mut plain: Vec<u8> = Vec::with_capacity(row * height);
+        for line in out.chunks_exact(row + 1) {
+            let from = plain.len();
+            for (x, &v) in line[1..].iter().enumerate() {
+                let before = match line[0] {
+                    0 => 0,
+                    1 if x < left => 0,
+                    1 => plain[from + x - left],
+                    2 if from == 0 => 0,
+                    2 => plain[from + x - row],
+                    _ => return Err("unknown row filter".into()),
+                };
+                plain.push(v.wrapping_add(before));
+            }
+        }
+        out = plain;
+    }
+    Ok(if depth == 2 { out.into_iter().step_by(2).collect() } else { out })
 }
 
 const PNG_TRANSFORMATIONS: Transformations = Transformations::EXPAND;
@@ -701,15 +862,55 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
                 print_planes(&mut reader, None, w, h)?
             };
             drop(reader);
-            let color_channel = deflate_encode(&colors);
+            let (color_channel, color_predictor) = encode_samples(&colors, w, 3);
             drop(colors);
+            let alpha = mask.iter().any(|&a| a != 255).then(|| encode_samples(&mask, w, 1));
             return Ok(Repr::Sampled(SampledRepr {
-                color_channel,
-                alpha_channel: mask.iter().any(|&a| a != 255).then(|| deflate_encode(&mask)),
+                color_channel, color_predictor,
+                alpha_predictor: alpha.as_ref().map_or(0, |a| a.1),
+                alpha_channel: alpha.map(|a| a.0),
                 bits_per_component: BitsPerComponent::Eight,
             }));
         }
     }
+    // Large RGBA images use raw samples (no print-plane dilation).
+    // Decode into the final two planes with one borrowed scanline instead
+    // of also holding a full interleaved frame. Preserve the exact zlib
+    // members. Adam7 and animation require the frame-aware decoder.
+    if matches!((color_type, bit_depth), (ColorType::Rgba, BitDepth::Eight))
+        && !info.interlaced && info.animation_control.is_none()
+    {
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let pixels = w.checked_mul(h).filter(|&n| n > 0 && n.checked_mul(4) == Some(size))
+            .ok_or_else(|| "invalid PNG dimensions".to_string())?;
+        let mut rgb = vec![0; pixels * 3];
+        let mut mask = vec![0; pixels];
+        for (color, alpha) in rgb.chunks_exact_mut(w * 3).zip(mask.chunks_exact_mut(w)) {
+            let row = reader.next_row().map_err(|e| e.to_string())?
+                .ok_or_else(|| "missing PNG row".to_string())?;
+            if row.data().len() != w * 4 { return Err("unexpected PNG row size".into()); }
+            for ((src, dst), a) in row.data().chunks_exact(4).zip(color.chunks_exact_mut(3)).zip(alpha) {
+                dst.copy_from_slice(&src[..3]);
+                *a = src[3];
+            }
+        }
+        // The extra read completes IDAT validation, just like next_frame.
+        if reader.next_row().map_err(|e| e.to_string())?.is_some() {
+            return Err("unexpected extra PNG row".into());
+        }
+        drop(reader);
+        let (color_channel, color_predictor) = encode_samples(&rgb, w, 3);
+        drop(rgb);
+        let alpha = mask.iter().any(|&a| a != 255).then(|| encode_samples(&mask, w, 1));
+        return Ok(Repr::Sampled(SampledRepr {
+            color_channel, color_predictor,
+            alpha_predictor: alpha.as_ref().map_or(0, |a| a.1),
+            alpha_channel: alpha.map(|a| a.0),
+            bits_per_component: BitsPerComponent::Eight,
+        }));
+    }
+    let width = info.width as usize;
     let mut img_data = vec![0; size];
     reader.next_frame(&mut img_data).map_err(|e| e.to_string())?;
     let (color_type, bit_depth) = reader.output_color_type();
@@ -722,16 +923,15 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
     };
 
     let (color_channel, alpha_channel, bits_per_component) = match bit_depth {
-        BitDepth::Eight => handle_u8_image(&img_data, color_space),
-        BitDepth::Sixteen => handle_u16_image(&img_data, color_space),
+        BitDepth::Eight => handle_u8_image(&img_data, color_space, width),
+        BitDepth::Sixteen => {
+            let (c, a, b) = handle_u16_image(&img_data, color_space);
+            ((c, 0), a.map(|a| (a, 0)), b)
+        }
         _ => return Err("image has an unsupported bit-depth".to_string()),
     };
 
-    Ok(Repr::Sampled(SampledRepr {
-        color_channel,
-        alpha_channel,
-        bits_per_component,
-    }))
+    Ok(sampled(color_channel, alpha_channel, bits_per_component))
 }
 
 fn jpeg_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
@@ -787,6 +987,7 @@ fn decode_jpeg(data: Data) -> Result<Repr, String> {
     ) {
         Ok(Repr::Jpeg(JpegRepr {
             data,
+            deflated: false,
             bits_per_component: BitsPerComponent::Eight,
             invert_cmyk: matches!(input_color_space, ColorSpace::YCCK | ColorSpace::CMYK),
         }))
@@ -808,13 +1009,9 @@ fn decode_gif(data: Data) -> Result<Repr, String> {
         .ok_or("GIF image seems to be empty".to_string())?;
 
     let (color_channel, alpha_channel, bits_per_component) =
-        handle_u8_image(first_frame.buffer.as_ref(), ColorSpace::RGBA);
+        handle_u8_image(first_frame.buffer.as_ref(), ColorSpace::RGBA, first_frame.width as usize);
 
-    Ok(Repr::Sampled(SampledRepr {
-        color_channel,
-        alpha_channel,
-        bits_per_component,
-    }))
+    Ok(sampled(color_channel, alpha_channel, bits_per_component))
 }
 
 fn gif_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
@@ -833,6 +1030,11 @@ fn gif_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
 fn webp_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data))
         .map_err(|e| e.to_string().to_ascii_lowercase())?;
+    // Reject oversized first frames before allocating the pixel buffer.
+    if decoder.output_buffer_size().is_none_or(|n| n > 64 * 1024 * 1024) {
+        return Err("WebP frame exceeds 64 MiB".into());
+    }
+    decoder.set_memory_limit(64 * 1024 * 1024);
     let size = decoder.dimensions();
     let color_space = ImageColorspace::Rgb;
     let icc = decoder
@@ -864,16 +1066,12 @@ fn decode_webp(data: Data) -> Result<Repr, String> {
     };
 
     let (color_channel, alpha_channel, bits_per_component) =
-        handle_u8_image(&first_frame, color_space);
+        handle_u8_image(&first_frame, color_space, decoder.dimensions().0 as usize);
 
-    Ok(Repr::Sampled(SampledRepr {
-        color_channel,
-        alpha_channel,
-        bits_per_component,
-    }))
+    Ok(sampled(color_channel, alpha_channel, bits_per_component))
 }
 
-fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, BitsPerComponent) {
+fn handle_u8_image(data: &[u8], cs: ColorSpace, width: usize) -> ((Vec<u8>, u8), Option<(Vec<u8>, u8)>, BitsPerComponent) {
     let mut alphas = if cs.has_alpha() {
         Vec::with_capacity(data.len() / cs.num_components())
     } else {
@@ -881,7 +1079,7 @@ fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, Bi
     };
 
     let color_channel = match cs {
-        ColorSpace::RGB => deflate_encode(data),
+        ColorSpace::RGB => encode_samples(data, width, 3),
         ColorSpace::RGBA => {
             let mut buf = vec![0; data.len() / 4 * 3];
             alphas.resize(data.len() / 4, 0);
@@ -889,23 +1087,23 @@ fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, Bi
                 rgb.copy_from_slice(&src[..3]);
                 *alpha = src[3];
             }
-            deflate_encode(&buf)
+            encode_samples(&buf, width, 3)
         }
-        ColorSpace::Luma => deflate_encode(data),
+        ColorSpace::Luma => encode_samples(data, width, 1),
         ColorSpace::LumaA => {
             let mut buf = Vec::with_capacity(data.len() / 2);
             data.chunks_exact(2).for_each(|data| {
                 buf.push(data[0]);
                 alphas.push(data[1]);
             });
-            deflate_encode(&buf)
+            encode_samples(&buf, width, 1)
         }
         // PNG/WEBP/GIF only support those three, so should be enough?
         _ => unimplemented!(),
     };
 
     let alpha_channel = if !alphas.is_empty() && alphas.iter().any(|v| *v != 255) {
-        Some(deflate_encode(&alphas))
+        Some(encode_samples(&alphas, width, 1))
     } else {
         None
     };
@@ -977,5 +1175,82 @@ mod tests {
     fn invalid_jpeg_image() {
         let e = Image::from_jpeg(Arc::new(b"dfngiudfg".to_vec()).into(), false);
         assert!(e.is_err());
+    }
+}
+
+#[path = "gradient_image.rs"]
+mod gradient_image;
+pub use gradient_image::GradientBand;
+pub(crate) use gradient_image::Sheet;
+
+// Sample evenly across the plane before allocating a filtered copy. Low
+// diversity (e.g. barcodes) and white space compress well as raw runs.
+// Pick the dominant direction on this plane, then deflate exactly once.
+fn encode_samples(data: &[u8], width: usize, bpp: usize) -> (Vec<u8>, u8) {
+    let stride = width.saturating_mul(bpp);
+    if !cfg!(feature = "chrome-print") || stride == 0 || stride >= data.len()
+        || data.len() < 2048 || data.len() % stride != 0
+    {
+        return (deflate_encode(data), 0);
+    }
+    let mut seen = [false; 256];
+    let mut levels = 0;
+    let mut horizontal = 0;
+    let mut vertical = 0;
+    let step = ((data.len() - stride) / 2048).max(1);
+    let mut samples = 0;
+    let mut unchanged = 0;
+    for i in (stride..data.len()).step_by(step) {
+        let v = data[i];
+        if !seen[v as usize] {
+            seen[v as usize] = true;
+            levels += 1;
+        }
+        unchanged += usize::from(v == data[i-bpp]);
+        horizontal += (v.wrapping_sub(data[i-bpp]) as i8).unsigned_abs() as usize;
+        vertical += (v.wrapping_sub(data[i-stride]) as i8).unsigned_abs() as usize;
+        samples += 1;
+    }
+    // Preserve repetitive artwork and already smooth ramps: extra row
+    // bytes can disrupt long identical sequences in the original stream.
+    if levels < 32 || unchanged * 5 >= samples * 4 || horizontal.max(vertical) < samples
+        || horizontal.min(vertical) > samples * 40
+    {
+        return (deflate_encode(data), 0);
+    }
+    let mut filtered = Vec::with_capacity(data.len() + data.len() / stride);
+    let up = vertical < horizontal;
+    for (y, row) in data.chunks_exact(stride).enumerate() {
+        if up && y == 0 {
+            filtered.push(0);
+            filtered.extend_from_slice(row);
+            continue;
+        }
+        filtered.push(if up { 2 } else { 1 });
+        let (start, prior) = if up {
+            (0, &data[(y-1)*stride..y*stride])
+        } else {
+            filtered.extend_from_slice(&row[..bpp]);
+            (bpp, row)
+        };
+        filtered.extend(row[start..].iter().zip(prior).map(|(&v, &p)| v.wrapping_sub(p)));
+    }
+    (deflate_encode(&filtered), bpp as u8)
+}
+
+fn write_predictor(stream: &mut pdf_writer::Stream<'_>, bpp: u8, width: u32, ascii: bool) {
+    if bpp == 0 { return; }
+    let set = |mut params: pdf_writer::writers::DecodeParms<'_>| {
+        params.predictor(pdf_writer::types::Predictor::PngOptimum)
+            .colors(bpp as i32).bits_per_component(8).columns(width as i32);
+    };
+    if ascii {
+        // FilterStreamBuilder adds ASCIIHex outside Flate. DecodeParms
+        // must follow the same order as the decoding filters.
+        let mut params = stream.insert(Name(b"DecodeParms")).array();
+        params.item(pdf_writer::Null);
+        set(params.push().start());
+    } else {
+        set(stream.decode_parms());
     }
 }

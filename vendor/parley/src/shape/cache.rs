@@ -36,6 +36,37 @@ impl From<&Self> for ShapeDataKey {
     }
 }
 
+/// Kerning can depend on the language system the shaper selects.
+#[derive(PartialEq, Copy, Clone)]
+pub(crate) struct PlainFaceKey {
+    font: ShapeDataKey,
+    locale: Option<swash::text::Language>,
+}
+
+impl PlainFaceKey {
+    pub(crate) const fn new(
+        font_blob_id: u64,
+        font_index: u32,
+        locale: Option<swash::text::Language>,
+    ) -> Self {
+        Self { font: ShapeDataKey::new(font_blob_id, font_index), locale }
+    }
+}
+
+impl Equivalent<Self> for PlainFaceKey {
+    #[inline(always)]
+    fn equivalent(&self, key: &Self) -> bool {
+        self == key
+    }
+}
+
+impl From<&Self> for PlainFaceKey {
+    #[inline(always)]
+    fn from(key: &Self) -> Self {
+        *key
+    }
+}
+
 pub(crate) struct ShapeInstanceId {
     /// The font collection's blob ID.
     font_blob_id: u64,

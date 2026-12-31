@@ -267,6 +267,7 @@ impl Point2 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakBefore {
+    Column,
     Auto,
     Page,
 }
@@ -719,9 +720,21 @@ pub struct BoxShadow {
     pub inset: bool,
 }
 
+/// The row or row-group positioning area, relative to one cell.
+#[derive(Clone, Debug)]
+pub(crate) struct TableBackground {
+    pub unsnapped_offset: [f32;2],
+    pub unsnapped_size: [f32; 2],
+    pub paint: std::sync::Arc<BlockStyle>,
+    pub area: [f32; 4],
+}
+
 /// Visual style for a block element.
 #[derive(Clone, Debug, Default)]
 pub struct BlockStyle {
+    /// Checked toggles paint a mark over their native background.
+    pub(crate) checked_radio: Option<bool>,
+    pub(crate) table_backgrounds: Option<Box<Vec<TableBackground>>>,
     /// Background color as RGBA
     pub background_color: Option<[u8; 4]>,
     /// Background image layers (first = top-most, rendered in reverse order).
@@ -1026,7 +1039,7 @@ impl BlockStyle {
 
     /// Whether this style has any visual properties (background, border, or padding).
     pub fn has_visual_style(&self) -> bool {
-        self.empty_image_frame || self.background_color.is_some()
+        self.empty_image_frame || self.background_color.is_some() || self.table_backgrounds.is_some()
             || !self.background_layers.is_empty()
             || self.border_widths.iter().any(|&w| w.to_f32() > 0.0)
             || self.collapsed_borders.is_some_and(|edges|edges.iter().any(|(w,paint)|*paint && w.to_f32()>0.0))
@@ -1611,10 +1624,135 @@ fn draw_border_line(
     }
 }
 
+// Blink insets the background by half the opaque edge to avoid a fringe.
+// A single rounded edge also needs the outer and inner clips. A stroke
+// through the straight side would extend beyond the corner tangents.
+fn rounded_side(style: &BlockStyle, w: f32, h: f32) -> Option<(usize, f32, f32, f32)> {
+    if style.collapsed_borders.is_some()
+        || !style.border_radii.iter().all(|r| *r == style.border_radii[0])
+    {
+        return None;
+    }
+    let widths = style.border_widths.map(|v| v.to_f32() / 0.75);
+    let side = widths.iter().position(|&v| v > 0.)?;
+    if widths.iter().filter(|&&v| v > 0.).count() != 1
+        || style.border_styles[side] != BorderStyleValue::Solid
+        || style.border_colors[side][3] != 255
+    {
+        return None;
+    }
+    let [rx, ry] = style.border_radii[0].map(|v| v.to_f32() / 0.75);
+    let scale = (w / (rx * 2.)).min(h / (ry * 2.)).min(1.);
+    let (rx, ry) = (rx * scale, ry * scale);
+    (rx > 0. && ry > 0. && widths[side] < if side % 2 == 0 { ry } else { rx }).then_some((
+        side,
+        widths[side],
+        rx,
+        ry,
+    ))
+}
+
+fn css_corner(
+    pb: &mut krilla::geom::PathBuilder,
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    tolerance: f32,
+) {
+    let weight = std::f32::consts::FRAC_1_SQRT_2;
+    let mut error = (1. - weight) / (4. * (1. + weight)) * (c.0 - a.0).hypot(c.1 - a.1);
+    let mut depth = 0;
+    while error > tolerance && depth < 5 {
+        error *= 0.25;
+        depth += 1;
+    }
+    crate::render::arc(pb, (0., 0., 1.), a, b, c, weight, depth);
+}
+
+fn css_corners(
+    pb: &mut krilla::geom::PathBuilder,
+    [l, t, r, b]: [f32; 4],
+    [rx, ry]: [f32; 2],
+    [it, ir, ib, il]: [f32; 4],
+    tolerance: f32,
+) {
+    pb.move_to(l + il, b - ry);
+    for (a, u, c) in [
+        ((l + il, t + ry), (l + il, t + it), (l + rx, t + it)),
+        ((r - rx, t + it), (r - ir, t + it), (r - ir, t + ry)),
+        ((r - ir, b - ry), (r - ir, b - ib), (r - rx, b - ib)),
+        ((l + rx, b - ib), (l + il, b - ib), (l + il, b - ry)),
+    ] {
+        pb.line_to(a.0, a.1);
+        css_corner(pb, a, u, c, tolerance);
+    }
+    pb.close();
+}
+
+fn paint_rounded_side(
+    canvas: &mut Canvas<'_, '_>,
+    style: &BlockStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<()> {
+    let (side, width, rx, ry) = rounded_side(style, w / 0.75, h / 0.75)?;
+    let (ox, oy) = canvas.surface.local_fill_origin()?;
+    let (x, y, w, h) = (x / 0.75, y / 0.75, w / 0.75, h / 0.75);
+    // Skia emits clipping paths in 300 dpi device space, using the
+    // clip tolerance rather than the tighter tolerance of a filled path.
+    let [l, t, r, b, s, rx, ry] = [x, y, x + w, y + h, width, rx, ry].map(|v| v * 3.125);
+    let mut outer = krilla::geom::PathBuilder::new();
+    css_corners(&mut outer, [l, t, r, b], [rx, ry], [0.; 4], 0.25);
+    // Only the strip between the two corner tangents survives the side
+    // clip. Its straight outside edges are clipped by the outer curve.
+    let (radius, length, axis) = if side % 2 == 0 { (ry, r - l, rx) } else { (rx, b - t, ry) };
+    let point = |u: f32, v: f32| match side {
+        0 => (l + v, t + u),
+        1 => (r - u, t + v),
+        2 => (l + v, b - u),
+        _ => (l + u, t + v),
+    };
+    let mut band = krilla::geom::PathBuilder::new();
+    let (a, b) = point(radius, 0.);
+    band.move_to(a, b);
+    for (u, v) in [(0., 0.), (0., length), (radius, length)] {
+        let (a, b) = point(u, v);
+        band.line_to(a, b);
+    }
+    css_corner(&mut band, point(radius, length), point(s, length), point(s, length - axis), 0.25);
+    let (a, b) = point(s, axis);
+    band.line_to(a, b);
+    css_corner(&mut band, (a, b), point(s, 0.), point(radius, 0.), 0.25);
+    band.close();
+    let [r, g, b, _] = style.border_colors[side];
+    canvas
+        .surface
+        .draw_clipped_edge(
+            &outer.finish()?,
+            &band.finish()?,
+            [x - ox, y - oy, w, h],
+            krilla::color::rgb::Color::new(r, g, b),
+        )
+        .then_some(())
+}
+
 /// Construct uniform solid corners directly in the CSS painting basis.
 /// Point-space conic subdivision loses precision on translated and late pages.
 pub(crate) fn css_round_rect(canvas: &Canvas<'_, '_>, style: &BlockStyle,
-    x: f32, y: f32, w: f32, h: f32) -> Option<(krilla::geom::Path, bool)> {
+    x: f32, y: f32, w: f32, h: f32, outline: bool) -> Option<(krilla::geom::Path, bool, bool)> {
+    if !outline && canvas.surface.has_page_clip()
+        && let Some((side, width, rx, ry)) = rounded_side(style, w / 0.75, h / 0.75)
+        && let Some((ox,oy)) = canvas.surface.local_fill_origin()
+    {
+        let (l, t) = (x / 0.75 - ox, y / 0.75 - oy);
+        let mut pb = krilla::geom::PathBuilder::new();
+        let mut inset = [0.; 4];
+        inset[side] = width * 0.5;
+        css_corners(&mut pb, [l, t, l + w / 0.75, t + h / 0.75], [rx, ry], inset, 96. / (300. * 16.));
+        return Some((pb.finish()?, true, false));
+    }
     let width = style.border_widths[0];
     let color = style.border_colors[0];
     if style.border_radii.iter().any(|r| *r != style.border_radii[0])
@@ -1623,28 +1761,58 @@ pub(crate) fn css_round_rect(canvas: &Canvas<'_, '_>, style: &BlockStyle,
             || style.border_styles != [BorderStyleValue::Solid;4])) { return None; }
     let local = canvas.surface.local_fill_origin();
     let (dx,dy) = if let Some((ox,oy)) = local { (-ox,-oy) } else { canvas.surface.marker_origin()? };
-    let inset = width.to_f32()/1.5;
-    let (left,top) = (x/0.75+dx+inset,y/0.75+dy+inset);
-    let (right,bottom) = (left+w/0.75-2.*inset,top+h/0.75-2.*inset);
-    let [rx,ry] = style.border_radii[0].map(|v| v.to_f32()/0.75-inset);
-    if rx <= 0. || ry <= 0. || rx*2. > right-left || ry*2. > bottom-top { return None; }
+    let (left, top) = (x / 0.75 + dx, y / 0.75 + dy);
+    let (w, h) = (w / 0.75, h / 0.75);
+    let border = width.to_f32() / 0.75;
+    // Scale both outer radii by one factor before insetting either edge.
+    let [mut rx, mut ry] = style.border_radii[0].map(|v| v.to_f32() / 0.75);
+    if w <= border || h <= border || rx <= 0. || ry <= 0. { return None; }
+    if rx * 2. > w || ry * 2. > h {
+        let scale = (w / (rx * 2.)).min(h / (ry * 2.));
+        rx *= scale;
+        ry *= scale;
+    }
     let mut pb = krilla::geom::PathBuilder::new();
+    // Blink's IsSimpleDRRect requires circular corners for a stroke.
+    // The inner edge of an elliptical border is a separate ellipse.
+    let ring = outline && rx != ry && border > 0.;
+    if ring && rx.min(ry) <= border { return None; }
+    if rx.min(ry) <= border * 0.5 { return None; }
+    let mut append = |inset: f32| {
+        append_css_round_rect(&mut pb, left + inset, top + inset,
+            left + w - inset, top + h - inset, rx - inset, ry - inset);
+    };
+    if ring {
+        append(0.);
+        append(border);
+    } else {
+        append(border * 0.5);
+    }
+    Some((pb.finish()?, local.is_some(), ring))
+}
+
+fn append_css_round_rect(
+    pb: &mut krilla::geom::PathBuilder, left: f32, top: f32, right: f32, bottom: f32,
+    rx: f32, ry: f32,
+) {
     let weight = std::f32::consts::FRAC_1_SQRT_2;
     let mut error = (1.-weight)/(4.*(1.+weight))*rx.hypot(ry);
     let mut depth = 0;
     while error > 96./(300.*16.) && depth < 5 { error *= 0.25; depth += 1; }
-    pb.move_to(left,bottom-ry);
+    let mut current = (left, bottom-ry);
+    pb.move_to(current.0, current.1);
     for (a,b,c) in [
         ((left,top+ry),(left,top),(left+rx,top)),
         ((right-rx,top),(right,top),(right,top+ry)),
         ((right,bottom-ry),(right,bottom),(right-rx,bottom)),
         ((left+rx,bottom),(left,bottom),(left,bottom-ry)),
     ] {
-        pb.line_to(a.0,a.1);
-        crate::render::arc(&mut pb,(0.,0.,1.),a,b,c,weight,depth);
+        if current != a { pb.line_to(a.0, a.1); }
+        current = c;
+        crate::render::arc(pb,(0.,0.,1.),a,b,c,weight,depth);
     }
     pb.close();
-    Some((pb.finish()?,local.is_some()))
+
 }
 
 /// A uniform opaque rounded border covers the edge of its background.
@@ -1807,13 +1975,13 @@ pub(crate) fn draw_fragment_border(
             {
                 let [x0,y0,w0,h0]=collapsed_rect(style,side,x,y,w,h,repeated_end);
                 if w0 <= 0. || h0 <= 0. { continue; }
-                if let Some(path) = build_rect_path(x0,y0,w0,h0) {
+                if let Some(rect) = krilla::geom::Rect::from_xywh(x0, y0, w0, h0) {
                     canvas.surface.set_stroke(None);
                     canvas.surface.set_fill(Some(krilla::paint::Fill {
                         paint: krilla::color::rgb::Color::new(color[0],color[1],color[2]).into(),
                         opacity: alpha_to_opacity(color[3]), ..Default::default()
                     }));
-                    canvas.surface.draw_path(&path);
+                    canvas.surface.draw_rect(rect);
                     canvas.surface.set_fill(None);
                 }
                 continue;
@@ -1828,6 +1996,9 @@ pub(crate) fn draw_fragment_border(
     // The sheet origin follows snapping and applies equally to solid
     // rules and non-uniform edge quads. Collapsed edges handle it above.
     let x = x + style.edge_delta[3];
+    if style.has_radius() && canvas.surface.has_page_clip() && paint_rounded_side(canvas, style, x, y, w, h).is_some() {
+        return;
+    }
     let [st, sr, sb, sl] = style.border_styles;
     if !(bt > 0.0 || br > 0.0 || bb > 0.0 || bl > 0.0) {
         return;
@@ -1931,7 +2102,20 @@ pub(crate) fn draw_fragment_border(
     let uniform_width = bt == br && br == bb && bb == bl;
     let uniform_style = st == sr && sr == sb && sb == sl;
     if style.has_radius() && uniform_width && uniform_style && st != BorderStyleValue::None {
-        if let Some((path,_)) = css_round_rect(canvas,style,x,y,w,h) {
+        if let Some((path, local, ring)) = css_round_rect(canvas, style, x, y, w, h, true) {
+            if ring {
+                let [r, g, b, _] = style.border_colors[0];
+                canvas.surface.set_stroke(None);
+                canvas.surface.set_fill(Some(krilla::paint::Fill {
+                    paint: krilla::color::rgb::Color::new(r, g, b).into(),
+                    rule: krilla::paint::FillRule::EvenOdd,
+                    ..Default::default()
+                }));
+                if local { canvas.surface.draw_local_fill(&path); }
+                else { canvas.surface.draw_print_marker(&path); }
+                canvas.surface.set_fill(None);
+                return;
+            }
             let color = &style.border_colors[0];
             canvas.surface.set_fill(None);
             canvas.surface.set_stroke(Some(colored_stroke(color,bt,alpha_to_opacity(color[3]))));

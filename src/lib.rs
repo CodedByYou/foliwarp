@@ -24,12 +24,72 @@ pub struct RenderOptions {
     pub paged_js: bool,
 }
 
-pub fn render_with_options(html: &str, mut assets: AssetBundle, options: RenderOptions) -> Result<Vec<u8>, Box<dyn Error>> {
+pub use fulgur_blitz::raster;
+
+/// Draw each page to an image with Skia. No PDF is written or read.
+pub fn render_images(
+    html: &str, assets: AssetBundle, options: RenderOptions, image: &raster::Options,
+    mut each: impl FnMut(usize, raster::Pixels<'_>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let replay = page_instructions(html, assets, options)?;
+    let mut failed = None;
+    let drawn = raster::draw(&replay, image, |index, pixels| each(index, pixels).map_err(|e| {
+        let message = e.to_string();
+        failed = Some(e);
+        fulgur_blitz::Error::PdfGeneration(message)
+    }));
+    match failed {
+        Some(e) => Err(e),
+        None => { drawn?; Ok(()) }
+    }
+}
+
+/// Draw all pages into one PNG, each below the one before.
+pub fn render_image(html: &str, assets: AssetBundle, options: RenderOptions, image: &raster::Options)
+    -> Result<Vec<u8>, Box<dyn Error>>
+{
+    Ok(raster::draw_one(&page_instructions(html, assets, options)?, image)?)
+}
+
+/// The first half of [render_images]: lay out the pages, draw nothing.
+pub fn page_instructions(html: &str, assets: AssetBundle, options: RenderOptions)
+    -> Result<fulgur_blitz::Replay, Box<dyn Error>>
+{
+    let (mut engine, source) = prepare(html, assets, options)?;
+    engine.record_pages();
+    Ok(engine.replay(&source)?)
+}
+
+pub fn render_with_options(html: &str, assets: AssetBundle, options: RenderOptions) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (engine, source) = prepare(html, assets, options)?;
+    Ok(engine.render(&source)?)
+}
+
+/// Write an ordinary print PDF without collecting the whole file.
+/// Flush the writer in the caller. Discard partial output on error.
+pub fn render_to(html: &str, assets: AssetBundle, sink: &mut dyn std::io::Write) -> Result<(), Box<dyn Error>> {
+    render_to_with_options(html, assets, RenderOptions::default(), sink)
+}
+
+/// Write a PDF with the same print options and resource handling as `render_with_options`.
+pub fn render_to_with_options(
+    html: &str,
+    assets: AssetBundle,
+    options: RenderOptions,
+    sink: &mut dyn std::io::Write,
+) -> Result<(), Box<dyn Error>> {
+    let (engine, source) = prepare(html, assets, options)?;
+    Ok(engine.render_to(&source, sink)?)
+}
+
+fn prepare(html: &str, mut assets: AssetBundle, options: RenderOptions)
+    -> Result<(Engine, std::borrow::Cow<'_, str>), Box<dyn Error>>
+{
     if html.is_empty() || html.len() > MAX_HTML_BYTES {
         return Err("expected between one byte and 15 MiB of HTML".into());
     }
     let source = register_images(html, &mut assets)?;
-    Ok(Engine::builder().assets(assets).paged_js(options.paged_js).build().render(&source)?)
+    Ok((Engine::builder().assets(assets).paged_js(options.paged_js).build(), source))
 }
 
 // Embedded images are registered before the HTML parser resolves character
@@ -65,7 +125,9 @@ fn image_attribute(uri: &str) -> std::borrow::Cow<'_, str> {
 fn image_bytes(uri: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let decoded = image_attribute(uri);
     let uri = decoded.as_ref();
-    if let Some(text) = uri.strip_prefix("data:image/png;base64,") {
+    if let Some(text) = uri.strip_prefix("data:image/png;base64,")
+        .or_else(|| uri.strip_prefix("data:image/jpeg;base64,"))
+    {
         if let Ok(bytes) = STANDARD.decode(text) {
             return Ok(bytes);
         }

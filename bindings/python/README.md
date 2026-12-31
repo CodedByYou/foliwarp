@@ -4,7 +4,7 @@ Render trusted HTML in process with Python’s standard `ctypes` module. Copy [f
 
 ## Get the library
 
-From the repository root, run `cargo build --release --locked -p foliwarp-native` and look in `target/release`. You can also extract the matching native binary from the [Foliwarp preview.5 NuGet archive](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) without installing .NET. Download the package, open it as a ZIP and use the file for your Python process architecture.
+From the repository root, run `cargo build --release --locked -p foliwarp-native` and look in `target/release`. You can also extract the matching native binary from the [Foliwarp preview.7 NuGet archive](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) without installing .NET. Download the package, open it as a ZIP and use the file for your Python process architecture.
 
 | Platform | File in the package |
 | --- | --- |
@@ -12,6 +12,8 @@ From the repository root, run `cargo build --release --locked -p foliwarp-native
 | Windows x64 | `runtimes/win-x64/native/foliwarp_native.dll` |
 
 Use a trusted library path. On Windows install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Keep the license files and notices with any redistributed library.
+
+On macOS, point all renderers in a process at the same native library file. Loading two separate copies of the dylib can crash the process, even when the copies are identical. To compare builds, start a separate Python process for each one.
 
 ## Render a batch
 

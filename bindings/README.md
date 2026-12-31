@@ -1,6 +1,6 @@
 # Native bindings
 
-The Go, [Python](python/README.md) and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing the completed PDF to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
+The Go, [Python](python/README.md) and .NET wrappers use the same [Rust library](native/src/lib.rs) and [C ABI](native/include/foliwarp.h). The host loads fonts once. Each call accepts UTF-8 HTML. The .NET wrapper also supports writing PDF batches to a stream. See [ASP.NET Core delivery and common pitfalls](../docs/aspnet-core.md). There is no browser or HTTP server involved.
 
 Use trusted templates. A native crash can terminate the host. If a fault must be isolated, run the CLI in a separate process.
 
@@ -15,23 +15,71 @@ export REL="$PWD/target/release"
 
 This builds the CLI and `libfoliwarp_native.dylib`. All three wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
 
+## Node-API buffer example
+
+The optional [Node-API example](native/examples/node_buffer.c) builds a synchronous addon for trusted templates. Use it on a worker thread for a server. Build it from the repository root after the native library. This example assumes Apple silicon and a Node installation with headers next to the bin directory.
+
+```sh
+cc -O3 -bundle -undefined dynamic_lookup -Wl,-rpath,@loader_path \
+  -I"$(dirname "$(command -v node)")/../include/node" -Ibindings/native/include \
+  bindings/native/examples/node_buffer.c "$REL/libfoliwarp_native.dylib" \
+  -o "$REL/into.node"
+node bindings/native/examples/node_buffer.test.cjs "$REL/into.node" /path/to/Regular.ttf
+```
+
+```js
+const create = require(process.env.REL + '/into.node')
+const renderInto = create(JSON.stringify(['/absolute/path/Regular.ttf']))
+const pdf = renderInto('<p>Invoice 123</p>') // Independent Buffer
+```
+
+Use this form when a response may outlive the next render. Pass `true` as the second argument for Paged.js conventions. The native sink grows while the PDF is written, then exposes exactly the completed bytes. The renderer remembers only a size hint. Runtimes that prohibit external buffers receive a copy. Treat the returned bytes as owned by the response until the transport finishes.
+
+For a bounded destination, pass a writable buffer. This also lets you reuse an allocation across sequential requests.
+
+```js
+const storage = Buffer.alloc(2 * 1024 * 1024)
+const used = renderInto('<p>Invoice 123</p>', storage)
+const view = storage.subarray(0, used)
+```
+
+Pass `true` as the third argument for Paged.js conventions. Only the returned prefix belongs to this document. The view aliases storage. Wait for the last consumer, including pending asynchronous writes, before reusing the buffer. Use separate storage for concurrent responses. Copy with `Buffer.from(pdf)` if independent ownership is required. The renderer is released when its function is collected. On `PDF_BUFFER_FULL`, discard the partial result and retry with a larger destination within your application's budget.
+
+For overlapping responses on Node versions with `ArrayBuffer.transfer`, the [lease helper](native/examples/node_lease.cjs) gives each outstanding response its own buffer. It keeps one cleared spare per renderer function. Set a capacity that fits your reports. Limit simultaneous responses separately.
+
+```js
+const leased = require('./bindings/native/examples/node_lease.cjs')
+const render = leased(renderInto, 2 * 1024 * 1024)
+
+async function sendReport(html, send) {
+  const result = render(html)
+  try {
+    await send(result.pdf) // Resolve only once the transport is done with the bytes.
+  } finally {
+    result.release()
+  }
+}
+```
+
+Release detaches all views of the backing buffer. Copy before releasing if a consumer needs to retain the PDF. If you transfer the backing buffer to another worker, that worker takes ownership and the helper skips reuse. A full destination raises `PDF_BUFFER_FULL` and the helper discards the partial output.
+
 ## Choose a .NET build
 
 Foliwarp supports byte arrays and synchronous stream delivery on .NET 8, .NET 10 and .NET Framework 4.8. Use asynchronous writes on .NET 8 and .NET 10 for ASP.NET Core.
 
-### Install preview.5
+### Install preview.7
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.5) and install `0.1.1-preview.5`. Use PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) and install `0.1.1-preview.7`. Use PackageReference.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.5
+dotnet add package Foliwarp --version 0.1.1-preview.7
 ```
 
 You can also add the package reference directly to your project file.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Foliwarp" Version="0.1.1-preview.5" />
+  <PackageReference Include="Foliwarp" Version="0.1.1-preview.7" />
 </ItemGroup>
 ```
 
@@ -60,7 +108,7 @@ foreach ($tfm in 'net48','net8.0','net10.0') {
 
 ## Build a local NuGet package
 
-Use the .NET 10 SDK to build the multi-target package, even when the consuming application targets .NET 8. Build the native renderer for the deployment platform first. The package includes only the native libraries available at pack time. The commands below give local builds a separate version. For a new build of the same checkout, pass a fresh version such as `-p:PackageVersion=0.1.1-preview.5.local.2` to `dotnet pack` and install that version to avoid a stale NuGet cache.
+Use the .NET 10 SDK to build the multi-target package, even when the consuming application targets .NET 8. Build the native renderer for the deployment platform first. The package includes only the native libraries available at pack time. The commands below give local builds a separate version. For a new build of the same checkout, pass a fresh version such as `-p:PackageVersion=0.1.1-preview.7.local.2` to `dotnet pack` and install that version to avoid a stale NuGet cache.
 
 Keep local verification packages private. Native binaries can embed absolute source and dependency paths. Before distributing a package, build in a clean checkout, remap private build paths and inspect the unpacked libraries and license notices.
 
@@ -70,10 +118,10 @@ From the repository root on macOS with Apple silicon, run the following commands
 cargo build --release --locked -p foliwarp-native
 mkdir -p target/packages
 python3 bindings/notices.py target/Dependencies.txt
-dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.5.local.1 \
+dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.7.local.1 \
   -p:Notices="$PWD/target/Dependencies.txt" -o target/packages
 dotnet add /path/to/MyApp.csproj package Foliwarp \
-  --version 0.1.1-preview.5.local.1 --source "$PWD/target/packages"
+  --version 0.1.1-preview.7.local.1 --source "$PWD/target/packages"
 ```
 
 On Windows x64, use PowerShell from the repository root with Rust, the MSVC build tools, Python and the .NET 10 SDK installed.
@@ -82,8 +130,8 @@ On Windows x64, use PowerShell from the repository root with Rust, the MSVC buil
 cargo build --release --locked -p foliwarp-native
 New-Item -ItemType Directory -Force target/packages | Out-Null
 python bindings/notices.py target/Dependencies.txt x86_64-pc-windows-msvc
-dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.5.local.1 "-p:Notices=$PWD/target/Dependencies.txt" -o target/packages
-dotnet add C:/path/to/MyApp.csproj package Foliwarp --version 0.1.1-preview.5.local.1 --source "$PWD/target/packages"
+dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.7.local.1 "-p:Notices=$PWD/target/Dependencies.txt" -o target/packages
+dotnet add C:/path/to/MyApp.csproj package Foliwarp --version 0.1.1-preview.7.local.1 --source "$PWD/target/packages"
 ```
 
 Replace the application path in the last command. If the application needs other feeds, add the package folder as a local NuGet source alongside the existing sources and select the local version. Keep that source available for later restores. To pack both platforms from a Mac, also pass `-p:WindowsNativeDir=/path/to/windows/release` with the corresponding Windows x64 build. For [ASP.NET Core](../docs/aspnet-core.md), use a singleton. For a one-off job, a scoped renderer is enough.

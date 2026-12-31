@@ -36,6 +36,10 @@ const NON_INCREMENTAL: bool = !INCREMENTAL;
 ///
 /// This is the primary entry point for this crate.
 mod document;
+#[cfg(feature = "headless-pdf")]
+mod print_media;
+#[cfg(all(feature = "headless-pdf", feature = "svg"))]
+mod svg_fonts;
 
 /// The nodes themsleves, and their data.
 pub mod node;
@@ -65,7 +69,8 @@ pub mod util;
 mod accessibility;
 
 pub use config::DocumentConfig;
-pub use document::{BaseDocument, Document};
+pub use document::{BaseDocument, Document, MarginCascade};
+pub use markup5ever::data::NAMED_ENTITIES;
 pub use markup5ever::{
     LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,
     namespace_prefix, namespace_url, ns,

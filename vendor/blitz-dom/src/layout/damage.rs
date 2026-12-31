@@ -260,6 +260,10 @@ impl BaseDocument {
 
     /// Walk the whole tree, converting styles to layout
     pub fn flush_styles_to_layout(&mut self, node_id: usize) {
+        self.flush_subtree(node_id, &mut Vec::new());
+    }
+
+    fn flush_subtree(&mut self, node_id: usize, cells: &mut Vec<std::sync::Arc<taffy::Style<style::Atom>>>) {
         let doc_id = self.id();
 
         // Parent context is invariant across the checks for this node.
@@ -304,11 +308,13 @@ impl BaseDocument {
             };
 
             // if damage.intersects(RestyleDamage::RELAYOUT | CONSTRUCT_BOX) {
-            node.style.set(stylo_taffy::to_taffy_style(style));
+            let mut lowered = stylo_taffy::to_taffy_style(style);
             #[cfg(feature = "headless-pdf")]
             if matches!(node.element_data().and_then(|el| el.image_data()),
-                Some(crate::node::ImageData::Intrinsic { .. })) {
-                node.style.item_is_replaced = true;
+                Some(crate::node::ImageData::Intrinsic { .. }))
+                || node.element_data().is_some_and(|el| el.name.local.as_ref() == "svg")
+            {
+                lowered.item_is_replaced = true;
             }
             use style::values::computed::Size as CssSize;
             // Apply paired presentational dimensions before block stretch.
@@ -321,10 +327,10 @@ impl BaseDocument {
                 && let Some(h) = e.attr(markup5ever::local_name!("height")).and_then(|s| s.parse::<u32>().ok())
             {
                 if matches!(style.clone_width(), CssSize::Auto) {
-                    node.style.size.width = taffy::style_helpers::length(w as f32);
+                    lowered.size.width = taffy::style_helpers::length(w as f32);
                 }
                 if matches!(style.clone_height(), CssSize::Auto) {
-                    node.style.size.height = taffy::style_helpers::length(h as f32);
+                    lowered.size.height = taffy::style_helpers::length(h as f32);
                 }
             }
             // Stylo's intrinsic block constraints become AUTO in Taffy.
@@ -334,7 +340,7 @@ impl BaseDocument {
             let pos = style.get_position();
             let min = matches!(pos.min_height, CssSize::MinContent | CssSize::MaxContent | CssSize::FitContent);
             let max = matches!(pos.max_height, MaxSize::MinContent | MaxSize::MaxContent | MaxSize::FitContent);
-            if (min || max) && !style.writing_mode.is_vertical() && node.style.aspect_ratio.is_none()
+            if (min || max) && !style.writing_mode.is_vertical() && lowered.aspect_ratio.is_none()
                 && node.flags.is_inline_root()
                 && let Some(text) = node.data.downcast_element_mut().and_then(|e| e.inline_layout_data.as_mut())
                 && !text.text.is_empty() && text.layout.inline_boxes().is_empty()
@@ -343,26 +349,26 @@ impl BaseDocument {
                 if widths.min == widths.max || style.clone_text_wrap_mode() == style::computed_values::text_wrap_mode::T::Nowrap {
                     let h = text.layout.measure_lines(f32::INFINITY, false).0 / self.viewport.scale();
                     let mut extent = Some(h);
-                    if node.style.box_sizing == taffy::BoxSizing::BorderBox {
+                    if lowered.box_sizing == taffy::BoxSizing::BorderBox {
                         use taffy::MaybeResolve as _;
-                        let s = &node.style;
+                        let s = &lowered;
                         for edge in [s.padding.top, s.padding.bottom, s.border.top, s.border.bottom] {
                             extent = extent.zip(edge.maybe_resolve(None, super::resolve_calc_value)).map(|(v, e)| v + e);
                         }
                     }
                     if let Some(v) = extent {
-                        if min { node.style.min_size.height = taffy::style_helpers::length(v); }
-                        if max { node.style.max_size.height = taffy::style_helpers::length(v); }
+                        if min { lowered.min_size.height = taffy::style_helpers::length(v); }
+                        if max { lowered.max_size.height = taffy::style_helpers::length(v); }
                     }
                 }
             }
-            let grid = node.style.display == taffy::Display::Grid;
+            let grid = lowered.display == taffy::Display::Grid;
             // Taffy lays out physical columns and rows. Exchange the logical
             // grid axes once, leaving physical CSS sizes and padding alone.
             if grid && style.writing_mode.is_vertical() {
                 use std::mem::swap;
                 use taffy::GridAutoFlow::*;
-                let s = &mut *node.style;
+                let s = &mut lowered;
                 swap(&mut s.grid_template_rows,&mut s.grid_template_columns);
                 swap(&mut s.grid_template_row_names,&mut s.grid_template_column_names);
                 swap(&mut s.grid_auto_rows,&mut s.grid_auto_columns);
@@ -380,7 +386,7 @@ impl BaseDocument {
             if let Some((vertical,rl,rtl,default_justify)) = grid_axes {
                 use style::values::specified::align::AlignFlags as F;
                 use taffy::AlignItems::{Start,End,Stretch};
-                let s = &mut *node.style;
+                let s = &mut lowered;
                 let flags = style.get_position().justify_self.0.0.value();
                 let flags = if flags == F::AUTO {default_justify.value()} else {flags};
                 let self_rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
@@ -416,36 +422,36 @@ impl BaseDocument {
             // An intrinsic physical width is not eligible for cross-axis stretch.
             if flex_column && style.writing_mode.is_vertical()
                 && matches!(width, CssSize::MinContent | CssSize::MaxContent | CssSize::FitContent)
-                && matches!(node.style.align_self, None | Some(AlignItems::Stretch))
+                && matches!(lowered.align_self, None | Some(AlignItems::Stretch))
             {
-                node.style.align_self = Some(AlignItems::Start);
+                lowered.align_self = Some(AlignItems::Start);
             }
             // With explicit inline stretch, height:min-content is measured
             // at the track width. Do not transfer it back into that track.
-            if stretch_grid && node.style.aspect_ratio.is_some()
+            if stretch_grid && lowered.aspect_ratio.is_some()
                 && matches!(width, CssSize::Auto)
-                && matches!(node.style.justify_self, None | Some(AlignItems::Stretch))
+                && matches!(lowered.justify_self, None | Some(AlignItems::Stretch))
                 && matches!(style.clone_height(), CssSize::MinContent)
             {
-                node.style.aspect_ratio = None;
+                lowered.aspect_ratio = None;
             }
-            if node.style.aspect_ratio.is_some() {
-                if centered_block && matches!(width, CssSize::Auto) && node.style.justify_self.is_none()
-                    && node.style.margin.left == taffy::style_helpers::zero()
-                    && node.style.margin.right == taffy::style_helpers::zero()
+            if lowered.aspect_ratio.is_some() {
+                if centered_block && matches!(width, CssSize::Auto) && lowered.justify_self.is_none()
+                    && lowered.margin.left == taffy::style_helpers::zero()
+                    && lowered.margin.right == taffy::style_helpers::zero()
                 {
-                    node.style.justify_self = Some(AlignItems::Center);
-                    node.style.margin.left = taffy::style_helpers::auto();
-                    node.style.margin.right = taffy::style_helpers::auto();
+                    lowered.justify_self = Some(AlignItems::Center);
+                    lowered.margin.left = taffy::style_helpers::auto();
+                    lowered.margin.right = taffy::style_helpers::auto();
                 }
                 // Intrinsic widths are definite for stretch eligibility even
                 // though the converter represents them with Dimension::AUTO.
                 if matches!(width, CssSize::MinContent | CssSize::MaxContent | CssSize::FitContent) {
-                    if matches!(node.style.justify_self, None | Some(AlignItems::Stretch)) {
-                        node.style.justify_self = Some(AlignItems::Start);
+                    if matches!(lowered.justify_self, None | Some(AlignItems::Stretch)) {
+                        lowered.justify_self = Some(AlignItems::Start);
                     }
-                    if column && matches!(node.style.align_self, None | Some(AlignItems::Stretch)) {
-                        node.style.align_self = Some(AlignItems::Start);
+                    if column && matches!(lowered.align_self, None | Some(AlignItems::Stretch)) {
+                        lowered.align_self = Some(AlignItems::Start);
                     }
                 }
             }
@@ -453,28 +459,28 @@ impl BaseDocument {
             // column flex flow at their intrinsic track sum. A definite
             // height still constrains the grid and its overflow.
             if column && grid && matches!(style.clone_height(), CssSize::Auto)
-                && node.style.flex_basis.is_auto() && node.style.min_size.height.is_auto()
-                && !node.style.max_size.height.is_auto()
+                && lowered.flex_basis.is_auto() && lowered.min_size.height.is_auto()
+                && !lowered.max_size.height.is_auto()
             {
-                node.style.max_size.height = taffy::style_helpers::auto();
+                lowered.max_size.height = taffy::style_helpers::auto();
             }
             node.flags.set(NodeFlags::INLINE_MIN_CONTENT,
                 matches!(width, CssSize::MinContent) && !style.writing_mode.is_vertical()
                 && style.clone_direction() == style::computed_values::direction::T::Ltr);
             node.flags.set(NodeFlags::GRID_MAX_CONTENT, grid && matches!(width, CssSize::MaxContent));
             node.flags.set(NodeFlags::GRID_AUTO_RATIO,
-                grid && node.style.aspect_ratio.is_some() && matches!(width, CssSize::Auto));
+                grid && lowered.aspect_ratio.is_some() && matches!(width, CssSize::Auto));
             use style::values::specified::box_::Float;
             let side = style.get_box().clone_float();
             node.flags.set(NodeFlags::AUTO_FLOAT, side.is_floating() && matches!(width, CssSize::Auto));
             node.flags.set(NodeFlags::FLOAT_LEFT, side == Float::Left);
             node.flags.set(NodeFlags::FLOAT_RIGHT, side == Float::Right);
-            if matches!(node.style.display, taffy::Display::Flex | taffy::Display::Grid)
+            if matches!(lowered.display, taffy::Display::Flex | taffy::Display::Grid)
                 && style.get_position().align_items.0 == style::values::specified::align::AlignFlags::LAST_BASELINE
             {
                 // Column flex has a horizontal cross axis. The synthesized
                 // last baseline falls back to the end of that axis.
-                node.style.align_items = Some(if !grid && matches!(node.style.flex_direction, taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse) {
+                lowered.align_items = Some(if !grid && matches!(lowered.flex_direction, taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse) {
                     taffy::AlignItems::End
                 } else { taffy::AlignItems::Baseline });
             }
@@ -482,20 +488,27 @@ impl BaseDocument {
                 && grid_child && !style.writing_mode.is_vertical()
             {
                 // A solitary last-baseline participant aligns at the row end.
-                node.style.align_self = Some(taffy::AlignItems::End);
+                lowered.align_self = Some(taffy::AlignItems::End);
             }
-            quantize_padding(&mut node.style.padding);
-            let width = node.style.size.width.into_raw();
+            quantize_padding(&mut lowered.padding);
+            if lowered.display == taffy::Display::Flex {
+                // Blink converts each fixed gap to LayoutUnit before distributing
+                // items. Keep percentages and calc expressions for resolution.
+                let gap = &mut lowered.gap;
+                quantize_length(&mut gap.width);
+                quantize_length(&mut gap.height);
+            }
+            let width = lowered.size.width.into_raw();
             if width.tag() == taffy::CompactLength::LENGTH_TAG {
-                node.style.size.width = taffy::style_helpers::length((width.value() * 64.0).trunc() / 64.0);
+                lowered.size.width = taffy::style_helpers::length((width.value() * 64.0).trunc() / 64.0);
             }
             // Resolve the opposing absolute insets on the CSS layout grid
             // before distributing the remaining width among flex children.
-            if node.style.position == taffy::Position::Absolute && node.style.align_self.is_none() {
-                node.style.align_self = absolute_baseline;
+            if lowered.position == taffy::Position::Absolute && lowered.align_self.is_none() {
+                lowered.align_self = absolute_baseline;
             }
-            if node.style.position == taffy::Position::Absolute && node.style.size.width.is_auto() {
-                let inset = &mut node.style.inset;
+            if lowered.position == taffy::Position::Absolute && lowered.size.width.is_auto() {
+                let inset = &mut lowered.inset;
                 if !inset.left.is_auto() && !inset.right.is_auto() {
                     for edge in [&mut inset.left, &mut inset.right] {
                         let raw = edge.into_raw();
@@ -505,7 +518,7 @@ impl BaseDocument {
                     }
                 }
             }
-            let margin = &mut node.style.margin;
+            let margin = &mut lowered.margin;
             for edge in [&mut margin.top, &mut margin.bottom, &mut margin.left, &mut margin.right] {
                 let raw = edge.into_raw();
                 if raw.tag() == taffy::CompactLength::LENGTH_TAG {
@@ -517,33 +530,36 @@ impl BaseDocument {
             use taffy::{AlignItems, Display, FlexDirection};
             // Taffy rows follow physical x. Horizontal RTL reverses the
             // main axis, including row-reverse and each wrapped line.
-            if node.style.display == Display::Flex && style.clone_direction() == Direction::Rtl {
-                node.style.flex_direction = match node.style.flex_direction {
+            if lowered.display == Display::Flex && style.clone_direction() == Direction::Rtl {
+                lowered.flex_direction = match lowered.flex_direction {
                     FlexDirection::Row => FlexDirection::RowReverse,
                     FlexDirection::RowReverse => FlexDirection::Row,
                     column => column,
                 };
             }
-            if node.style.display == Display::Flex
-                && matches!(node.style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+            if lowered.display == Display::Flex
+                && matches!(lowered.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
                 && style.clone_direction() == Direction::Rtl
             {
-                node.style.align_items = match node.style.align_items {
+                lowered.align_items = match lowered.align_items {
                     Some(AlignItems::Start | AlignItems::FlexStart) => Some(AlignItems::End),
                     Some(AlignItems::End | AlignItems::FlexEnd) => Some(AlignItems::Start),
                     other => other,
                 };
             }
-            if rtl_column && !node.style.size.width.is_auto()
-                && matches!(node.style.align_self, None | Some(AlignItems::Stretch))
+            if rtl_column && !lowered.size.width.is_auto()
+                && matches!(lowered.align_self, None | Some(AlignItems::Stretch))
             {
                 // A definite cross size makes stretch fall back to cross-start.
-                node.style.align_self = Some(AlignItems::End);
+                lowered.align_self = Some(AlignItems::End);
             }
             if baseline_column && style.writing_mode.is_vertical() && !style.writing_mode.is_vertical_lr()
-                && node.style.align_self.is_none() {
-                node.style.align_self = Some(AlignItems::End);
+                && lowered.align_self.is_none() {
+                lowered.align_self = Some(AlignItems::End);
             }
+            let cell = cfg!(feature = "headless-pdf")
+                && node.element_data().is_some_and(|el| el.name.local.as_ref() == "td");
+            node.style.set(lowered, cell.then_some(cells));
             node.display_constructed_as = style.clone_display();
             // }
 
@@ -608,7 +624,7 @@ impl BaseDocument {
         if let Some(mut children) = children {
             // Recursively call flush_styles_to_layout on each child
             for child in children.iter() {
-                self.flush_styles_to_layout(*child);
+                self.flush_subtree(*child, cells);
             }
 
             // If the node is a Flexbox or Grid node then sort by css order property
@@ -661,9 +677,13 @@ impl BaseDocument {
 
 pub(super) fn quantize_padding(padding: &mut taffy::Rect<taffy::LengthPercentage>) {
     for edge in [&mut padding.left, &mut padding.right, &mut padding.top, &mut padding.bottom] {
-        let raw = edge.into_raw();
-        if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-            *edge = taffy::style_helpers::length((raw.value() * 64.0).trunc() / 64.0);
-        }
+        quantize_length(edge);
+    }
+}
+
+fn quantize_length(edge: &mut taffy::LengthPercentage) {
+    let raw = edge.into_raw();
+    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+        *edge = taffy::style_helpers::length((raw.value() * 64.0).trunc() / 64.0);
     }
 }

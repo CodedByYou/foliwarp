@@ -126,7 +126,7 @@
 //! }
 //! ```
 //!
-use super::{Layout, LayoutInput, LayoutOutput, NodeId, RequestedAxis, RunMode, SizingMode};
+use super::{CacheLookup, ItemBaseline, Layout, LayoutInput, LayoutOutput, NodeId, RequestedAxis, RunMode, SizingMode};
 #[cfg(feature = "detailed_layout_info")]
 use crate::debug::debug_log;
 use crate::geometry::{AbsoluteAxis, Line, Size};
@@ -207,6 +207,16 @@ pub trait LayoutPartialTree: TraversePartialTree {
 
     /// Compute the specified node's size or full layout given the specified constraints
     fn compute_child_layout(&mut self, node_id: NodeId, inputs: LayoutInput) -> LayoutOutput;
+
+    /// The baseline `store_item_baseline` was given for this item. A host that
+    /// keeps the defaults has every item laid out twice in each nested grid
+    /// that aligns by baselines, so the time doubles with every level.
+    #[inline]
+    fn item_baseline(&mut self, _item: NodeId, _parent_size: Size<Option<f32>>) -> Option<ItemBaseline> { None }
+
+    /// Store the baseline of a grid item until its cache is cleared
+    #[inline]
+    fn store_item_baseline(&mut self, _item: NodeId, _baseline: ItemBaseline) {}
 }
 
 /// Trait used by the `compute_cached_layout` method which allows cached layout results to be stored and retrieved.
@@ -231,6 +241,22 @@ pub trait CacheTree {
         run_mode: RunMode,
         layout_output: LayoutOutput,
     );
+
+    /// Look up the result of any request, including one for the width alone.
+    /// A tree that keeps the default never stores an open height.
+    #[inline]
+    fn cache_lookup(&self, node_id: NodeId, inputs: &LayoutInput) -> CacheLookup {
+        self.cache_get(node_id, inputs.known_dimensions, inputs.available_space, inputs.run_mode)
+            .map_or(CacheLookup::Miss, CacheLookup::Hit)
+    }
+
+    /// Store the result of a request. Its height is NaN if it is still open.
+    #[inline]
+    fn cache_store_request(&mut self, node_id: NodeId, inputs: &LayoutInput, output: LayoutOutput) {
+        if !output.size.height.is_nan() {
+            self.cache_store(node_id, inputs.known_dimensions, inputs.available_space, inputs.run_mode, output);
+        }
+    }
 
     /// Clear all cache entries for the node
     fn cache_clear(&mut self, node_id: NodeId);
@@ -291,7 +317,9 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
 #[cfg(feature = "grid")]
 /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Grid layout
 pub trait LayoutGridContainer: LayoutPartialTree {
-
+    /// Whether skipping measurements of the items goes unnoticed. A request
+    /// for the width of the container then stops before it sizes the rows.
+    fn has_plain_items(&self, _node: NodeId) -> bool { false }
 
     /// Does the parent line need the first row's final baseline?
     fn exports_grid_baseline(&self, _node: NodeId) -> bool { false }
@@ -299,6 +327,11 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     /// Is this end-aligned grid item in the minor baseline group?
     fn grid_last_baseline(&self, _node: NodeId) -> bool { false }
 
+    /// A table may form a simple line once when the placement width
+    /// equals the measurement width and both passes are guaranteed.
+    fn prepare_table_cell(&mut self, _node: NodeId, _width: f32) -> Option<f32> { None }
+    /// Validated rectangular print rows. An empty slice denotes definite tracks.
+    fn regular_table_columns(&self) -> Option<&[(f32, f32)]> { None }
     /// Only the table adapter opts into intrinsic column interpolation.
     fn interpolate_table_columns(&self) -> bool { false }
     /// Whether the table adapter lays out columns right to left.

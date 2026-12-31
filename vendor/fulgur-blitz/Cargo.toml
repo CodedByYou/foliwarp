@@ -11,16 +11,20 @@ keywords = ["pdf", "html", "css", "converter"]
 categories = ["text-processing"]
 
 [features]
-chrome-print = ["blitz-dom/headless-pdf", "krilla/chrome-print"]
+mapped-system-fonts = ["fulgur-core/mapped-system-fonts"]
+compact-streams = ["krilla/compact-streams"]
+compact-pdf = ["compact-streams", "krilla/compact-pdf"]
+chrome-print = ["usvg/chrome-print", "blitz-dom/headless-pdf", "krilla/chrome-print"]
 ## Enable rayon-based thread parallelism in `Engine::render_batch`.
 parallel = ["dep:rayon"]
 
 [dependencies]
+libdeflater = "=1.26.1"
 libjpeg-turbo-rs = "0.8.0"
 skia-safe = { version = "=0.159.0", default-features = false, features = ["binary-cache"] }
 fulgur-core = { version = "0.41.0", path = "../fulgur-core" }
 rayon = { version = "1", optional = true }
-cssparser = "0.37"
+cssparser = "0.35"
 krilla = "0.7.0"
 krilla-svg = "0.7.0"
 usvg = "0.45"

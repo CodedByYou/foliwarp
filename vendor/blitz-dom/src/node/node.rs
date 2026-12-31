@@ -58,6 +58,8 @@ bitflags! {
         const JOIN_RIGHT = 1 << 12;
         const JOIN_TOP = 1 << 13;
         const COLLAPSED_CELL = 1 << 14;
+        // A generated box around the caption and table grid.
+        const CAPTION_WRAPPER = 1 << 15;
     }
 }
 
@@ -92,30 +94,52 @@ impl NodeFlags {
 
 /// Text and comment nodes need the default Taffy style but never receive
 /// computed element styles. Allocate only on first use outside the DOM slab.
-#[derive(Default, Debug)]
-pub struct NodeStyle(std::sync::OnceLock<Box<Style<Atom>>>);
+#[derive(Default, Debug, Clone)]
+pub struct NodeStyle(std::sync::OnceLock<std::sync::Arc<Style<Atom>>>);
 
 impl NodeStyle {
-    pub(crate) fn set(&mut self, value: Style<Atom>) {
-        if let Some(slot) = self.0.get_mut() {
-            **slot = value;
-        } else {
-            self.0 = std::sync::OnceLock::from(Box::new(value));
+    /// Local to one style flush. Compare the entire lowered style, including
+    /// percentages and writing-mode adjustments, before sharing. Any later
+    /// grid or border mutation detaches only the affected cell.
+    pub(crate) fn set(
+        &mut self,
+        value: Style<Atom>,
+        pool: Option<&mut Vec<std::sync::Arc<Style<Atom>>>>,
+    ) {
+        if let Some(styles) = pool.as_ref()
+            && let Some(existing) = styles.iter().find(|s| ***s == value)
+        {
+            self.0 = std::sync::OnceLock::from(existing.clone());
+            return;
         }
+        if let Some(slot) = self.0.get_mut().and_then(std::sync::Arc::get_mut) {
+            *slot = value;
+        } else {
+            self.0 = std::sync::OnceLock::from(std::sync::Arc::new(value));
+        }
+        if let Some(styles) = pool && styles.len() < 16 {
+            styles.push(self.0.get().unwrap().clone());
+        }
+    }
+}
+
+impl From<Style<Atom>> for NodeStyle {
+    fn from(value: Style<Atom>) -> Self {
+        Self(std::sync::OnceLock::from(std::sync::Arc::new(value)))
     }
 }
 
 impl std::ops::Deref for NodeStyle {
     type Target = Style<Atom>;
     fn deref(&self) -> &Self::Target {
-        self.0.get_or_init(Box::default)
+        self.0.get_or_init(std::sync::Arc::default)
     }
 }
 
 impl std::ops::DerefMut for NodeStyle {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.get_or_init(Box::default);
-        self.0.get_mut().unwrap()
+        self.0.get_or_init(std::sync::Arc::default);
+        std::sync::Arc::make_mut(self.0.get_mut().unwrap())
     }
 }
 
@@ -637,11 +661,16 @@ impl Node {
     }
 
     pub fn write_outer_html(&self, writer: &mut String) {
+        self.write_outer_with_viewport(writer, None);
+    }
+
+    pub(crate) fn write_outer_with_viewport(&self, writer: &mut String, viewport: Option<(f32, f32)>) {
         let has_children = !self.children.is_empty();
-        let current_color = self
-            .primary_styles()
-            .map(|style| style.clone_color())
-            .map(|color| color.to_css_string());
+        let current_color = || {
+            self.primary_styles()
+                .map(|style| style.clone_color())
+                .map(|color| color.to_css_string())
+        };
 
         match &self.data {
             NodeData::Document => {}
@@ -655,15 +684,17 @@ impl Node {
                 writer.push('<');
                 writer.push_str(&data.name.local);
 
+                if let Some((w,h)) = viewport {
+                    writer.push_str(&format!(" width=\"{w}\" height=\"{h}\""));
+                }
                 for attr in data.attrs() {
+                    if viewport.is_some() && matches!(attr.name.local.as_ref(), "width" | "height") { continue; }
                     writer.push(' ');
                     writer.push_str(&attr.name.local);
                     writer.push_str("=\"");
-                    #[allow(clippy::unnecessary_unwrap)] // Convert to if-let chain once stabilised
-                    if current_color.is_some() && attr.value.contains("currentColor") {
-                        let value = attr
-                            .value
-                            .replace("currentColor", current_color.as_ref().unwrap());
+                    let color = attr.value.contains("currentColor").then(current_color).flatten();
+                    if let Some(color) = color {
+                        let value = attr.value.replace("currentColor", &color);
                         encode_quoted_attribute_to_string(&value, writer);
                     } else {
                         encode_quoted_attribute_to_string(&attr.value, writer);

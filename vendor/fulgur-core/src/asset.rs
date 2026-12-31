@@ -2,6 +2,14 @@
 
 mod font_files;
 
+#[cfg(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts"))]
+mod mapped;
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts"))]
+pub use mapped::RegisteredFont;
+#[cfg(not(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts")))]
+pub type RegisteredFont = Vec<u8>;
+
 use crate::error::Error;
 use crate::error::Result;
 use std::collections::HashMap;
@@ -13,7 +21,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct AssetBundle {
     pub css: Vec<String>,
-    pub fonts: Vec<Arc<Vec<u8>>>,
+    pub fonts: Vec<Arc<RegisteredFont>>,
     pub images: HashMap<String, Arc<Vec<u8>>>,
     base_path_str: Option<String>,
     /// Running total of bytes accepted via [`Self::add_css`] /
@@ -288,8 +296,12 @@ impl AssetBundle {
         // See `try_push_css`'s `shrink_to_fit` comment — same rationale for
         // native Rust callers passing an over-capacity `Vec<u8>`.
         decoded.shrink_to_fit();
+        self.store_program(Arc::new(RegisteredFont::from(decoded)), charge)
+    }
+
+    fn store_program(&mut self, font: Arc<RegisteredFont>, charge: usize) -> Result<()> {
         self.font_total_bytes += charge;
-        self.fonts.push(Arc::new(decoded));
+        self.fonts.push(font);
         self.font_synced_len = self.fonts.len();
         Ok(())
     }

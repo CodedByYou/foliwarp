@@ -2,6 +2,9 @@
 
 #[path = "print_shadow.rs"]
 mod print_shadow;
+#[cfg(feature = "chrome-print")]
+#[path = "print_gradient.rs"]
+mod print_gradient;
 use std::sync::Arc;
 
 use krilla::mask::{Mask, MaskType};
@@ -502,10 +505,91 @@ pub fn draw_background(
     w: f32,
     h: f32,
 ) {
+    if let Some(parts) = &style.table_backgrounds {
+        for part in parts.iter() {
+            draw_background_color(canvas, &part.paint, x, y, w, h);
+            if !part.paint.background_layers.is_empty()
+                && let Some(clip) = build_rect_path(x, y, w, h)
+            {
+                let [dx, dy, width, height] = part.area;
+                for layer in part.paint.background_layers.iter().rev() {
+                    let area = (x + dx, y + dy, width, height);
+                    // A row/group is the shader's positioning area. Paint a cell-sized
+                    // rectangle directly to avoid a second, independently rounded clip.
+                    if cfg!(feature = "chrome-print")
+                        && let BgImageContent::LinearGradient { direction, stops, repeating } = &layer.content
+                        && !part.paint.has_radius()
+                        && compute_origin_rect(&part.paint, &layer.origin, area.0, area.1, width, height) == area
+                        && compute_clip_rect(&part.paint, &layer.clip, area.0, area.1, width, height) == area
+                        && resolve_gradient_size(&layer.size, width, height) == (width, height)
+                        && resolve_position(&layer.position_x, width, width) == 0.
+                        && resolve_position(&layer.position_y, height, height) == 0.
+                        && dx <= 0. && dy <= 0. && dx + width >= w && dy + height >= h
+                    {
+                        let [phase_x, phase_y] = part.unsnapped_offset;
+                        let angle = match direction {
+                            crate::draw_primitives::LinearGradientDirection::Angle(a) => *a,
+                            crate::draw_primitives::LinearGradientDirection::Corner(c) =>
+                                corner_to_angle_rad(*c, width, height),
+                        };
+                        #[cfg(feature = "chrome-print")]
+                        // Blink tests the unsnapped destination size against the
+                        // available tile before choosing its single-tile path.
+                        if !*repeating
+                            && ((layer.repeat_x == BgRepeat::Repeat && part.unsnapped_size[0] > width - phase_x)
+                               || (layer.repeat_y == BgRepeat::Repeat && part.unsnapped_size[1] > height - phase_y))
+                            && print_gradient::draw_table_tile(canvas.surface, &clip, angle, stops, (x-phase_x,y-phase_y,width,height), (x,y,w,h)).is_some()
+                        {
+                            continue;
+                        }
+                        // The source rectangle begins at the raw cell offset.
+                        // Skia intersects that rectangle with the image, then
+                        // maps the visible portion back to the snapped cell.
+                        let cw = w.min(width - phase_x);
+                        let ch = h.min(height - phase_y);
+                        let partial = if cw < w || ch < h {
+                            build_rect_path(x, y, cw, ch)
+                        } else {
+                            None
+                        };
+                        draw_linear_gradient(canvas.surface, angle, stops, *repeating,
+                            x - phase_x, y - phase_y, width, height, Some(partial.as_ref().unwrap_or(&clip)));
+                    } else {
+                        canvas.surface.push_clip_path(&clip, &krilla::paint::FillRule::default());
+                        draw_background_layer(canvas, &part.paint, layer, area.0, area.1, width, height);
+                        canvas.surface.pop();
+                    }
+                }
+            }
+        }
+    }
     draw_background_color(canvas, style, x, y, w, h);
     // Draw layers in reverse order (last declared = bottom-most)
     for layer in style.background_layers.iter().rev() {
         draw_background_layer(canvas, style, layer, x, y, w, h);
+    }
+    if let Some(radio) = style.checked_radio {
+        let mark = if radio {
+            let inset = w.min(h) * 0.22;
+            crate::draw_primitives::build_rounded_rect_path(
+                x+inset, y+inset, w-inset*2., h-inset*2., &[[w*0.28,h*0.28];4])
+        } else {
+            let mut path = krilla::geom::PathBuilder::new();
+            path.move_to(x+w*0.16, y+h*0.5);
+            for (a,b) in [(0.26,0.4),(0.43,0.57),(0.74,0.23),(0.85,0.33),(0.43,0.79)] {
+                path.line_to(x+w*a,y+h*b);
+            }
+            path.close();
+            path.finish()
+        };
+        if let Some(path) = mark {
+            canvas.surface.set_stroke(None);
+            canvas.surface.set_fill(Some(krilla::paint::Fill {
+                paint: krilla::color::rgb::Color::new(255,255,255).into(),
+                opacity: krilla::num::NormalizedF32::ONE, rule: Default::default(),
+            }));
+            canvas.surface.draw_path(&path);
+        }
     }
     for shadow in style.box_shadows.iter().rev().filter(|s| s.inset) {
         let [top,right,bottom,left] = style.border_widths.map(crate::units::Pt::to_f32);
@@ -538,8 +622,8 @@ fn draw_background_color(
         let shift = |i:usize| style.edge_delta[i] + if style.edge_phase[i] { 0.75 } else { 0. };
         (x + shift(3), w + shift(1) - shift(3))
     } else { (x,w) };
-    if style.has_radius() && let Some((path, local)) =
-        crate::draw_primitives::css_round_rect(canvas, style, x, y, w, h)
+    if style.has_radius() && let Some((path, local, _)) =
+        crate::draw_primitives::css_round_rect(canvas, style, x, y, w, h, false)
     {
         canvas.surface.set_fill(Some(krilla::paint::Fill {
             paint: krilla::color::rgb::Color::new(bg[0],bg[1],bg[2]).into(),
@@ -551,17 +635,7 @@ fn draw_background_color(
         else { canvas.surface.draw_print_marker(&path); }
         return;
     }
-    let path = if style.has_radius() {
-        crate::draw_primitives::rounded_border_path(style, x, y, w, h).or_else(||
-            crate::draw_primitives::build_rounded_rect_path(
-                x, y, w, h, &style.border_radii.map(|p| p.map(crate::units::Pt::to_f32)),
-            )
-        )
-    } else {
-        build_rect_path(x, y, w, h)
-    };
-
-    if let Some(path) = path {
+    let prepare = |canvas: &mut Canvas<'_, '_>| {
         canvas.surface.set_fill(Some(krilla::paint::Fill {
             paint: krilla::color::rgb::Color::new(bg[0], bg[1], bg[2]).into(),
             opacity: krilla::num::NormalizedF32::new(bg[3] as f32 / 255.0)
@@ -569,7 +643,20 @@ fn draw_background_color(
             rule: Default::default(),
         }));
         canvas.surface.set_stroke(None);
-        canvas.surface.draw_path(&path);
+    };
+    if style.has_radius() {
+        let path = crate::draw_primitives::rounded_border_path(style, x, y, w, h).or_else(||
+            crate::draw_primitives::build_rounded_rect_path(
+                x, y, w, h, &style.border_radii.map(|p| p.map(crate::units::Pt::to_f32)),
+            )
+        );
+        if let Some(path) = path {
+            prepare(canvas);
+            canvas.surface.draw_path(&path);
+        }
+    } else if let Some(rect) = krilla::geom::Rect::from_xywh(x, y, w, h) {
+        prepare(canvas);
+        canvas.surface.draw_rect(rect);
     }
 }
 
@@ -586,6 +673,28 @@ fn draw_background_layer(
     let (ox, oy, ow, oh) = compute_origin_rect(style, &layer.origin, x, y, w, h);
     let (cx, cy, cw, ch) = compute_clip_rect(style, &layer.clip, x, y, w, h);
     if cw <= 0.0 || ch <= 0.0 {
+        return;
+    }
+
+    #[cfg(feature = "chrome-print")]
+    if let BgImageContent::LinearGradient { direction, stops, repeating: false } = &layer.content
+        && !style.has_radius()
+        && (ox,oy,ow,oh) == (cx,cy,cw,ch)
+        && resolve_gradient_size(&layer.size,ow,oh) == (ow,oh)
+        && resolve_position(&layer.position_x,ow,ow) == 0.
+        && resolve_position(&layer.position_y,oh,oh) == 0.
+    {
+        let angle = match direction {
+            crate::draw_primitives::LinearGradientDirection::Angle(a) => *a,
+            crate::draw_primitives::LinearGradientDirection::Corner(c) => corner_to_angle_rad(*c,ow,oh),
+        };
+        // The bitmap uses PDF sample coordinates, before a reader applies
+        // the page transform. Cancel only the ordinary print scale here.
+        let k=(3.125_f64*0.23999999/0.75) as f32;
+        let restore=canvas.surface.cur_transform()==krilla::geom::Transform::from_scale(k,k);
+        if restore { canvas.surface.push_transform(&krilla::geom::Transform::from_scale(1./k,1./k)); }
+        draw_linear_gradient(canvas.surface,angle,stops,false,ox,oy,ow,oh,None);
+        if restore { canvas.surface.pop(); }
         return;
     }
 
@@ -675,6 +784,7 @@ fn draw_background_layer(
                         0.0,
                         grid.cell.0,
                         grid.cell.1,
+                                    None,
                     );
                 });
             };
@@ -702,6 +812,7 @@ fn draw_background_layer(
                                     *ty,
                                     *tw,
                                     *th,
+                                    None,
                                 );
                             }
                         }
@@ -717,6 +828,7 @@ fn draw_background_layer(
                                     *ty,
                                     *tw,
                                     *th,
+                                    None,
                                 );
                             }
                         }
@@ -997,6 +1109,31 @@ struct ResolvedStop {
     is_hint: bool,
 }
 
+// Blink separates the two intervals around an interpolation hint. The
+// shorter interval has two interior samples and the longer one has six.
+// Keep the hint itself as the midpoint and interpolate premultiplied colors.
+fn print_hint(a: ResolvedStop, hint: f32, b: ResolvedStop, mut emit: impl FnMut(f32, f32, f32)) {
+    let left = hint - a.pos;
+    let right = b.pos - hint;
+    if left == right { return; }
+    if left <= 0. { emit(a.pos,1.,b.rgba[3] as f32); return; }
+    if right <= 0. { emit(b.pos,0.,a.rgba[3] as f32); return; }
+    let width = b.pos - a.pos;
+    let exponent = 0.5f32.ln() / (left / width).ln();
+    for k in 0..9 {
+        let pos = match (left > right, k) {
+            (true, 0..=6) => a.pos + left * ((k + 7) as f32 / 13.),
+            (true, _) => hint + right * ((k - 6) as f32 / 3.),
+            (false, 0..=1) => a.pos + left * ((k + 1) as f32 / 3.),
+            (false, _) => hint + right * ((k - 2) as f32 / 13.),
+        };
+        let t = ((pos - a.pos) / width).clamp(0.,1.).powf(exponent);
+        let alpha = (1. - t) * a.rgba[3] as f32 + t * b.rgba[3] as f32;
+        let mix = if alpha > 0. { t * b.rgba[3] as f32 / alpha } else { t };
+        emit(pos, mix, alpha);
+    }
+}
+
 /// CSS Images 3 §3.5.3 の interpolation hint を 8 個の中間 stop に展開する。
 ///
 /// 入力契約:
@@ -1007,7 +1144,12 @@ struct ResolvedStop {
 /// アルゴリズム: hint 位置 H_norm に対し exponent = log(0.5) / log(H_norm)、
 /// 隣接 stop 間で t 等間隔の N=8 サンプル位置 / t.powf(exponent) で色補間。
 /// `H_norm == 0.5` のとき exponent=1.0 で線形 (no-op、8 stop は冗長だが正しい)。
+#[cfg(test)]
 fn expand_interpolation_hints(stops: Vec<ResolvedStop>) -> Vec<(f32, [u8; 4])> {
+    expand_hints(stops, false)
+}
+
+fn expand_hints(stops: Vec<ResolvedStop>, print: bool) -> Vec<(f32, [u8; 4])> {
     const N_SAMPLES: usize = 8;
     const EPS: f32 = 1e-4;
 
@@ -1040,6 +1182,15 @@ fn expand_interpolation_hints(stops: Vec<ResolvedStop>) -> Vec<(f32, [u8; 4])> {
             continue;
         }
 
+        if print {
+            print_hint(a, s.pos, b, |pos,mix,alpha| {
+                let channel = |c: usize| lerp_u8(a.rgba[c],b.rgba[c],mix);
+                out.push((pos,[channel(0),channel(1),channel(2),alpha.round() as u8]));
+            });
+            i += 1;
+            continue;
+        }
+
         let h_norm = ((s.pos - a.pos) / span).clamp(EPS, 1.0 - EPS);
         let exponent = 0.5_f32.ln() / h_norm.ln();
 
@@ -1058,6 +1209,46 @@ fn expand_interpolation_hints(stops: Vec<ResolvedStop>) -> Vec<(f32, [u8; 4])> {
         i += 1;
     }
     out
+}
+
+// PDF shadings interpolate unassociated RGB and opacity independently.
+// Insert the limiting colour at transparent endpoints. Sample nonlinear
+// intervals with Stylo, bounding expansion for large lists of stops.
+fn pdf_color_stops(stops: Vec<(f32, [u8; 4])>) -> Vec<(f32, [u8; 4])> {
+    use style::color::{
+        AbsoluteColor,
+        mix::{ColorInterpolationMethod, mix},
+    };
+    use style::values::generics::color::ColorMixFlags;
+    if stops.len() < 2 || stops.iter().all(|s| s.1[3] == 255) {
+        return stops;
+    }
+    let method = ColorInterpolationMethod::srgb();
+    let absolute = |c: [u8; 4]| AbsoluteColor::srgb_legacy(c[0], c[1], c[2], c[3] as f32 / 255.);
+    let subdivisions = (4096 / stops.len()).clamp(1, 32);
+    let mut result = Vec::with_capacity(stops.len());
+    for pair in stops.windows(2) {
+        let [(a, mut left), (b, mut right)] = [pair[0], pair[1]];
+        if left[3] == 0 {
+            left[..3].copy_from_slice(&right[..3]);
+        }
+        if right[3] == 0 {
+            right[..3].copy_from_slice(&left[..3]);
+        }
+        if result.last() != Some(&(a, left)) {
+            result.push((a, left));
+        }
+        if b > a && left[..3] != right[..3] && left[3] != right[3] {
+            let (l, r) = (absolute(left), absolute(right));
+            for i in 1..subdivisions {
+                let t = i as f32 / subdivisions as f32;
+                let c = mix(method, &l, 1. - t, &r, t, ColorMixFlags::empty());
+                result.push((a + (b - a) * t, crate::convert::style::absolute_to_rgba(c)));
+            }
+        }
+        result.push((b, right));
+    }
+    result
 }
 
 /// Resolve `Vec<GradientStop>` (length / fraction / auto 混在) を krilla の
@@ -1082,6 +1273,15 @@ fn resolve_gradient_stops(
     stops: &[crate::draw_primitives::GradientStop],
     line_length: Px,
     repeating: bool,
+) -> Option<Vec<krilla::paint::Stop>> {
+    resolve_stops_for_output(stops, line_length, repeating, false)
+}
+
+fn resolve_stops_for_output(
+    stops: &[crate::draw_primitives::GradientStop],
+    line_length: Px,
+    repeating: bool,
+    sampled: bool,
 ) -> Option<Vec<krilla::paint::Stop>> {
     use crate::draw_primitives::GradientStopPosition;
 
@@ -1174,10 +1374,65 @@ fn resolve_gradient_stops(
         })
         .collect();
 
-    // CSS Images 3 §3.5.3 interpolation hint expansion. `is_hint=true` の
-    // marker stop を 8 個の中間 stop (累乗カーブ) に展開する。hint を含まない
-    // 入力は素通り。
-    let after_hints: Vec<(f32, [u8; 4])> = expand_interpolation_hints(resolved);
+    // In-range opaque stops need neither alpha fixup nor stop clipping.
+    // Blink interpolates the nine samples as floats, then Skia rounds only
+    // when emitting C0 and C1. Leave all other colors on their original path.
+    #[cfg(feature = "chrome-print")]
+    if !repeating
+        && resolved.iter().any(|s| s.is_hint)
+        && resolved
+            .iter()
+            .all(|s| (0.0..=1.0).contains(&s.pos) && (s.is_hint || s.rgba[3] == 255))
+        && resolved.first()?.pos == 0.
+        && resolved.last()?.pos == 1.
+        && !resolved.first()?.is_hint
+        && !resolved.last()?.is_hint
+        && resolved
+            .windows(2)
+            .all(|w| w[0].pos < w[1].pos && !(w[0].is_hint && w[1].is_hint))
+    {
+        use krilla::{num::NormalizedF32, paint::Stop};
+        let mut result = Vec::with_capacity(resolved.len() + 8);
+        for (i, s) in resolved.iter().enumerate() {
+            if !s.is_hint {
+                let [r, g, b, _] = s.rgba;
+                result.push(Stop {
+                    offset: NormalizedF32::new(s.pos)?,
+                    color: krilla::color::rgb::Color::new(r, g, b).into(),
+                    opacity: NormalizedF32::ONE,
+                });
+                continue;
+            }
+            let (a, b) = (resolved[i - 1], resolved[i + 1]);
+            print_hint(a, s.pos, b, |pos, weight, _| {
+                let rgb = [0, 1, 2].map(|c| {
+                    let value = (1. - weight) * a.rgba[c] as f32 + weight * b.rgba[c] as f32;
+                    NormalizedF32::new((value / 255.).clamp(0., 1.)).unwrap_or(NormalizedF32::ZERO)
+                });
+                result.push(Stop {
+                    offset: NormalizedF32::new(pos).unwrap_or(NormalizedF32::ZERO),
+                    color: krilla::color::Color::InterpolatedRgb(rgb),
+                    opacity: NormalizedF32::ONE,
+                });
+            });
+        }
+        return Some(result);
+    }
+    let mut expanded = expand_hints(resolved, cfg!(feature = "chrome-print"));
+    // The vector approximation inserts rounded colors between stops. A
+    // premultiplying sampler must instead see the original in-range stops.
+    let after_hints = if sampled && expanded.iter().all(|(p, _)| (0.0..=1.0).contains(p)) {
+        // Invisible RGB cannot contribute to premultiplied samples. Use
+        // one cache key for transparent and colored zero-alpha endpoints.
+        for (_, c) in &mut expanded {
+            if c[3] == 0 {
+                *c = [0; 4];
+            }
+        }
+        expanded
+    } else {
+        pdf_color_stops(expanded)
+    };
 
     // hint 展開は stop を減らしうる: `is_hint` だけの入力 (convert 段の
     // validation を通らない直接構築) は全 marker が defensively skip されて
@@ -1310,6 +1565,7 @@ fn draw_linear_gradient(
     oy: f32,
     ow: f32,
     oh: f32,
+    cell: Option<&krilla::geom::Path>,
 ) {
     if ow <= 0.0 || oh <= 0.0 || stops.len() < 2 {
         return;
@@ -1342,16 +1598,37 @@ fn draw_linear_gradient(
     // `px / line_length` で fraction 化するので、line_length も CSS px に揃える。
     // (例: 400px box → length = 300pt → px 換算で 400 → 50px / 400 = 0.125)
     let length_px = length.as_pt().in_px();
+    // CSS gradient endpoints are relative to the painted tile. Axis
+    // directions use exact coordinates, without trigonometric residuals.
+    let (x1,y1,x2,y2,transform) = if cfg!(feature = "chrome-print") {
+        let (w,h)=(ow/0.75, oh/0.75);
+        let coords = match angle_rad.to_degrees().rem_euclid(360.) {
+            0. => (0.,h,0.,0.),
+            90. => (0.,0.,w,0.),
+            180. => (0.,0.,0.,h),
+            270. => (w,0.,0.,0.),
+            _ => ((x1-ox)/0.75,(y1-oy)/0.75,(x2-ox)/0.75,(y2-oy)/0.75),
+        };
+        (coords.0,coords.1,coords.2,coords.3,krilla::geom::Transform::from_row(0.75,0.,0.,0.75,ox,oy))
+    } else {
+        (x1,y1,x2,y2,krilla::geom::Transform::default())
+    };
+    #[cfg(feature = "chrome-print")]
+    if cell.is_none()
+        && !repeating
+        && (x1 == x2 || y1 == y2)
+        && stops.iter().any(|s| !s.is_hint && s.rgba[3] < 255)
+        && let Some(sampled) = resolve_stops_for_output(stops, length_px, false, true)
+        && print_gradient::draw_print_fade(surface, &sampled, (x1, y1, x2, y2), (ox, oy, ow, oh))
+    {
+        return;
+    }
     let Some(krilla_stops) = resolve_gradient_stops(stops, length_px, repeating) else {
         return;
     };
 
     let lg = krilla::paint::LinearGradient {
-        x1,
-        y1,
-        x2,
-        y2,
-        transform: krilla::geom::Transform::default(),
+        x1, y1, x2, y2, transform,
         spread_method: krilla::paint::SpreadMethod::Pad,
         stops: krilla_stops,
         anti_alias: false,
@@ -1371,11 +1648,11 @@ fn draw_linear_gradient(
     // those areas. Draw the origin rect — the caller's already-pushed
     // clip_path bounds it, so what's rendered is `origin ∩ clip`, which is
     // the spec-correct visible region.
-    let Some(rect_path) = build_rect_path(ox, oy, ow, oh) else {
-        surface.set_fill(None);
-        return;
-    };
-    surface.draw_path(&rect_path);
+    if let Some(cell) = cell {
+        surface.draw_gradient_rect(cell);
+    } else if let Some(rect_path) = build_rect_path(ox, oy, ow, oh) {
+        surface.draw_gradient_rect(&rect_path);
+    }
     // Don't leak the gradient paint to the next draw on this surface.
     surface.set_fill(None);
 }
@@ -1798,7 +2075,8 @@ fn draw_gradient_tiling_pattern(
     grid: UniformGrid,
     paint_in_cell: impl FnOnce(&mut krilla::surface::Surface<'_>, f32, f32),
 ) {
-    let mut sb = canvas.surface.stream_builder();
+    let place = krilla::geom::Transform::from_translate(grid.origin.0, grid.origin.1);
+    let mut sb = canvas.surface.cell_builder(place);
     {
         let mut ps = sb.surface();
         paint_in_cell(&mut ps, grid.cell.0, grid.cell.1);
@@ -1808,7 +2086,7 @@ fn draw_gradient_tiling_pattern(
 
     let pattern = krilla::paint::Pattern {
         stream,
-        transform: krilla::geom::Transform::from_translate(grid.origin.0, grid.origin.1),
+        transform: place,
         width: grid.step.0,
         height: grid.step.1,
     };
@@ -2650,6 +2928,7 @@ mod tests {
         assert_eq!(
             resolve_lp(&BgLengthPercentage::Length(42.0_f32.as_pt()), 200.0),
             42.0
+                                    None,
         );
     }
 

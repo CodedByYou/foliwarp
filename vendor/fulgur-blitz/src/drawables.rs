@@ -47,6 +47,7 @@ pub type NodeId = usize;
 ///   byte layout.
 #[derive(Debug, Clone)]
 pub struct TrackedMap<V> {
+    packed: Option<Box<Packed<V>>>,
     map: BTreeMap<NodeId, V>,
     /// Append-only log of every key passed to `insert`, in call order. May
     /// contain duplicates when a key is re-inserted (overwritten); readers of
@@ -58,31 +59,144 @@ impl<V> Default for TrackedMap<V> {
     fn default() -> Self {
         Self {
             map: BTreeMap::new(),
+            packed: None,
             order: Vec::new(),
         }
     }
 }
 
-impl<V> std::ops::Deref for TrackedMap<V> {
+// Keep large print-only block and paragraph entries in allocation-sized
+// chunks. Node ids are sparse (including text leaves not painted separately).
+// The index holds a one-based slot for each live id. Iterating this index,
+// rather than allocation order, preserves the original sorted key order.
+const CHUNK: usize = 128;
+
+#[derive(Debug, Clone)]
+struct Packed<V> {
+    slots: Vec<u32>,
+    chunks: Vec<Vec<(NodeId, V)>>,
+    len: usize,
+    view: std::sync::OnceLock<BTreeMap<NodeId, V>>,
+}
+
+impl<V> Packed<V> {
+    fn slot(&self, key: NodeId) -> Option<usize> {
+        (*self.slots.get(key)? as usize).checked_sub(1)
+    }
+
+    fn entry(&self, slot: usize) -> &(NodeId, V) {
+        &self.chunks[slot / CHUNK][slot % CHUNK]
+    }
+
+    fn insert(&mut self, key: NodeId, value: V) -> Option<V> {
+        self.view.take();
+        if let Some(slot) = self.slot(key) {
+            let old = &mut self.chunks[slot / CHUNK][slot % CHUNK].1;
+            return Some(std::mem::replace(old, value));
+        }
+        if self.len % CHUNK == 0 {
+            self.chunks.push(Vec::with_capacity(CHUNK));
+        }
+        self.chunks[self.len / CHUNK].push((key, value));
+        self.len += 1;
+        self.slots[key] = self.len as u32;
+        None
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (&NodeId, &V)> {
+        self.slots.iter().filter_map(|&index| {
+            let (id, value) = self.entry((index as usize).checked_sub(1)?);
+            Some((id, value))
+        })
+    }
+}
+
+// Preserve a read-only BTreeMap view for external callers using the full
+// map API. Rendering uses direct lookup and never builds this copy.
+impl<V: Clone> std::ops::Deref for TrackedMap<V> {
     type Target = BTreeMap<NodeId, V>;
     fn deref(&self) -> &Self::Target {
-        &self.map
+        match &self.packed {
+            None => &self.map,
+            Some(p) => p.view.get_or_init(|| p.iter().map(|(&id, v)| (id, v.clone())).collect()),
+        }
     }
 }
 
 impl<V> TrackedMap<V> {
-    /// Insert `value` for `key`, recording the insertion in the order log.
-    /// Deliberately shadows `BTreeMap::insert` (otherwise reachable only via a
-    /// `DerefMut` this type intentionally does not provide) so every
-    /// insertion — current or future — is logged automatically.
+    pub(crate) fn index_nodes(&mut self, count: usize) {
+        debug_assert!(self.is_empty());
+        self.packed = Some(Box::new(Packed {
+            slots: vec![0; count],
+            chunks: Vec::new(),
+            len: 0,
+            view: Default::default(),
+        }));
+    }
+
+    /// End of conversion only, once no insertion marks can be rolled
+    /// back. Keep page furniture and remove the preview-only body.
+    pub(crate) fn discard_preview(&mut self, discarded: &[bool]) {
+        let keep = |id: &NodeId| !discarded.get(*id).copied().unwrap_or(false);
+        self.order.retain(keep);
+        if let Some(old) = self.packed.take() {
+            self.map.extend(old.chunks.into_iter().flatten().filter(|(id, _)| keep(id)));
+        } else {
+            self.map.retain(|id, _| keep(id));
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.packed.as_ref().map_or(self.map.len(), |p| p.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, key: &NodeId) -> Option<&V> {
+        if let Some(p) = &self.packed {
+            return Some(&p.entry(p.slot(*key)?).1);
+        }
+        self.map.get(key)
+    }
+
+    pub fn contains_key(&self, key: &NodeId) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&NodeId, &V)> {
+        self.map.iter().chain(self.packed.iter().flat_map(|p| p.iter()))
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
+        self.iter().map(|(_, v)| v)
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &NodeId> {
+        self.iter().map(|(id, _)| id)
+    }
+
     pub fn insert(&mut self, key: NodeId, value: V) -> Option<V> {
         self.order.push(key);
+        if let Some(p) = &mut self.packed {
+            if key < p.slots.len() {
+                return p.insert(key, value);
+            }
+            // A synthetic id outside the known dense domain should never
+            // force allocation proportional to that id.
+            let old = self.packed.take().unwrap();
+            self.map.extend(old.chunks.into_iter().flatten());
+        }
         self.map.insert(key, value)
     }
 
-    /// Mutable access to an existing entry's value. Adds no key, so it is not
-    /// logged. Returns `None` when `key` is absent.
     pub fn get_mut(&mut self, key: &NodeId) -> Option<&mut V> {
+        if let Some(p) = &mut self.packed {
+            let slot = p.slot(*key)?;
+            p.view.take();
+            return Some(&mut p.chunks[slot / CHUNK][slot % CHUNK].1);
+        }
         self.map.get_mut(key)
     }
 
@@ -184,6 +298,8 @@ impl std::fmt::Debug for ParagraphEntry {
 pub struct ImageEntry {
     /// Fit inside the resolved content box without stretching the raster.
     pub contain: bool,
+    /// Preserve the aspect ratio and clip the excess to the content box.
+    pub cover: bool,
     pub object_position: [f32; 2],
     pub origin_x: f32,
     /// CSS px lost to snapping the positioned box before object-fit.
@@ -343,6 +459,8 @@ pub struct ParagraphSlicesEntry {
 /// One column-bound slice of a paragraph rendered inside a multicol.
 #[derive(Clone)]
 pub struct ParagraphSlice {
+    /// Physical sheet for a page-local slice, or None for a continuous track.
+    pub page: Option<u32>,
     /// Slice top-left in PDF pt, relative to the multicol container's
     /// border-box top-left. Render adds the container's body-relative
     /// position to obtain final page coordinates.
@@ -449,6 +567,10 @@ pub struct Drawables {
     /// and `body_offset_pt` for the margin offset), then skipping
     /// body in the main dispatch loop to avoid double-painting.
     pub body_id: Option<NodeId>,
+    pub(crate) body_line_overhang: bool,
+    pub(crate) body_paint_containment: bool,
+    pub(crate) body_end_child: Option<NodeId>,
+    pub(crate) root_or_body_contained: bool,
     pub(crate) body_float_context: bool,
     pub block_styles: TrackedMap<BlockEntry>,
     pub paragraphs: TrackedMap<ParagraphEntry>,
@@ -466,6 +588,7 @@ pub struct Drawables {
     // Plain visible overflow and its next in-flow sibling. The page
     // painter validates scope and adjacency before moving any background.
     pub(crate) visible_overflow: Vec<(NodeId, NodeId)>,
+    pub(crate) cell_line_fragments: std::collections::BTreeMap<NodeId, Vec<crate::pagination_layout::Fragment>>,
     pub split_cells: std::collections::BTreeSet<NodeId>,
     // Separate-border frames crossing a physical break inside a row.
     pub(crate) split_row_frames: std::collections::BTreeSet<NodeId>,
@@ -524,6 +647,10 @@ impl Default for Drawables {
             continued_table_end: None,
             root_id: None,
             body_id: None,
+            body_line_overhang: false,
+            body_paint_containment: false,
+            body_end_child: None,
+            root_or_body_contained: false,
             body_float_context: false,
             block_styles: TrackedMap::default(),
             paragraphs: TrackedMap::default(),
@@ -531,6 +658,7 @@ impl Default for Drawables {
             column_boxes: BTreeMap::new(),
             anonymous_order: Vec::new(),
             visible_overflow: Vec::new(),
+            cell_line_fragments: Default::default(),
             split_cells: std::collections::BTreeSet::new(),
             split_row_frames: std::collections::BTreeSet::new(),
             paragraph_slices: BTreeMap::new(),
@@ -648,6 +776,31 @@ mod tests {
     use super::*;
     use crate::paragraph::ShapedLine;
     use crate::units::F32Units;
+
+    #[test]
+    fn packed_cells_preserve_order_overwrites_and_sparse_fallback() {
+        let mut cells = TrackedMap::default();
+        cells.index_nodes(4096);
+        let mut reference = BTreeMap::new();
+        for t in 0..900 {
+            let id = t * 71 % 701;
+            assert_eq!(cells.insert(id, t), reference.insert(id, t));
+        }
+        assert_eq!(cells.len(), reference.len());
+        assert_eq!(cells.mark(), 900);
+        assert!(cells.iter().eq(reference.iter()));
+        assert!(cells.values().rev().eq(reference.values().rev()));
+        assert_eq!(&*cells, &reference);
+        *cells.get_mut(&13).unwrap() = 1001;
+        reference.insert(13, 1001);
+        assert_eq!(&*cells, &reference);
+        let synthetic = usize::MAX / 2;
+        cells.insert(synthetic, 1002);
+        reference.insert(synthetic, 1002);
+        assert!(cells.packed.is_none());
+        assert_eq!(cells.since(900), &[synthetic]);
+        assert_eq!(&*cells, &reference);
+    }
 
     #[test]
     fn drawables_default_is_empty() {
@@ -871,6 +1024,7 @@ mod tests {
     #[test]
     fn paragraph_slice_debug_shows_all_field_names() {
         let slice = ParagraphSlice {
+            page: None,
             origin_pt: (10.0_f32.as_pt(), 20.0_f32.as_pt()),
             size_pt: (100.0_f32.as_pt(), 30.0_f32.as_pt()),
             lines: Vec::new(),
@@ -898,6 +1052,7 @@ mod tests {
             items: Vec::new(),
         };
         let slice = ParagraphSlice {
+            page: None,
             origin_pt: (5.0_f32.as_pt(), 8.0_f32.as_pt()),
             size_pt: (200.0_f32.as_pt(), 15.0_f32.as_pt()),
             lines: vec![one_line],
@@ -923,6 +1078,7 @@ mod tests {
     #[test]
     fn paragraph_slice_clone_preserves_all_fields() {
         let original = ParagraphSlice {
+            page: None,
             origin_pt: (3.0_f32.as_pt(), 7.0_f32.as_pt()),
             size_pt: (50.0_f32.as_pt(), 12.0_f32.as_pt()),
             lines: Vec::new(),

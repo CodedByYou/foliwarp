@@ -1,3 +1,4 @@
+mod support;
 use foliwarp::{AssetBundle, render};
 use std::sync::Barrier;
 
@@ -21,8 +22,8 @@ fn workers_sharing_a_font_keep_glyph_order_and_pdf_mappings_independent() {
     let cases = ["•▪◦", "▪•◦", "◦▪•", "◦•▪", "•▪•", "•▪", "•▪▸▾◂◦", "• ▪▸▾◂◦"];
     let expected = cases.map(|text| print(&fonts(), text));
     for (i, pdf) in expected.iter().enumerate() {
-        assert!(pdf.windows(9).any(|part| part == b"/FontFile"));
-        assert!(pdf.windows(7).any(|part| part == b"/CIDSet"));
+        assert!(support::objects(&pdf).windows(9).any(|part| part == b"/FontFile"));
+        assert!(support::objects(&pdf).windows(7).any(|part| part == b"/CIDSet"));
         assert!(!expected[..i].contains(pdf));
     }
 

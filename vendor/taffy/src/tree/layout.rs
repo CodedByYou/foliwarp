@@ -136,6 +136,14 @@ pub struct LayoutInput {
 }
 
 impl LayoutInput {
+    /// The caller reads nothing but the width of the result
+    #[inline(always)]
+    pub fn width_only(&self) -> bool {
+        self.run_mode == RunMode::ComputeSize && self.axis == RequestedAxis::Horizontal
+    }
+}
+
+impl LayoutInput {
     /// A LayoutInput that can be used to request hidden layout
     pub const HIDDEN: LayoutInput = LayoutInput {
         // The important property for hidden layout
@@ -212,6 +220,12 @@ impl LayoutOutput {
     /// Construct a `LayoutOutput` from just the container and content sizes
     pub fn from_sizes(size: Size<f32>, content_size: Size<f32>) -> Self {
         Self::from_sizes_and_baselines(size, content_size, Point::NONE)
+    }
+
+    /// A measurement that settled the width without computing the height.
+    /// NaN keeps the cache from serving it to a caller that needs both.
+    pub(crate) fn from_width(width: f32) -> Self {
+        Self::from_outer_size(Size { width, height: f32::NAN })
     }
 
     /// Construct a `LayoutOutput` from just the container's size.

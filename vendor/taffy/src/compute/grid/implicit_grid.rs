@@ -30,29 +30,31 @@ pub(crate) fn compute_grid_size_estimate<'a, S: GridItemStyle + 'a>(
     //   - The explicit track counts
     //   - The origin-zero coordinate min and max grid line variables
     let negative_implicit_inline_tracks = col_min.implied_negative_implicit_tracks();
-    let explicit_inline_tracks = explicit_col_count;
+    let explicit_inline_tracks = u32::from(explicit_col_count);
     let mut positive_implicit_inline_tracks = col_max.implied_positive_implicit_tracks(explicit_col_count);
     let negative_implicit_block_tracks = row_min.implied_negative_implicit_tracks();
-    let explicit_block_tracks = explicit_row_count;
+    let explicit_block_tracks = u32::from(explicit_row_count);
     let mut positive_implicit_block_tracks = row_max.implied_positive_implicit_tracks(explicit_row_count);
 
     // In each axis, adjust positive track estimate if any items have a span that does not fit within
     // the total number of tracks in the estimate
+    let col_max_span = u32::from(col_max_span);
     let tot_inline_tracks = negative_implicit_inline_tracks + explicit_inline_tracks + positive_implicit_inline_tracks;
     if tot_inline_tracks < col_max_span {
         positive_implicit_inline_tracks = col_max_span - explicit_inline_tracks - negative_implicit_inline_tracks;
     }
 
+    let row_max_span = u32::from(row_max_span);
     let tot_block_tracks = negative_implicit_block_tracks + explicit_block_tracks + positive_implicit_block_tracks;
     if tot_block_tracks < row_max_span {
         positive_implicit_block_tracks = row_max_span - explicit_block_tracks - negative_implicit_block_tracks;
     }
 
     let column_counts =
-        TrackCounts::from_raw(negative_implicit_inline_tracks, explicit_inline_tracks, positive_implicit_inline_tracks);
+        TrackCounts::from_raw(negative_implicit_inline_tracks, explicit_col_count, positive_implicit_inline_tracks);
 
     let row_counts =
-        TrackCounts::from_raw(negative_implicit_block_tracks, explicit_block_tracks, positive_implicit_block_tracks);
+        TrackCounts::from_raw(negative_implicit_block_tracks, explicit_row_count, positive_implicit_block_tracks);
 
     (column_counts, row_counts)
 }

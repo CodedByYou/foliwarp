@@ -84,3 +84,38 @@ fn percentage_tracks_are_resolved_before_mirroring() {
     assert_eq!(draw("32%"), draw("78.703125px"));
     assert_ne!(draw("32%"), draw("33%"));
 }
+
+#[test]
+fn nested_baseline_probes_preserve_the_final_width_and_following_row() {
+    // The outer grid asks the inner group for a baseline at min-content
+    // width before laying it out at its assigned width.
+    let body = "<main><section><div>one two three four five six seven eight nine</div>\
+                <div>side</div></section><div>peer</div></main><footer></footer>";
+    let draw = |tracks: &str| {
+        pdf(
+            &format!(
+                "body{{font:12px/18px sans-serif}}main,section{{display:grid;align-items:baseline}}\
+                 main{{grid-template-columns:220px 80px}}section{{grid-template-columns:{tracks}}}\
+                 footer{{height:8px;background:green}}"
+            ),
+            body,
+        )
+    };
+    assert_eq!(draw("1fr 1fr"), draw("110px 110px"));
+    assert_ne!(draw("1fr 1fr"), draw("60px 160px"));
+}
+
+#[test]
+fn plain_grid_width_measurement_does_not_supply_a_height() {
+    let draw = |tracks: &str| {
+        let css = format!(
+            "main{{display:grid;grid-template-columns:1fr}}\
+             section{{display:grid;align-items:baseline;grid-template-columns:{tracks}}}\
+             div{{font:11px/16px sans-serif}}div+div{{font-size:18px}}\
+             footer{{height:10px;background:red}}"
+        );
+        pdf(&css, "<main><section><div>line one<br>line two<br>line three</div>\
+                   <div>next</div></section></main><footer></footer>")
+    };
+    assert_eq!(draw("repeat(2,1fr)"), draw("150px 150px"));
+}

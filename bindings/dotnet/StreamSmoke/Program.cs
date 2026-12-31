@@ -16,9 +16,18 @@ static void Expect<T>(Action action) where T : Exception
 if (args.Length == 0) throw new ArgumentException("Pass at least one font path");
 using var renderer = new FoliwarpRenderer(args);
 const string small = "<!doctype html><p>Invoice 123</p>";
-string large = "<!doctype html><style>body {font: 16px Arial} p {break-after:page}</style>" +
-    string.Concat(Enumerable.Range(0, 150).Select(i => $"<p>Invoice {i} · فاتورة</p>"));
-var expected = renderer.Render(large);
+// Build a multi-chunk input even when font subsetting or compression
+// makes a particular page count fit in one callback.
+string large;
+byte[] expected;
+int pages = 150;
+do
+{
+    large = "<!doctype html><style>body {font: 16px Arial} p {break-after:page}</style>" +
+        string.Concat(Enumerable.Range(0, pages).Select(i => $"<p>Invoice {i} · فاتورة</p>"));
+    expected = renderer.Render(large);
+    pages *= 2;
+} while (expected.Length <= 65536 && pages <= 1200);
 Check(expected.Length > 65536);
 
 using (var output = new Sink())
@@ -87,6 +96,42 @@ using (var output = new AsyncSink())
     await renderer.RenderToAsync(large, output);
     Check(output.Writes > 1 && output.CanWrite && output.Bytes.SequenceEqual(expected));
 }
+// Reenter on the same thread during a native callback.
+using (var nested = new MemoryStream())
+using (var outer = new AsyncSink
+{
+    Gate = Task.CompletedTask,
+    AfterFirst = () => renderer.RenderToAsync(small, nested).GetAwaiter().GetResult()
+})
+{
+    await renderer.RenderToAsync(large, outer);
+    Check(nested.ToArray().SequenceEqual(renderer.Render(small)));
+    Check(outer.Bytes.SequenceEqual(expected));
+}
+
+// Simulate a reader that has accepted no bytes by the time native output
+// finishes. Each request owns its storage until the stream consumes it.
+var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using (var stalled = new AsyncSink { Gate = gate.Task })
+using (var cancelled = new AsyncSink { Gate = gate.Task })
+using (var broken = new AsyncSink { Gate = gate.Task, FailOn = 1 })
+using (var stop = new CancellationTokenSource())
+{
+    Task ready = renderer.RenderToAsync(large, stalled);
+    Task abort = renderer.RenderPagedJsToAsync(large, cancelled, stop.Token);
+    Task fail = renderer.RenderToAsync(large, broken);
+    Check(!ready.IsCompleted && stalled.Starts == 1 && cancelled.Starts == 1 && broken.Starts == 1);
+    stop.Cancel();
+    await ExpectAsync<OperationCanceledException>(() => abort);
+    Check(cancelled.Writes == 0 && cancelled.Starts == 1);
+    renderer.RenderTo(small, Stream.Null);
+    gate.SetResult();
+    await ExpectAsync<IOException>(() => fail);
+    Check(broken.Starts == 1);
+    await ready;
+    Check(stalled.Writes > 1 && stalled.Bytes.SequenceEqual(expected));
+}
+
 using (var untouched = new AsyncSink())
 {
     await ExpectAsync<OperationCanceledException>(() =>
@@ -172,13 +217,17 @@ sealed class AsyncSink : Stream
 {
     private readonly MemoryStream bytes = new();
     public Action? AfterFirst;
+    public Task? Gate;
+    public int Starts;
     public int FailOn;
     public int Writes;
     public byte[] Bytes => bytes.ToArray();
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
     {
         if (buffer.Length > 65536) throw new InvalidOperationException("Unbounded write");
-        await Task.Yield();
+        Starts++;
+        if (Gate is null) await Task.Yield();
+        else await Gate.WaitAsync(token);
         token.ThrowIfCancellationRequested();
         if (++Writes == FailOn) throw new IOException("Simulated write failure");
         bytes.Write(buffer.Span);

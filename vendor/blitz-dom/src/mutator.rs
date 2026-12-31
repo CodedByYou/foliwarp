@@ -137,6 +137,9 @@ impl DocumentMutator<'_> {
     }
 
     pub fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>) -> usize {
+        for attr in &attrs {
+            self.doc.style_table_attribute(&attr.name);
+        }
         let mut data = ElementData::new(name, attrs);
         if let Some(css) = data.attr(local_name!("style")) {
             let guard = self.doc.guard();
@@ -224,6 +227,7 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: usize, name: QualName, value: &str) {
+        self.doc.style_table_attribute(&name);
         self.doc.snapshot_node(node_id);
 
         let node = &mut self.doc.nodes[node_id];

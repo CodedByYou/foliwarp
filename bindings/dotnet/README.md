@@ -1,6 +1,6 @@
 # Foliwarp for .NET
 
-Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses a native Rust renderer and runs without a browser or a separate PDF service.
+Render trusted, self-contained HTML to PDF or PNG in your application. Foliwarp uses a native Rust renderer and runs without a browser or a separate PDF service.
 
 **Create one renderer per font set and reuse it across requests.** A renderer loads its fonts when constructed. Concurrent calls to `Render(html)` each return an independent `byte[]`. Dispose the renderer when the application shuts down.
 
@@ -13,13 +13,17 @@ Render trusted, self-contained HTML to a PDF in your application. Foliwarp uses 
 | Sign a PDF, save a byte array or supply a known content length | `Render` | All three targets |
 | Write to a file or a classic ASP.NET response | `RenderTo` | All three targets |
 | Write an ASP.NET Core response | `await RenderToAsync` | .NET 8 and .NET 10 |
+| Get every page as a PNG | `RenderPageImages` | All three targets |
+| Get the whole document as one PNG | `RenderImage` | All three targets |
 
-**New in preview.5** — Repeated headings and bottom-aligned text retain fractional positions on later pages. Overflowing right-to-left lines keep their right edge. PNG images honor sRGB metadata. Running elements reuse parsed styles. The .NET API is unchanged.
+**New in preview.7** — [Render each printed page as a PNG](#page-images) or stack all pages into one image. The PDF APIs remain available. Large PDFs can start writing during final assembly.
 
-## Install preview.5 from NuGet.org
+**Upgrading from preview.6** — Compare page breaks in long tables, nested columns and documents with running headers. Supply the same font files across machines. On Windows x64, renderers can share read-only pages of uncompressed system fonts. Restart the process or recycle its IIS application pool after updating installed fonts.
+
+## Install preview.7 from NuGet.org
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.5
+dotnet add package Foliwarp --version 0.1.1-preview.7
 ```
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
@@ -113,15 +117,54 @@ using var file = File.Create("report.pdf");
 renderer.RenderPagedJsTo(html, file);
 ```
 
-Both methods render the full document in native memory, then write synchronously in chunks of at most 64 KiB. They leave the destination open, at its new position, without flushing it. A render error writes no bytes. A destination error can leave partial output and propagates to the caller. Discard that partial document.
+Both methods use the synchronous native writer. Layout and painting finish before delivery starts. Larger PDFs can write object batches without creating one contiguous final native buffer. Each call to the destination writes at most 64 KiB. The stream stays open and the caller controls flushing. Discard partial output after any failure. A stream exception propagates to the caller. Use the matching native library with the `fw_render_to` export.
 
 On .NET 8 and .NET 10, a stream can consume the native bytes directly through its span overload. On .NET Framework 4.8, each rendering thread reuses a cleared transfer buffer. A destination can still buffer data internally. Choose a stream that accepts synchronous writes. For asynchronous HTTP delivery, use the following async API.
+
+## Page images
+
+Use the same print layout for previews and PDFs. Foliwarp draws the pages directly from HTML and CSS. It does not need an intermediate PDF. The following console example works on all three targets.
+
+```csharp
+using System.IO;
+using Foliwarp;
+
+class Program
+{
+    static void Main()
+    {
+        const string html = "<!doctype html><style>@page{size:400px 300px;margin:24px}" +
+            "p+p{break-before:page}</style><p>Invoice</p><p>Payment terms</p>";
+
+        using (var renderer = new FoliwarpRenderer())
+        {
+            // Save two separate page previews.
+            var pages = renderer.RenderPageImages(html, dpi: 144);
+            for (int i = 0; i < pages.Count; i++)
+                File.WriteAllBytes($"page-{i + 1}.png", pages[i]);
+
+            // Alternatively, stack the pages into a single PNG.
+            File.WriteAllBytes("document.png", renderer.RenderImage(html, dpi: 144));
+        }
+    }
+}
+```
+
+In a web app, inject the singleton renderer shown above. To return a single stacked preview from an ASP.NET Core endpoint, use `Results.File(renderer.RenderImage(html), "image/png")`. Choose just the output you need. Each method performs a separate render.
+
+The default of 96 DPI gives one pixel for each CSS pixel. For the paged-media compatibility path, use `RenderPagedJsPageImages` and `RenderPagedJsImage`.
+
+- **Choose the DPI in your own code.** Doubling it takes four times the memory and work. While a page is drawn it needs four bytes per pixel, about 35 MB for A4 at 300 DPI and 140 MB at 600 DPI. A page over 268 million pixels is refused with an exception.
+- **Prefer separate pages for long documents.** The single image is drawn page by page, so it needs little extra memory here. Programs that open it may need all of it at once, and browsers and many viewers refuse very tall images.
+- **Handle image errors.** Some PDF effects cannot be drawn by the PNG backend. A failed preview can still have a valid PDF. Test the effects and fonts your templates use.
 
 ## Async delivery in ASP.NET Core on .NET 8 and .NET 10
 
 The invoice endpoint above writes directly to the response. Use `Results.File(renderer.Render(html), "application/pdf")` when you need the complete PDF as a managed byte array.
 
-Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native render is synchronous. Both methods await output in chunks of at most 64 KiB and leave the stream open. Cancellation can prevent a render or stop delivery, but cannot interrupt a native call. An interrupted response may be incomplete.
+Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native call runs synchronously through layout and paint. In preview.7, delivery starts during PDF assembly for larger documents. The wrapper uses one asynchronous write at a time, up to 64 KiB per write. A slow reader can cause the unsent remainder to queue in pooled memory. Allow for that memory when choosing a concurrency limit.
+
+The caller owns flushing and closing. Cancellation is checked before rendering and between writes. It cannot interrupt layout or paint. An interrupted response may contain a partial PDF.
 
 **Check your response logger.** Capturing a PDF in a growing `MemoryStream` can defeat streaming even if the logger later omits the body. Choose metadata-only logging before writing the response. [More ASP.NET Core integration pitfalls](https://github.com/CodedByYou/foliwarp/blob/main/docs/aspnet-core.md).
 
@@ -154,18 +197,17 @@ byte[] pdf = renderer.RenderPagedJs(html);
 
 This method handles a subset of Paged.js CSS conventions natively. It does not execute JavaScript or Paged.js hooks. Generate any script-dependent content before passing the HTML to Foliwarp.
 
-## Rendering performance
+## Time to a PDF in memory
 
-We timed `FoliwarpRenderer.Render(html)` with the `0.1.1-preview.3` release candidate on .NET 10 and macOS on Apple silicon. Each time covers a complete document of 4 to 20 pages.
+**2.80 ms median with a reused renderer** across seven documents of 4–20 pages. These are elapsed times on Apple silicon with macOS, .NET 10 and Foliwarp `0.1.1-preview.3`.
 
-| Renderer lifetime | Renders | Median | p95 |
+| What the timer includes | Samples | Median | p95 |
 | --- | ---: | ---: | ---: |
-| Reused across calls | 5,040 | 2.80 ms | 14.52 ms |
-| Created for each call | 2,520 | 4.49 ms | 14.94 ms |
+| Render HTML with fonts already loaded | 5,040 | 2.80 ms | 14.52 ms |
+| Create a renderer, load four fonts and render | 2,520 | 4.49 ms | 14.94 ms |
+| Launch a new process, read HTML, load fonts and render | 210 | 39.64 ms | 52.03 ms |
 
-The second row includes constructing the renderer and loading four local Arial fonts. Both rows include returning the PDF as a byte array. Process startup, disposal and disk output are excluded.
-
-**Starting a new .NET 10 process** took **39.64 ms median** and **52.03 ms p95** from app launch to the first PDF in memory. This separate test included reading the HTML, loading fonts and rendering one document per process. It used 210 launches on the same Mac with normal OS file caching.
+The first two tests ran inside a running process. All three ended when the PDF bytes were available. For server capacity planning, measure request latency and CPU time per completed request separately. Template generation, queueing and response delivery add work outside `Render(html)`.
 
 The seven public [Napkin Canvas fixtures](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) matched Chrome 159.0.8154.113 in all 1,820 page comparisons. We checked RGB pixels with PDFium in three configurations, Poppler and Apple Quartz. These results cover the tested documents, fonts and platform. Check your own templates on your deployment target.
 

@@ -33,6 +33,14 @@ fn renders_a_pdf_and_refuses_to_overwrite_it() {
     );
     let bytes = fs::read(dir.join("result.pdf")).unwrap();
     assert!(bytes.starts_with(b"%PDF-"));
+    let stream = Command::new(env!("CARGO_BIN_EXE_foliwarp"))
+        .current_dir(&dir)
+        .args(["render", "source.html", "-o", "-"])
+        .output()
+        .unwrap();
+    assert!(stream.status.success());
+    assert!(bytes == stream.stdout);
+    assert!(!dir.join("-").exists());
     assert!(!run().status.success());
     assert_eq!(fs::read(dir.join("result.pdf")).unwrap(), bytes);
     fs::remove_dir_all(dir).unwrap();
@@ -153,5 +161,31 @@ fn generated_page_margins_are_valid_documents() {
     let with_margin = render("margin.pdf");
     fs::write(dir.join("source.html"), source.replace("red", "green")).unwrap();
     assert_ne!(with_margin, render("green.pdf"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn zero_size_svg_does_not_log_document_contents() {
+    let dir = temp_dir();
+    let source =
+        "<!doctype html><svg width='0' height='0'><title>private-label</title></svg><p>OK</p>";
+    fs::write(dir.join("source.html"), source).unwrap();
+    for flag in ["0", "1"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_foliwarp"))
+            .current_dir(&dir)
+            .env("FOLIWARP_PARSER_DIAGNOSTICS", flag)
+            .args(["render", "source.html", "-o", &format!("{flag}.pdf")])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(!stderr.contains("private-label"));
+        assert_eq!(stderr.contains("inline SVG"), flag == "1");
+    }
+    assert_eq!(
+        fs::read(dir.join("0.pdf")).unwrap(),
+        fs::read(dir.join("1.pdf")).unwrap()
+    );
     fs::remove_dir_all(dir).unwrap();
 }

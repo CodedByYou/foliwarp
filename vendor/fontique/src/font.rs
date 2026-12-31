@@ -25,9 +25,15 @@ pub struct FontInfo {
     axes: AxisVec,
     attr_axes: u8,
     charmap_index: CharmapIndex,
+    fixed_pitch: bool,
 }
 
 impl FontInfo {
+    /// Whether the OpenType post table declares a fixed-pitch face.
+    pub fn is_fixed_pitch(&self) -> bool {
+        self.fixed_pitch
+    }
+
     /// Creates a new font object from the given source and index.
     pub fn from_source(source: SourceInfo, index: u32) -> Option<Self> {
         match &source.kind {
@@ -212,19 +218,22 @@ pub(crate) struct FaceMetadata {
     axes: AxisVec,
     attr_axes: u8,
     charmap_index: CharmapIndex,
+    fixed_pitch: bool,
 }
 
 impl FaceMetadata {
     pub(crate) fn attach(self, source: SourceInfo) -> FontInfo {
-        let Self { index, width, style, weight, axes, attr_axes, charmap_index } = self;
-        FontInfo { source, index, width, style, weight, axes, attr_axes, charmap_index }
+        let Self { index, width, style, weight, axes, attr_axes, charmap_index, fixed_pitch } = self;
+        FontInfo { source, index, width, style, weight, axes, attr_axes, charmap_index, fixed_pitch }
     }
 
     pub(crate) fn read(font: &FontRef<'_>, index: u32) -> Option<Self> {
         // It's probably not useful to retain fonts that don't have
         // a valid cmap so just bail here if we fail.
         let charmap_index = CharmapIndex::new(font)?;
-        let (width, style, weight) = read_attributes(font);
+        let post = font.post().ok();
+        let fixed_pitch = post.as_ref().is_some_and(|table| table.is_fixed_pitch() != 0);
+        let (width, style, weight) = read_attributes(font, post);
         let (axes, attr_axes) = if let Ok(fvar_axes) = font.fvar().and_then(|fvar| fvar.axes()) {
             let mut axes = SmallVec::<[AxisInfo; 1]>::with_capacity(fvar_axes.len());
             let mut attrs_axes = 0_u8;
@@ -257,6 +266,7 @@ impl FaceMetadata {
             axes,
             attr_axes,
             charmap_index,
+            fixed_pitch,
         })
     }
 }
@@ -407,7 +417,7 @@ impl fmt::Debug for Synthesis {
     }
 }
 
-fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
+fn read_attributes<'a>(font: &FontRef<'a>, post: Option<read_fonts::tables::post::Post<'a>>) -> (FontWidth, FontStyle, FontWeight) {
     use read_fonts::{
         TableProvider,
         tables::{
@@ -471,7 +481,7 @@ fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
     if let Ok(os2) = font.os2() {
         // Prefer values from the OS/2 table if it exists. We also use
         // the post table to extract the angle for oblique styles.
-        from_os2_post(os2, font.post().ok())
+        from_os2_post(os2, post)
     } else if let Ok(head) = font.head() {
         // Otherwise, fall back to the macStyle field of the head table.
         from_head(head)

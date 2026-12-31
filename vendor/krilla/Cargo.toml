@@ -33,6 +33,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/LaurenzV/krilla"
 
 [features]
+compact-streams = []
+compact-pdf = ["compact-streams"]
 chrome-print = []
 comemo = ["dep:comemo"]
 default = [
@@ -114,6 +116,9 @@ optional = true
 
 [dependencies.siphasher]
 version = "1.0.1"
+
+[dependencies.unicode-properties]
+version = "0.1"
 
 [dependencies.skrifa]
 version = "0.37.0"

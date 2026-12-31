@@ -126,6 +126,11 @@ impl Font {
         self.0.font_info.num_glyphs
     }
 
+    pub(crate) fn supports_short_codes(&self) -> bool {
+        let info = &self.0.font_info;
+        info.has_glyf && !info.has_cff && !info.has_cff2
+    }
+
     pub(crate) fn is_monospaced(&self) -> bool {
         self.0.font_info.is_monospaced
     }

@@ -136,22 +136,23 @@ pub fn parse_and_layout(
     html: &str,
     viewport_width: crate::units::Px,
     viewport_height: crate::units::Px,
-    font_data: &[Arc<Vec<u8>>],
+    font_data: &[Arc<fulgur_core::asset::RegisteredFont>],
     system_fonts: bool,
 ) -> HtmlDocument {
-    layout_margin_document(html, viewport_width, viewport_height, font_data, system_fonts, None, false, (0.,0.), None)
+    layout_margin_document(html, viewport_width, viewport_height, font_data, system_fonts, None, false, (0.,0.), None, None)
 }
 
 pub(crate) fn layout_margin_document(
     html: &str,
     viewport_width: crate::units::Px,
     viewport_height: crate::units::Px,
-    font_data: &[Arc<Vec<u8>>],
+    font_data: &[Arc<fulgur_core::asset::RegisteredFont>],
     system_fonts: bool,
     assets: Option<&crate::asset::AssetBundle>,
     fractional_width: bool,
     phase: (f32,f32),
     sheet: Option<&str>,
+    cascade: Option<&mut blitz_dom::MarginCascade>,
 ) -> HtmlDocument {
     let mut doc = parse_inner(
         html,
@@ -176,6 +177,7 @@ pub(crate) fn layout_margin_document(
             ImageRender::decode_dimensions(bytes, ImageRender::detect_format(bytes)?)
         });
     }
+    if let Some(cache) = cascade { cache.restore(&mut doc); }
     doc.print_offset=phase;
     if fractional_width {doc.set_print_inline_size((viewport_width.to_f32()*64.).floor()/64.);}
     resolve(&mut doc);
@@ -185,7 +187,7 @@ pub(crate) fn layout_margin_document(
 
 /// Context available to each DOM pass.
 pub struct PassContext<'a> {
-    pub font_data: &'a [Arc<Vec<u8>>],
+    pub font_data: &'a [Arc<fulgur_core::asset::RegisteredFont>],
 }
 
 /// A single transformation step applied to the parsed DOM before layout resolution.
@@ -199,7 +201,7 @@ pub trait DomPass {
 /// and `@import` are silently ignored. For real-world rendering call
 /// [`parse_html_with_local_resources`] instead, which wires fulgur's
 /// own [`crate::net::FulgurNetProvider`] into Blitz.
-pub fn parse(html: &str, viewport_width: f32, font_data: &[Arc<Vec<u8>>]) -> HtmlDocument {
+pub fn parse(html: &str, viewport_width: f32, font_data: &[Arc<fulgur_core::asset::RegisteredFont>]) -> HtmlDocument {
     parse_inner(html, viewport_width, 10000, font_data, true, None, None)
 }
 
@@ -272,7 +274,7 @@ pub fn parse_html_with_local_resources(
     html: &str,
     viewport_width: f32,
     viewport_height_px: u32,
-    font_data: &[Arc<Vec<u8>>],
+    font_data: &[Arc<fulgur_core::asset::RegisteredFont>],
     system_fonts: bool,
     base_path: Option<&Path>,
 ) -> (HtmlDocument, crate::gcpm::GcpmContext, Vec<(usize, String)>) {
@@ -316,7 +318,7 @@ pub(crate) fn parse_html_with_local_resources_with_link_nodes(
     html: &str,
     viewport_width: f32,
     viewport_height_px: u32,
-    font_data: &[Arc<Vec<u8>>],
+    font_data: &[Arc<fulgur_core::asset::RegisteredFont>],
     system_fonts: bool,
     base_path: Option<&Path>,
 ) -> ParsedWithLocalResources {
@@ -427,13 +429,30 @@ pub(crate) fn parse_html_with_local_resources_with_link_nodes(
     (doc, gcpm, column_css_texts, link_gcpm_by_node)
 }
 
+// The first pass counts every byte, including a final '<' at the scan
+// boundary. Only the element/text pass requires a following byte.
+fn count_tags(bytes: &[u8]) -> usize {
+    bytes.chunks(255).map(|chunk| {
+        chunk.iter().map(|&byte| (byte == b'<') as u8).sum::<u8>() as usize
+    }).sum()
+}
+
+/// Count adjacent byte pairs without a branch per byte. Each block fits an
+/// 8-bit counter, so the compiler can compare 16 or 32 bytes at a time.
+fn count_pairs(bytes: &[u8], hit: impl Fn(u8, u8) -> bool) -> usize {
+    let Some((_, next)) = bytes.split_first() else { return 0 };
+    bytes.chunks(255).zip(next.chunks(255)).map(|(a, b)| {
+        a.iter().zip(b).map(|(&a, &b)| hit(a, b) as u8).sum::<u8>() as usize
+    }).sum()
+}
+
 /// The single primitive that actually constructs an `HtmlDocument`.
 /// All other `parse*` functions in this module funnel through here.
 fn parse_inner(
     html: &str,
     viewport_width: f32,
     viewport_height_px: u32,
-    font_data: &[Arc<Vec<u8>>],
+    font_data: &[Arc<fulgur_core::asset::RegisteredFont>],
     system_fonts: bool,
     net_provider: Option<Arc<dyn NetProvider<Resource>>>,
     base_url: Option<String>,
@@ -452,7 +471,7 @@ fn parse_inner(
     } else {
         // Keep one pristine registration per thread, never a document's mutable context.
         // Arc identity is stable across AssetBundle clones in the warm worker.
-        type Registered = (bool, Vec<Arc<Vec<u8>>>, FontContext);
+        type Registered = (bool, Vec<Arc<fulgur_core::asset::RegisteredFont>>, FontContext);
         thread_local! {
             static LAST: std::cell::RefCell<Option<Registered>> = const { std::cell::RefCell::new(None) };
         }
@@ -470,24 +489,58 @@ fn parse_inner(
                 collection,
                 source_cache: parley::fontique::SourceCache::new(Default::default()),
             };
+            // Resolve one registered text family on a cache miss. Multiple
+            // weights of the same family are unambiguous. Ignore symbol
+            // faces lacking ordinary Latin letters or digits.
+            let mut monospace = None;
+            let mut ambiguous = false;
             for data in font_data {
                 let blob = parley::fontique::Blob::new(data.clone());
-                ctx.collection.register_fonts(blob, None);
+                let families = ctx.collection.register_fonts(blob, None);
+                if let [(id, faces)] = families.as_slice()
+                    && !ambiguous && monospace != Some(*id)
+                    && let [face] = faces.as_slice()
+                    && face.is_fixed_pitch()
+                    && let Some(cmap) = face.charmap_index().charmap(data)
+                    && ['0', 'A', 'a'].iter().all(|&c| cmap.map(c).is_some_and(|g| g != 0))
+                {
+                    ambiguous |= monospace.is_some_and(|old| old != *id);
+                    monospace = Some(*id);
+                }
+            }
+            if let Some(id) = monospace.filter(|_| !ambiguous) {
+                ctx.collection.set_generic_families(parley::fontique::GenericFamily::Monospace, std::iter::once(id));
             }
             *slot = Some((system_fonts, font_data.to_vec(), ctx.clone()));
             ctx
         }))
     };
 
-    // The DOM slab stores large nodes inline. Reserve for a typical mix
-    // of elements and text, with slack for anonymous boxes. Bound both
-    // the hint and the scan. Underestimates use normal slab growth.
-    let tags = html.as_bytes().iter().take(512 * 1024).filter(|&&b| b == b'<').count();
+    // Large slabs store whole nodes inline. For dense markup estimate the
+    // number of element starts and text runs separately, since indentation
+    // can add a text node between every two cells. This is only an allocation
+    // hint. HTML parsing and anonymous box construction remain authoritative.
+    const WINDOW: usize = 512 * 1024;
+    let bytes = html.as_bytes();
+    let tags = count_tags(&bytes[..bytes.len().min(WINDOW)]);
+    let estimate = if tags > 8192 || (tags >= 128 && bytes.len() <= WINDOW) {
+        let nodes = count_pairs(&bytes[..bytes.len().min(2 * WINDOW + 1)], |a, b| {
+            ((a == b'<') & (b != b'/')) | ((a == b'>') & (b != b'<'))
+        });
+        if tags > 8192 {
+            // Bound both speculative slack and the influence of a dense suffix.
+            (nodes + 2048).min(tags * 3).min(131072)
+        } else {
+            // Indented markup can outgrow a tag-only estimate by a few nodes,
+            // doubling the slab. Allow for parser-inserted and anonymous boxes.
+            nodes + 32
+        }
+    } else {
+        tags + tags / 3 + 16
+    };
     let config = DocumentConfig {
-        // Mixed inline/block siblings create additional anonymous nodes.
-        // Keep the same hard cap and allow growth if the hint is low.
         reuse_print_styles: true,
-        initial_node_capacity: (tags + tags / 3 + 16).min(8192),
+        initial_node_capacity: estimate,
         viewport: Some(viewport),
         font_ctx,
         base_url: Some(base_url.unwrap_or_else(|| "file:///".to_string())),
@@ -495,7 +548,15 @@ fn parse_inner(
         ..DocumentConfig::default()
     };
 
-    HtmlDocument::from_html(html, config)
+    let mut doc = HtmlDocument::from_html(html, config);
+    #[cfg(feature = "chrome-print")]
+    #[cfg(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts"))]
+    doc.set_inline_svg_font_sources(font_data.iter().map(|font| {
+        font.clone() as Arc<dyn AsRef<[u8]> + Send + Sync>
+    }));
+    #[cfg(not(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts")))]
+    doc.set_inline_svg_fonts(font_data);
+    doc
 }
 
 /// Apply a sequence of DOM passes to a parsed document.
@@ -575,8 +636,32 @@ fn sanitize_inline_svgs(doc: &mut HtmlDocument) {
     }
 }
 
+/// Whether the serialized subtree can hold no `image` or `feImage`, the only
+/// elements the scan looks at. Attribute values are escaped, so markup can
+/// only come from an element, an attribute name or verbatim text.
+fn is_free_of_images(doc: &HtmlDocument, svg_id: usize) -> bool {
+    let mut stack = vec![svg_id];
+    while let Some(node) = stack.pop().and_then(|id| doc.get_node(id)) {
+        if let Some(elem) = node.element_data() {
+            if elem.name.local.contains("mage") || elem.name.local.contains('<')
+                || elem.attrs().iter().any(|attr| attr.name.local.contains('<'))
+            {
+                return false;
+            }
+        } else if node.text_data().is_some_and(|text| text.content.contains('<')) {
+            return false;
+        }
+        stack.extend(&node.children);
+    }
+    stack.is_empty()
+}
+
 fn sanitize_inline_svg(doc: &mut HtmlDocument, svg_id: usize) {
-    let Some(scan) = crate::svg::scan_image_refs(&inline_svg_source(doc, svg_id)) else {
+    if is_free_of_images(doc, svg_id) {
+        return;
+    }
+    let source = inline_svg_source(doc, svg_id);
+    let Some(scan) = crate::svg::scan_image_refs(&source) else {
         return;
     };
     if scan.unsafe_attrs.is_empty() {
@@ -1722,7 +1807,9 @@ fn walk_used_page_names(
 
     // Constraint-space page name for this element's children: own
     // (when applicable) overrides parent's, otherwise inherit.
-    let own_named: Option<String> = if is_block_level_outside(node) {
+    let own_named: Option<String> = if is_block_level_outside(node)
+        || node.element_data().is_some_and(|el| matches!(el.name.local.as_ref(), "tr" | "td" | "th"))
+    {
         table
             .get(&node_id)
             .and_then(|props| props.page.as_ref())
@@ -2025,6 +2112,23 @@ fn find_element_by_tag_recursive(
     None
 }
 
+/// Paged.js output already carries its margins on the sheet boxes. Only
+/// recognize a real generated page tree, never CSS selectors or script text.
+pub(crate) fn has_paged_sheets(doc: &HtmlDocument) -> bool {
+    let child = |id: usize, class: &str| {
+        doc.get_node(id)?.children.iter().copied().find(|&id| {
+            doc.get_node(id).and_then(|n| n.element_data())
+                .and_then(|el| get_attr(el, "class"))
+                .is_some_and(|v| v.split_ascii_whitespace().any(|c| c == class))
+        })
+    };
+    find_element_by_tag(doc, "body")
+        .and_then(|id| child(id, "pagedjs_pages"))
+        .and_then(|id| child(id, "pagedjs_page"))
+        .and_then(|id| child(id, "pagedjs_sheet"))
+        .is_some()
+}
+
 /// Get the value of an attribute by name from an element.
 pub fn get_attr<'a>(elem: &'a blitz_dom::node::ElementData, name: &str) -> Option<&'a str> {
     elem.attrs()
@@ -2111,21 +2215,14 @@ pub fn element_text(doc: &blitz_dom::BaseDocument, node_id: usize) -> String {
 
 /// Extract the parsed `usvg::Tree` from an inline `<svg>` element, if present.
 ///
-/// Blitz parses inline `<svg>` elements during DOM construction (default `svg`
-/// feature on `blitz-dom`) and stores the result on `ElementData::image_data()`
-/// as `ImageData::Svg(Box<usvg::Tree>)`. This helper hides the `ImageData`
-/// enum and the deref-and-clone dance so callers in `convert.rs` don't need
-/// to import blitz internals — preserving the adapter isolation rule.
-///
-/// The clone is required because Blitz only exposes `&Box<Tree>` via `&Node`;
-/// it is shallow in practice because `usvg::Tree`'s heavy collections (paths,
-/// gradients, fontdb) are `Arc`-shared internally.
+/// Retain the parsed tree across DOM conversion without copying every
+/// SVG node. The DOM detaches on mutable access.
 pub fn extract_inline_svg_tree(
     elem: &blitz_dom::node::ElementData,
 ) -> Option<std::sync::Arc<usvg::Tree>> {
     use blitz_dom::node::ImageData;
     match elem.image_data()? {
-        ImageData::Svg(tree) => Some(std::sync::Arc::new((**tree).clone())),
+        ImageData::Svg(tree) => Some(std::sync::Arc::clone(tree)),
         _ => None,
     }
 }
@@ -2302,7 +2399,8 @@ pub fn extract_multicol_props(node: &blitz_dom::Node) -> Option<MulticolProps> {
         // CSS Multi-column Level 1 `§4 column-gap`: used value of `normal`
         // is `1em`. Resolve against the element's computed font-size so a
         // column-gap-less multicol still has visual separation.
-        NonNegativeLengthPercentageOrNormal::Normal => styles.clone_font_size().used_size().px(),
+        // Blink uses ComputedPixelSize only for the normal column gap.
+        NonNegativeLengthPercentageOrNormal::Normal => styles.clone_font_size().used_size().px().round(),
     };
 
     Some(MulticolProps {
@@ -2420,12 +2518,11 @@ impl DomPass for CaptionRestructurePass {
         if pairs.is_empty() {
             return;
         }
-        // `caption-side` and `display` are computed (cascaded) styles, so
-        // resolve once to read them. This pass runs before the engine's own
-        // `resolve()`, which re-resolves the restructured tree afterwards; the
-        // extra resolve is paid only when the document actually contains a
-        // captioned table.
-        resolve(doc);
+        // Read the cascade while selectors still see the original table.
+        // The wrapper changes the box tree, so only build and shape that tree
+        // in the normal resolve pass after all captions have been moved.
+        sanitize_inline_svgs(doc);
+        doc.resolve_stylist(0.0);
         for (table_id, caption_id) in pairs {
             // Respect a cascade that hides the caption or its table
             // (fulgur-uoao). Blitz drops a non-table-typed child of `<table>`
@@ -2455,6 +2552,33 @@ impl DomPass for CaptionRestructurePass {
             // so the caption keeps source order (before the table) — hence the
             // gate on `force_block`.
             let on_bottom = force_block && caption_side_is_bottom(doc, caption_id);
+            // Preserve the original cascade before detaching the caption.
+            // Selectors such as table > caption stop matching after the move.
+            use ::style::properties::{LonghandId as L, PropertyDeclarationId as D};
+            let values = |id: usize, props: &[(&'static str, L)]| {
+                let mut result = Vec::new();
+                if let Some(style) = doc.get_node(id).and_then(|n| n.primary_styles()) {
+                    for &(name, prop) in props {
+                        let value = style.computed_value_to_string(D::Longhand(prop));
+                        if !value.is_empty() {
+                            result.push((name, value));
+                        }
+                    }
+                }
+                result
+            };
+            let caption_style = values(caption_id, &[
+                ("text-align", L::TextAlign), ("font-size", L::FontSize),
+                ("font-weight", L::FontWeight), ("font-style", L::FontStyle),
+                ("font-family", L::FontFamily), ("line-height", L::LineHeight),
+                ("color", L::Color), ("margin-top", L::MarginTop),
+                ("margin-bottom", L::MarginBottom),
+                ("background-color", L::BackgroundColor),
+                ("padding-top", L::PaddingTop), ("padding-right", L::PaddingRight),
+                ("padding-bottom", L::PaddingBottom), ("padding-left", L::PaddingLeft),
+            ]);
+            // The outer table margins surround both the grid and caption.
+            let margins = values(table_id, &[("margin-top", L::MarginTop), ("margin-bottom", L::MarginBottom)]);
             let mut mutator = doc.mutate();
             let wrapper_id = mutator.create_element(make_qual_name("div"), vec![]);
             // `fit-content` keeps the wrapper at the table's width when the
@@ -2462,6 +2586,13 @@ impl DomPass for CaptionRestructurePass {
             // (page) width and wraps.
             mutator.set_style_property(wrapper_id, "display", "block");
             mutator.set_style_property(wrapper_id, "width", "fit-content");
+            for (name, value) in caption_style {
+                mutator.set_style_property(caption_id, name, &value);
+            }
+            for (name, value) in margins {
+                mutator.set_style_property(wrapper_id, name, &value);
+                mutator.set_style_property(table_id, name, "0");
+            }
             // Override the UA `display: table-caption` so the moved caption
             // is a plain block (otherwise Stylo wraps it in an anonymous
             // table box again).
@@ -2476,6 +2607,10 @@ impl DomPass for CaptionRestructurePass {
                 mutator.append_children(wrapper_id, &[table_id, caption_id]);
             } else {
                 mutator.append_children(wrapper_id, &[caption_id, table_id]);
+            }
+            drop(mutator);
+            if let Some(wrapper) = doc.get_node_mut(wrapper_id) {
+                wrapper.flags.insert(blitz_dom::node::NodeFlags::CAPTION_WRAPPER);
             }
         }
     }
@@ -3226,6 +3361,9 @@ pub struct CounterPass {
     pub(crate) bind_body_pages: bool,
     pub(crate) page_counters: Option<PageCounters>,
     pub(crate) page_nodes: RefCell<Vec<usize>>,
+    /// Pseudo-elements resolved with known page counters: the node, whether
+    /// it is `::before`, the text of the first pass and the final text.
+    pub(crate) rebound: RefCell<Vec<(usize, bool, String, String)>>,
     counter_mappings: Vec<CounterMapping>,
     content_mappings: Vec<ContentCounterMapping>,
     state: RefCell<CounterState>,
@@ -3277,6 +3415,7 @@ impl CounterPass {
             counter_mappings,
             content_mappings,
             bind_body_pages: false, page_counters: None, page_nodes: RefCell::new(Vec::new()),
+            rebound: RefCell::new(Vec::new()),
             state: RefCell::new(CounterState::new()),
             generated_css: RefCell::new(String::new()),
             counter_id: RefCell::new(0),
@@ -3573,7 +3712,9 @@ impl CounterPass {
         // Escape each value independently, including any untrusted attribute.
         let mut css = String::new();
         let mut out = String::new();
+        let mut rebound = self.page_counters.is_some().then(<(String, String)>::default);
         for item in items {
+            let mut first_pass = None;
             // Per-call materialization cap: a content list may hold an
             // unbounded number of (individually capped) `counters()` items, so
             // bound their sum before the per-element generated-CSS budget is
@@ -3587,6 +3728,7 @@ impl CounterPass {
                 ContentItem::Counter { name, style } => {
                     let value = if self.bind_body_pages && (name == "page" || name == "pages") && state.chain(name).is_empty() {
                         if let Some(pages) = &self.page_counters {
+                            first_pass = Some(format_counter(1, *style));
                             if name == "pages" { pages.total as i32 }
                             else { pages.by_node.get(&node_id).map_or(1, |&(start,end)|
                                 if pseudo==PseudoElement::Before {start as i32} else {end as i32}) }
@@ -3678,10 +3820,17 @@ impl CounterPass {
                 }
                 _ => {}
             }
+            if let Some((old, new)) = &mut rebound {
+                old.push_str(first_pass.as_deref().unwrap_or(&out));
+                new.push_str(&out);
+            }
             if !out.is_empty() {
                 if !css.is_empty() { css.push_str("\" \""); }
                 css.push_str(&crate::gcpm::parser::css_escape_string(&out));
             }
+        }
+        if let Some((old, new)) = rebound {
+            self.rebound.borrow_mut().push((node_id, pseudo == PseudoElement::Before, old, new));
         }
         css
     }
@@ -4074,7 +4223,7 @@ fn css_escape_ident(s: &str) -> String {
 pub(crate) fn build_static_content_css(mappings: &[StaticContentMapping]) -> String {
     let mut css = String::new();
     for m in mappings {
-        append_generated_content(&mut css, &m.parsed, m.pseudo, std::iter::once(m.text.as_str()));
+        append_generated_content(&mut css, &m.parsed, m.pseudo, std::iter::once(m.text.as_str()), None);
     }
     css
 }
@@ -4084,6 +4233,7 @@ pub(crate) fn append_generated_content<'a>(
     parsed: &ParsedSelector,
     element: PseudoElement,
     parts: impl Iterator<Item = &'a str>,
+    variables: Option<&mut String>,
 ) {
     use std::fmt::Write;
     let selector = match parsed {
@@ -4104,11 +4254,21 @@ pub(crate) fn append_generated_content<'a>(
         PseudoElement::After => "::after",
     };
     let _ = write!(css, "{selector}{pseudo}{{content:");
+    // A synthetic running strip can inherit the current string list from
+    // its wrapper. The stylesheet then stays constant as page numbers change.
+    let values = if let Some(vars) = variables {
+        let id = css.len();
+        let _ = write!(css, "var(--fw-margin-value-{id})");
+        let _ = write!(vars, ";--fw-margin-value-{id}:");
+        vars
+    } else {
+        &mut *css
+    };
     for (i, part) in parts.enumerate() {
         if i > 0 {
-            css.push(' ');
+            values.push(' ');
         }
-        let _ = write!(css, "\"{}\"", crate::gcpm::parser::css_escape_string(part));
+        let _ = write!(values, "\"{}\"", crate::gcpm::parser::css_escape_string(part));
     }
     css.push('}');
 }
@@ -4752,6 +4912,21 @@ mod tests {
     use super::*;
     use crate::gcpm::TargetTextKind;
     use crate::units::F32Units;
+
+    #[test]
+    fn page_element_counts_preserve_byte_and_pair_boundaries() {
+        for n in [0, 1, 2, 254, 255, 256, 510, 511, 512 * 1024, 1024 * 1024 + 1] {
+            let mut bytes = vec![b'<'; n];
+            assert_eq!(count_tags(&bytes), n);
+            assert_eq!(count_pairs(&bytes, |_, _| true), n.saturating_sub(1));
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = b"<>/<> X"[i % 7];
+            }
+            assert_eq!(count_tags(&bytes), bytes.iter().filter(|&&b| b == b'<').count());
+            let hit = |a, b| (a == b'<' && b != b'/') || (a == b'>' && b != b'<');
+            assert_eq!(count_pairs(&bytes, hit), bytes.windows(2).filter(|p| hit(p[0], p[1])).count());
+        }
+    }
 
     #[test]
     fn resolve_strips_inline_svg_file_image_refs() {
@@ -9992,7 +10167,7 @@ fn sheet_sibling_css(css: &str) -> String {
 pub(crate) fn resolve_continuation_sheets(
     doc: &HtmlDocument,
     table: &mut crate::pagination_layout::PaginationGeometryTable,
-    page: u32, width: f32, height: f32, phases: &[f32], css: &str, fonts: &[Arc<Vec<u8>>], system_fonts: bool,
+    page: u32, width: f32, height: f32, phases: &[f32], css: &str, fonts: &[Arc<fulgur_core::asset::RegisteredFont>], system_fonts: bool,
     insets: &mut crate::pagination_layout::SheetInsets,
 ) {
     use crate::units::F32Units;
@@ -10183,7 +10358,7 @@ pub(crate) fn resolve_first_sheet(
     width: f32,
     height: f32,
     css: &str,
-    fonts: &[Arc<Vec<u8>>],
+    fonts: &[Arc<fulgur_core::asset::RegisteredFont>],
     system_fonts: bool,
 ) -> Option<()> {
     use crate::draw_primitives::BreakBefore;

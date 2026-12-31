@@ -75,6 +75,9 @@ pub(crate) const DEVICE_CMYK: &str = "DeviceCMYK";
 /// A wrapper for storing colors from different color spaces.
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
 pub enum Color {
+    /// RGB components calculated from a gradient hint. Keep the unquantized
+    /// values until the PDF interpolation function is serialized.
+    InterpolatedRgb([crate::num::NormalizedF32; 3]),
     /// A device or CIE-based color.
     Regular(RegularColor),
     /// A special color space.
@@ -102,6 +105,7 @@ pub enum SpecialColor {
 impl Color {
     pub(crate) fn to_pdf_color(&self) -> Vec<f32> {
         match self {
+            Color::InterpolatedRgb(rgb) => rgb.map(|c| c.get()).to_vec(),
             Color::Regular(RegularColor::Rgb(rgb)) => rgb.to_pdf_color().to_vec(),
             Color::Regular(RegularColor::Luma(l)) => vec![l.to_pdf_color()],
             Color::Regular(RegularColor::Cmyk(cmyk)) => cmyk.to_pdf_color().to_vec(),
@@ -111,6 +115,7 @@ impl Color {
 
     pub(crate) fn color_space(&self, sc: &mut SerializeContext) -> ColorSpace {
         match self {
+            Color::InterpolatedRgb(_) => rgb::Color::black().color_space(sc.serialize_settings().no_device_cs).into(),
             Color::Regular(c) => c.color_space(sc).into(),
             Color::Special(c) => c.color_space().into(),
         }
@@ -120,6 +125,10 @@ impl Color {
     /// annotations that don't support special color spaces
     pub(crate) fn to_regular(&self) -> RegularColor {
         match self {
+            Color::InterpolatedRgb(rgb) => {
+                let [r,g,b] = rgb.map(|c| (c.get()*255.).round() as u8);
+                rgb::Color::new(r,g,b).into()
+            }
             Color::Regular(c) => *c,
             Color::Special(SpecialColor::Separation(c)) => c.space.fallback,
         }

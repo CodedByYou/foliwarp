@@ -12,7 +12,8 @@ const MAX_DECLARED: usize = 4 * 1024 * 1024;
 
 impl AssetBundle {
     /// Load trusted local font files in order. Independent WOFF2 streams may
-    /// decode on scoped threads. No workers or file handles survive the call.
+    /// decode on scoped threads. All workers finish before return.
+    /// Mapped system fonts retain a read handle for the lifetime of the view.
     /// Clone the resulting bundle for subsequent documents.
     pub fn from_font_files<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<Self> {
         let mut bundle = Self::new();
@@ -21,6 +22,16 @@ impl AssetBundle {
         let mut lanes = None;
         for path in paths {
             let file = path.as_ref();
+            #[cfg(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts"))]
+            if let Some(program) = super::mapped::system_font(file) {
+                bundle.flush_fonts(&mut pending, lanes.unwrap_or(1))?;
+                reserved = 0;
+                let charge = crate::STRING_ENTRY_OVERHEAD_BYTES + program.len();
+                bundle.check_font_budget(charge)
+                    .map_err(|e| Error::Asset(format!("{}: {e}", file.display())))?;
+                bundle.store_program(program, charge)?;
+                continue;
+            }
             let data = read_file_capped(file, MAX_DECODED_FONT_BYTES, "font file")
                 .map_err(|e| Error::Asset(format!("{}: {e}", file.display())))?;
             // Keep raw fonts, tiny inputs and large decodes on the normal path.

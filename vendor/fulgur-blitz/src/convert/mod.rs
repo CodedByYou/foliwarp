@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::MAX_DOM_DEPTH;
 
 mod block;
-mod inline_root;
+pub(crate) mod inline_root;
 mod list_item;
 mod list_marker;
 mod positioned;
@@ -37,8 +37,8 @@ mod replaced;
 // uses `use super::*;`. Such siblings must reach Stylo via `::style::...`.
 // Code inside `convert/style/*.rs` is unaffected — `style::...` there resolves
 // to the extern crate via Rust 2018 absolute-path rules.
-mod style;
-mod table;
+pub(crate) mod style;
+pub(crate) mod table;
 
 use self::style::{absolute_to_rgba, extract_block_style, extract_opacity_visible};
 
@@ -71,7 +71,7 @@ const DEFAULT_LINE_HEIGHT_RATIO: f32 = 1.2;
 /// `parley::Alignment` (e.g. legacy `-moz-*` keywords) collapse to
 /// their nearest equivalent; anything entirely unknown falls back to
 /// `Alignment::Start`.
-fn css_text_align_to_parley_alignment(
+pub(crate) fn css_text_align_to_parley_alignment(
     text_align: ::style::values::specified::TextAlignKeyword,
 ) -> parley::Alignment {
     use ::style::values::specified::TextAlignKeyword;
@@ -93,7 +93,8 @@ pub struct ConvertContext<'a> {
     pub running_store: &'a RunningElementStore,
     pub assets: Option<&'a AssetBundle>,
     /// Cache font data by (data pointer address, font index) to avoid redundant .to_vec() copies.
-    pub(crate) font_cache: HashMap<(usize, u32), Arc<Vec<u8>>>,
+    /// The retained blob keeps each address from being reused.
+    pub(crate) font_cache: HashMap<(usize, u32), (parley::FontData, Arc<crate::paragraph::FontProgram>)>,
     /// String-set entries from DOM walk, keyed by node_id for O(1) lookup.
     pub string_set_by_node: HashMap<usize, Vec<(String, String)>>,
     /// Counter operations from CounterPass, keyed by node_id for O(1) lookup.
@@ -139,25 +140,26 @@ impl ConvertContext<'_> {
     /// this ConvertContext (scoped to a single `dom_to_drawables` call). HashMap is used
     /// (not BTreeMap) because this cache is lookup-only — iteration order does not
     /// affect PDF output.
-    fn get_or_insert_font(&mut self, font: &parley::FontData) -> Arc<Vec<u8>> {
+    fn get_or_insert_font(&mut self, font: &parley::FontData) -> Arc<crate::paragraph::FontProgram> {
         let key = (font.data.data().as_ptr() as usize, font.index);
         Arc::clone(
-            self.font_cache
+            &self.font_cache
                 .entry(key)
                 .or_insert_with(|| {
                     // Registered blobs borrow the bundle's immutable storage.
                     // Reuse its Arc, preserving identity through PDF painting.
                     let data = font.data.data();
-                    self.assets.and_then(|a| a.fonts.iter()
-                        .find(|b| std::ptr::eq(b.as_slice(), data)).cloned())
+                    let bytes = self.assets.and_then(|a| a.fonts.iter()
+                        .find(|b| std::ptr::eq(b.as_slice(), data)).map(|b| b.clone() as Arc<crate::paragraph::FontProgram>))
                         .unwrap_or_else(|| {
                             #[cfg(target_os = "macos")]
                             if let Some(bytes) = parley::fontique::SourceCache::system_bytes(&font.data) {
                                 return bytes;
                             }
                             crate::paragraph::fallback_bytes(data, font.index)
-                        })
-                }),
+                        });
+                    (font.clone(), bytes)
+                }).1,
         )
     }
 }
@@ -185,6 +187,13 @@ pub(crate) fn dom_to_drawables_with_semantics(
     // outline projection.
     let bookmark_snapshot = ctx.bookmark_by_node.clone();
     let mut drawables = crate::drawables::Drawables::new();
+    if !record_semantics && ctx.pagination_geometry.len() >= 256
+        && let Some((&last, _)) = ctx.pagination_geometry.last_key_value()
+        && last < u32::MAX as usize && last / 4 < ctx.pagination_geometry.len()
+    {
+        drawables.block_styles.index_nodes(last + 1);
+        drawables.paragraphs.index_nodes(last + 1);
+    }
     let root = doc.root_element();
     if std::env::var("FULGUR_DEBUG").is_ok() {
         debug_print_tree(doc.deref(), root.id, 0);
@@ -201,6 +210,47 @@ pub(crate) fn dom_to_drawables_with_semantics(
     drawables.root_dir_rtl = extract_root_dir_rtl(doc);
     drawables.root_id = Some(root.id);
     drawables.body_id = find_body_id_in_dom(doc);
+    drawables.root_or_body_contained = [drawables.root_id, drawables.body_id]
+        .into_iter().flatten().filter_map(|id| doc.get_node(id))
+        .any(|n| n.primary_styles().is_some_and(|s| !s.get_box().clone_contain().is_empty()));
+    if let Some(body) = drawables.body_id.and_then(|id| doc.get_node(id))
+        && drawables.block_styles.get(&body.id).is_some_and(|b| b.style.has_visual_style())
+    {
+        drawables.body_paint_containment = body.primary_styles().is_some_and(|s|
+            s.get_box().clone_contain().contains(::style::values::computed::box_::Contain::PAINT));
+        // A block body has a counter anchor on sheet one. Locate its flow
+        // end through the final child only if that box defines its height.
+        let layout = body.layout_children.borrow();
+        let children = layout.as_deref().unwrap_or(&body.children);
+        if body.style.size.height.is_auto()
+            && let Some(child) = children.last().and_then(|id| doc.get_node(*id))
+            && child.style.position != taffy::Position::Absolute
+            && child.flags.is_inline_root()
+        {
+            let b = body.final_layout;
+            let c = child.final_layout;
+            if c.location.y + c.size.height + b.border.bottom + b.padding.bottom == b.size.height {
+                drawables.body_end_child = Some(child.id);
+            }
+        }
+    }
+    // Negative half-leading can place ink above a logical line. A single
+    // anonymous or explicit paragraph inside a plain body uses the same
+    // print transform as text placed directly in the body.
+    let paragraph = drawables.body_end_child.or_else(|| {
+        let body = doc.get_node(drawables.body_id?)?;
+        if body.flags.is_inline_root() { return Some(body.id); }
+        let layout = body.layout_children.borrow();
+        let [id] = layout.as_deref().unwrap_or(&body.children) else { return None; };
+        let child = doc.get_node(*id)?;
+        (child.flags.is_inline_root() && child.style.position != taffy::Position::Absolute
+            && child.final_layout.size.height == body.final_layout.size.height).then_some(*id)
+    });
+    drawables.body_line_overhang = paragraph
+        .and_then(|id| doc.get_node(id))
+        .and_then(|node| node.element_data()?.inline_layout_data.as_deref())
+        .is_some_and(|data| data.layout.inline_boxes().is_empty()
+            && data.layout.lines().next().is_some_and(|l| l.metrics().min_coord < 0.));
     drawables.body_float_context = drawables.body_id.and_then(|id| doc.get_node(id))
         .is_some_and(|n| n.flags.has_packed_floats());
     if record_semantics { record_semantics_pass(doc, &mut drawables); }
@@ -908,6 +958,7 @@ fn convert_multicol_paragraph_slices(
                 let size_pt = (col_w_pt, col_slice.size.height.in_pt());
 
                 slices.push(crate::drawables::ParagraphSlice {
+                    page: None,
                     origin_pt,
                     size_pt,
                     lines,
@@ -996,7 +1047,9 @@ fn shape_paragraph_glyph_runs(
                         id: g.id,
                         x_advance: ShapedGlyph::normalize_by_font_size(g.advance, font_size_parley),
                         x_offset: ShapedGlyph::normalize_by_font_size(g.x, font_size_parley),
-                        y_offset: ShapedGlyph::normalize_by_font_size(g.y, font_size_parley),
+                        y_offset: ShapedGlyph::normalize_by_font_size(
+                            g.y - glyph_run.style().baseline_shift, font_size_parley,
+                        ),
                         text_range,
                     });
                 }
@@ -1213,7 +1266,7 @@ fn get_text_decoration(doc: &BaseDocument, node_id: usize) -> TextDecoration {
         let deco_color = styles.clone_text_decoration_color();
         let color = absolute_to_rgba(deco_color.resolve_to_absolute(&current_color));
 
-        return TextDecoration { line, style, color, trim_space:false, baseline_fraction: 0., sides:[0.;3], edge_color:[0;4] };
+        return TextDecoration { line, style, color, trim_space:false, baseline_fraction: 0., paint:Default::default() };
     }
     TextDecoration::default()
 }

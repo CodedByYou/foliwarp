@@ -320,6 +320,7 @@ pub mod convert;
 pub mod draw_primitives;
 #[doc(hidden)]
 pub mod drawables;
+mod row_stream;
 pub mod engine;
 pub mod gcpm;
 pub(crate) mod link;
@@ -330,6 +331,7 @@ pub mod outline;
 #[doc(hidden)]
 pub mod pagination_layout;
 pub mod paragraph;
+pub mod raster;
 pub mod render;
 pub mod schema;
 pub mod svg;
@@ -344,6 +346,7 @@ mod precision_layout_regression;
 pub use asset::AssetBundle;
 pub use config::{Config, ConfigBuilder, Margin, PageSize};
 pub use engine::{Engine, EngineBuilder, LayoutOutput};
+pub use krilla::replay::Replay;
 pub use error::{Error, Result};
 pub use outline::build_outline;
 

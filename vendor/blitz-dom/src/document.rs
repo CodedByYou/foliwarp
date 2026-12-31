@@ -7,7 +7,7 @@ use crate::layout::construct::{
 use crate::layout::damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
 use crate::mutator::ViewportMut;
 use crate::net::{CssHandler, Resource, StylesheetLoader};
-use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
+use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush, TextLayout};
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
 use crate::traversal::TreeTraverser;
 use crate::url::DocumentUrl;
@@ -66,6 +66,40 @@ use rayon::prelude::*;
 thread_local! {
     static LAYOUT_CTX: RefCell<Option<Box<LayoutContext<TextBrush>>>> = const { RefCell::new(None) };
     static FONT_CTX: RefCell<Option<Box<FontContext>>> = const { RefCell::new(None) };
+    static SPARE_LAYOUT: std::cell::Cell<Option<Box<LayoutContext<TextBrush>>>> = const { std::cell::Cell::new(None) };
+}
+
+// One idle layout context per thread. Its shaping tables and plans belong to
+// the registered fonts, which outlive a document or a page header.
+pub(crate) struct SharedLayout(Option<Box<LayoutContext<TextBrush>>>);
+
+impl SharedLayout {
+    fn take() -> Self {
+        Self(Some(SPARE_LAYOUT.take().unwrap_or_else(|| Box::new(LayoutContext::new()))))
+    }
+}
+
+impl Deref for SharedLayout {
+    type Target = LayoutContext<TextBrush>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for SharedLayout {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for SharedLayout {
+    fn drop(&mut self) {
+        if let Some(mut ctx) = self.0.take() {
+            ctx.trim();
+            // The thread may be shutting down.
+            let _ = SPARE_LAYOUT.try_with(|slot| slot.set(Some(ctx)));
+        }
+    }
 }
 
 #[cfg(feature = "incremental")]
@@ -93,6 +127,37 @@ pub trait Document: Deref<Target = BaseDocument> + DerefMut + 'static {
     fn id(&self) -> usize {
         self.id
     }
+}
+
+/// The built-in sheet without what only the `rules` and `bordercolor`
+/// attributes of a table can bring in. Those selectors end in a plain cell or
+/// row, so each of them is tried on every one, up to the table and back.
+fn plain_tables_css() -> &'static str {
+    static CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        const FROM: &str = "/* table attributes only, see plain_tables_css */";
+        const TO: &str = "/* end of table attributes */";
+        let mut css = DEFAULT_CSS.to_owned();
+        while let (Some(from), Some(to)) = (css.find(FROM), css.find(TO)) {
+            css.replace_range(from..to + TO.len(), "");
+        }
+        css
+    });
+    &CSS
+}
+
+/// The built-in sheet as parsed for a base URL, for the next print document
+/// on this thread. The lock is free once the lease has ended.
+struct CachedUa {
+    url: DocumentUrl,
+    lock: SharedRwLock,
+    plain: DocumentStyleSheet,
+    full: Option<DocumentStyleSheet>,
+    lease: std::sync::Weak<()>,
+    styles: Option<Arc<Mutex<PrintStyles>>>,
+}
+
+thread_local! {
+    static PRINT_UA: std::cell::RefCell<[Option<CachedUa>; 2]> = const { std::cell::RefCell::new([None, None]) };
 }
 
 // Scoped to a single thread and the same Stylo lock, only across
@@ -131,6 +196,58 @@ impl PrintStyles {
     }
 }
 
+/// A bounded pair of rule indexes for alternating header and footer layouts.
+/// Owned by one print job, never shared between workers or requests.
+#[derive(Default)]
+pub struct MarginCascade(Vec<Box<MarginRules>>);
+
+struct MarginRules {
+    ua: DocumentStyleSheet,
+    sheets: Vec<DocumentStyleSheet>,
+    stylist: Stylist,
+}
+
+impl MarginCascade {
+    fn ua(doc: &BaseDocument) -> Option<&DocumentStyleSheet> {
+        if doc.ua_stylesheets.len() != 1 || !(1..=4).contains(&doc.nodes_to_stylesheet.len()) {
+            return None;
+        }
+        doc.ua_stylesheets.first().filter(|(css, _)| css == DEFAULT_CSS).map(|(_, sheet)| sheet)
+    }
+
+    pub fn restore(&mut self, doc: &mut BaseDocument) {
+        let Some(ua) = Self::ua(doc) else { return };
+        // UA identity guarantees the same lock. Require the exact ordered
+        // author rule trees from PrintStyles too, including any strip CSS.
+        let Some(index) = self.0.iter().position(|entry| {
+            ServoArc::ptr_eq(&ua.0, &entry.ua.0)
+                && entry.sheets.len() == doc.nodes_to_stylesheet.len()
+                && doc.nodes_to_stylesheet.values().zip(&entry.sheets)
+                    .all(|(a,b)| ServoArc::ptr_eq(&a.0.contents, &b.0.contents))
+        }) else { return };
+        let entry = *self.0.remove(index);
+        for ((&id, current), sheet) in doc.nodes_to_stylesheet.iter_mut().zip(entry.sheets) {
+            doc.nodes[id].element_data_mut().unwrap().special_data =
+                SpecialElementData::Stylesheet(sheet.clone());
+            *current = sheet;
+        }
+        doc.stylist = entry.stylist;
+        // Re-evaluate media queries and root units with the new viewport
+        // and font context. Nodes and computed values are always fresh.
+        doc.set_stylist_device(make_device(&doc.viewport, doc.font_ctx.clone()));
+    }
+
+    pub fn save(&mut self, doc: BaseDocument) {
+        let Some(ua) = Self::ua(&doc) else { return };
+        if self.0.len() == 2 { self.0.remove(0); }
+        self.0.push(Box::new(MarginRules {
+            ua: ua.clone(),
+            sheets: doc.nodes_to_stylesheet.into_values().collect(),
+            stylist: doc.stylist,
+        }));
+    }
+}
+
 pub struct BaseDocument {
     print_styles: Option<Arc<Mutex<PrintStyles>>>,
     embedded_font_bytes: usize,
@@ -138,6 +255,10 @@ pub struct BaseDocument {
     pub(crate) print_inline_size: Option<f32>,
     pub print_block_size: Option<f32>,
     pub print_offset: (f32,f32),
+    pub(crate) sheet_counters: Option<Box<HashMap<usize, [i32; 2]>>>,
+    /// A signed grid line cannot describe the computed table. Sticky for
+    /// this document so a subsequent relayout cannot hide lost rows.
+    pub table_limit_error: Option<&'static str>,
     /// ID of the document
     id: usize,
 
@@ -167,15 +288,19 @@ pub struct BaseDocument {
     /// Stylo shared lock
     pub(crate) guard: SharedRwLock,
     // Prevent reuse of this sheet's style lock while a document is live.
-    _ua_lease: Option<Arc<()>>,
+    ua_lease: Option<Arc<()>>,
+    /// The built-in sheet lacks the rules for table attributes.
+    plain_tables: bool,
     /// Stylo invalidation map. We insert into this map prior to mutating nodes.
     pub(crate) snapshots: SnapshotMap,
 
     // Parley contexts
     /// A Parley font context
+    #[cfg(all(feature = "headless-pdf", feature = "svg"))]
+    pub(crate) svg_fonts: crate::svg_fonts::Sources,
     pub(crate) font_ctx: Arc<Mutex<parley::FontContext>>,
     /// A Parley layout context
-    pub(crate) layout_ctx: parley::LayoutContext<TextBrush>,
+    pub(crate) layout_ctx: SharedLayout,
 
     /// The node which is currently hovered (if any)
     pub(crate) hover_node_id: Option<usize>,
@@ -197,7 +322,9 @@ pub struct BaseDocument {
     pub(crate) nodes_to_stylesheet: BTreeMap<usize, DocumentStyleSheet>,
     /// Stylesheets added by the useragent
     /// where the key is the hashed CSS
-    pub(crate) ua_stylesheets: HashMap<String, DocumentStyleSheet>,
+    // Rarely more than one. Hashing the built-in sheet costs more than
+    // laying out a page number.
+    pub(crate) ua_stylesheets: Vec<(std::borrow::Cow<'static, str>, DocumentStyleSheet)>,
     /// Map from form control node ID's to their associated forms node ID's
     pub(crate) controls_to_form: HashMap<usize, usize>,
     /// Set of changed nodes for updating the accessibility tree
@@ -245,17 +372,23 @@ thread_local! {
 }
 
 #[cfg(feature = "headless-pdf")]
-pub(crate) struct PrintNodes(Box<Slab<Node>>);
+pub(crate) struct PrintNodes {
+    storage: Box<Slab<Node>>,
+}
 
 #[cfg(feature = "headless-pdf")]
 impl PrintNodes {
-    fn new(hint: usize) -> Self {
+    fn new(estimate: usize) -> Self {
+        // Reserve the bounded print estimate once. Staging a second large
+        // slab after 8192 nodes strands the first allocation in an arena
+        // alongside longer-lived style data on repeated cold-first jobs.
+        let hint = estimate.min(131072);
         let spare = SPARE_NODES.try_with(|slot| slot.take()).ok().flatten();
         match spare {
-            Some(nodes) if (hint..=hint.saturating_mul(2)).contains(&nodes.capacity()) => Self(nodes),
+            Some(nodes) if (hint..=hint.saturating_mul(2)).contains(&nodes.capacity()) => Self { storage: nodes },
             other => {
                 drop(other);
-                Self(Box::new(Slab::with_capacity(hint)))
+                Self { storage: Box::new(Slab::with_capacity(hint)) }
             }
         }
     }
@@ -264,24 +397,43 @@ impl PrintNodes {
 #[cfg(feature = "headless-pdf")]
 impl std::ops::Deref for PrintNodes {
     type Target = Box<Slab<Node>>;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target { &self.storage }
 }
 
 #[cfg(feature = "headless-pdf")]
 impl std::ops::DerefMut for PrintNodes {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.storage }
 }
 
 #[cfg(feature = "headless-pdf")]
 impl Drop for PrintNodes {
     fn drop(&mut self) {
-        if !(512..=8192).contains(&self.0.capacity()) || std::thread::panicking() { return; }
-        self.0.clear();
-        let _ = SPARE_NODES.try_with(|slot| slot.set(Some(std::mem::take(&mut self.0))));
+        // A small document may have borrowed a larger slab. Only keep it
+        // when this layout actually used enough nodes to justify reuse.
+        if self.storage.len() < 512 || self.storage.capacity() > 8192 || std::thread::panicking() {
+            return;
+        }
+        self.storage.clear();
+        let _ = SPARE_NODES.try_with(|slot| slot.set(Some(std::mem::take(&mut self.storage))));
     }
 }
 
 impl BaseDocument {
+    /// Terminal transition to print extraction. No subsequent layout may
+    /// run on this document. Shared table contexts remain intact.
+    #[cfg(feature = "headless-pdf")]
+    pub fn finish_print_layout(&mut self) {
+        for (_, node) in self.nodes.iter_mut() {
+            node.cache.clear();
+            if let Some(el) = node.element_data_mut()
+                && let SpecialElementData::TableRoot(context) = &mut el.special_data
+                && let Some(table) = Arc::get_mut(context)
+            {
+                table.finish_layout();
+            }
+        }
+    }
+
     /// Supply intrinsic sizes for named print assets before the first layout.
     /// Do not replace images that the document loader already resolved.
     #[cfg(feature = "headless-pdf")]
@@ -312,27 +464,25 @@ impl BaseDocument {
 
         let id = ID_GENERATOR.fetch_add(1, Ordering::SeqCst);
 
-        let font_ctx = config
-            .font_ctx
-            // .map(|mut font_ctx| {
-            //     font_ctx.collection.make_shared();
-            //     font_ctx.source_cache.make_shared();
-            //     font_ctx
-            // })
-            .unwrap_or_else(|| {
-                // let mut font_ctx = FontContext {
-                //     source_cache: SourceCache::new_shared(),
-                //     collection: Collection::new(CollectionOptions {
-                //         shared: true,
-                //         system_fonts: true,
-                //     }),
-                // };
-                let mut font_ctx = FontContext::default();
-                font_ctx
-                    .collection
+        let font_ctx = config.font_ctx.unwrap_or_else(|| {
+            fn default_fonts() -> FontContext {
+                let mut ctx = FontContext::default();
+                ctx.collection
                     .register_fonts(Blob::new(Arc::new(crate::BULLET_FONT) as _), None);
-                font_ctx
-            });
+                ctx
+            }
+            #[cfg(feature = "headless-pdf")]
+            {
+                // Share Fontique's lazy system catalog on this worker. Clone
+                // the pristine context before registering any document faces.
+                thread_local! {
+                    static DEFAULT_FONTS: FontContext = default_fonts();
+                }
+                DEFAULT_FONTS.with(Clone::clone)
+            }
+            #[cfg(not(feature = "headless-pdf"))]
+            default_fonts()
+        });
         let font_ctx = Arc::new(Mutex::new(font_ctx));
 
         let viewport = config.viewport.unwrap_or_default();
@@ -386,25 +536,21 @@ impl BaseDocument {
         // sheet once per thread for a matching base URL. Inline print
         // sheets use a separate bounded store under the same lock lease.
         // A custom UA, overlapping lifetime or different URL uses a fresh lock.
-        type CachedUa = (DocumentUrl, SharedRwLock, DocumentStyleSheet, std::sync::Weak<()>, Option<Arc<Mutex<PrintStyles>>>);
-        thread_local! {
-            static PRINT_UA: std::cell::RefCell<[Option<CachedUa>; 2]> = const { std::cell::RefCell::new([None, None]) };
-        }
         // A short-lived cover or margin layout must not evict its
         // still-live parent. Never hand an in-use lock to a second doc.
         let index = config.ua_stylesheets.is_none().then(|| {
             PRINT_UA.with_borrow(|slots| slots.iter().position(|slot|
-                slot.as_ref().is_none_or(|entry| entry.3.strong_count() == 0)))
+                slot.as_ref().is_none_or(|entry| entry.lease.strong_count() == 0)))
         }).flatten();
         let lease = index.map(|_| Arc::new(()));
         let cached = index.and_then(|i| PRINT_UA.with_borrow(|slots| {
-            let (url, lock, sheet, _, styles) = slots[i].as_ref()?;
-            (url.as_str() == base_url.as_str())
-                .then(|| (lock.clone(), sheet.clone(), styles.clone()))
+            let ua = slots[i].as_ref()?;
+            (ua.url.as_str() == base_url.as_str())
+                .then(|| (ua.lock.clone(), ua.plain.clone(), ua.full.clone(), ua.styles.clone()))
         }));
-        let (guard, built_in, styles) = match cached {
-            Some((lock, sheet, styles)) => (lock, Some(sheet), styles),
-            None => (SharedRwLock::new(), None, None),
+        let (guard, plain, full, styles) = match cached {
+            Some((lock, plain, full, styles)) => (lock, Some(plain), full, styles),
+            None => (SharedRwLock::new(), None, None, None),
         };
         let print_styles = (config.reuse_print_styles && lease.is_some())
             .then(|| styles.unwrap_or_else(|| Arc::new(Mutex::new(PrintStyles {
@@ -413,11 +559,16 @@ impl BaseDocument {
             }))));
         let mut doc = Self {
             print_styles,
+            #[cfg(all(feature = "headless-pdf", feature = "svg"))]
+            svg_fonts: Default::default(),
             embedded_font_bytes: 0,
             print_inline_size: None,
             print_block_size: None,
             print_offset: (0.,0.),
-            _ua_lease: lease,
+            sheet_counters: None,
+            table_limit_error: None,
+            ua_lease: lease,
+            plain_tables: false,
             id,
             guard,
             nodes,
@@ -429,10 +580,10 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             viewport_scroll: crate::Point::ZERO,
             url: base_url,
-            ua_stylesheets: HashMap::new(),
+            ua_stylesheets: Vec::new(),
             nodes_to_stylesheet: BTreeMap::new(),
             font_ctx,
-            layout_ctx: parley::LayoutContext::new(),
+            layout_ctx: SharedLayout::take(),
 
             hover_node_id: None,
             focus_node_id: None,
@@ -460,13 +611,21 @@ impl BaseDocument {
                 }
             }
             None => {
-                let sheet = built_in.unwrap_or_else(|| doc.make_stylesheet(DEFAULT_CSS, Origin::UserAgent));
-                if let (Some(i), Some(lease)) = (index, doc._ua_lease.as_ref()) {
+                let sheet = plain.unwrap_or_else(|| doc.make_stylesheet(plain_tables_css(), Origin::UserAgent));
+                if let (Some(i), Some(lease)) = (index, doc.ua_lease.as_ref()) {
                     PRINT_UA.with_borrow_mut(|slot| {
-                        slot[i] = Some((doc.url.clone(), doc.guard.clone(), sheet.clone(), Arc::downgrade(lease), doc.print_styles.clone()));
+                        slot[i] = Some(CachedUa {
+                            url: doc.url.clone(),
+                            lock: doc.guard.clone(),
+                            plain: sheet.clone(),
+                            full,
+                            lease: Arc::downgrade(lease),
+                            styles: doc.print_styles.clone(),
+                        });
                     });
                 }
-                doc.ua_stylesheets.insert(DEFAULT_CSS.to_owned(), sheet.clone());
+                doc.plain_tables = true;
+                doc.ua_stylesheets.push((DEFAULT_CSS.into(), sheet.clone()));
                 doc.stylist.append_stylesheet(sheet, &doc.guard.read());
             }
         }
@@ -522,6 +681,33 @@ impl BaseDocument {
 
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    /// The one face that shows all ten figures in the style of a node, by
+    /// the same selection and fallback as its text.
+    pub fn figure_face(&mut self, node_id: usize) -> Option<parley::FontData> {
+        const FIGURES: &str = "0123456789";
+        let style = {
+            let css = self.nodes.get(node_id)?.primary_styles()?;
+            crate::stylo_to_parley::style(node_id, &css)
+        };
+        let mut fonts = self.font_ctx.lock().ok()?;
+        let mut builder = self.layout_ctx.tree_builder(&mut fonts, self.viewport.scale(), true, &style);
+        builder.push_text(FIGURES);
+        let mut layout = parley::Layout::new();
+        builder.build_into(&mut layout);
+        layout.break_all_lines(None);
+        let mut face: Option<parley::FontData> = None;
+        let mut count = 0;
+        for run in layout.lines().flat_map(|line| line.runs()) {
+            let font = run.font();
+            if face.as_ref().is_some_and(|f| f.data.id() != font.data.id() || f.index != font.index) {
+                return None;
+            }
+            face.get_or_insert_with(|| font.clone());
+            count += run.clusters().count();
+        }
+        face.filter(|_| count == FIGURES.len())
     }
 
     pub fn get_node(&self, node_id: usize) -> Option<&Node> {
@@ -785,9 +971,9 @@ impl BaseDocument {
         // Imports depend on the current document loader. Escaped names
         // may spell @import too. Keep both on the ordinary parsing path.
         let cache = self.print_styles.as_ref().filter(|_| {
-            // Short static strip styles also recur on each page. The
-            // existing entry and byte budgets remain unchanged.
-            (128..=160 * 1024).contains(&css.len()) && !css.contains('\\')
+            // Include short, generated rules in the synthetic margin
+            // document. The existing entry and byte budgets still apply.
+            (48..=160 * 1024).contains(&css.len()) && !css.contains('\\')
                 && !css.match_indices('@').any(|(i, _)| css.as_bytes().get(i+1..i+7)
                     .is_some_and(|name| name.eq_ignore_ascii_case(b"import")))
         });
@@ -810,19 +996,57 @@ impl BaseDocument {
     }
 
     pub fn remove_user_agent_stylesheet(&mut self, contents: &str) {
-        if let Some(sheet) = self.ua_stylesheets.remove(contents) {
+        if let Some(index) = self.ua_stylesheets.iter().position(|(css, _)| css == contents) {
+            let (_, sheet) = self.ua_stylesheets.remove(index);
             self.stylist.remove_stylesheet(sheet, &self.guard.read());
         }
     }
 
     pub fn add_user_agent_stylesheet(&mut self, css: &str) {
         let sheet = self.make_stylesheet(css, Origin::UserAgent);
-        self.ua_stylesheets.insert(css.to_string(), sheet.clone());
+        match self.ua_stylesheets.iter_mut().find(|(old, _)| old == css) {
+            Some(entry) => entry.1 = sheet.clone(),
+            None => self.ua_stylesheets.push((css.to_owned().into(), sheet.clone())),
+        }
         self.stylist.append_stylesheet(sheet, &self.guard.read());
+    }
+
+    /// Bring in the rules of the built-in sheet that were left out if an
+    /// attribute with this name can need them.
+    pub(crate) fn style_table_attribute(&mut self, name: &markup5ever::QualName) {
+        if !self.plain_tables
+            || name.local != local_name!("rules") && &*name.local != "bordercolor"
+        {
+            return;
+        }
+        self.plain_tables = false;
+        let Some(index) = self.ua_stylesheets.iter().position(|(css, _)| css == DEFAULT_CSS) else { return };
+        // Slots of other documents and threads have a different lease.
+        let own = |slot: &CachedUa| self.ua_lease.as_ref().is_some_and(|lease| {
+            std::ptr::eq(slot.lease.as_ptr(), Arc::as_ptr(lease))
+        });
+        let cached = PRINT_UA.with_borrow(|slots| {
+            slots.iter().flatten().find(|slot| own(slot)).and_then(|slot| slot.full.clone())
+        });
+        let full = cached.unwrap_or_else(|| {
+            let full = self.make_stylesheet(DEFAULT_CSS, Origin::UserAgent);
+            PRINT_UA.with_borrow_mut(|slots| {
+                if let Some(slot) = slots.iter_mut().flatten().find(|slot| own(slot)) {
+                    slot.full = Some(full.clone());
+                }
+            });
+            full
+        });
+        let plain = std::mem::replace(&mut self.ua_stylesheets[index].1, full.clone());
+        let guard = self.guard.read();
+        self.stylist.insert_stylesheet_before(full, plain.clone(), &guard);
+        self.stylist.remove_stylesheet(plain, &guard);
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
         let css = synthesis_style_css(css.as_ref());
+        #[cfg(feature = "headless-pdf")]
+        let css = crate::print_media::resolve(self, &css);
         let data = Stylesheet::from_str(
             &css,
             self.url.url_extra_data(),
@@ -869,11 +1093,17 @@ impl BaseDocument {
                         None=>parley::FontStyle::Normal,
                     };
                     let len=bytes.len();
+                    let bytes = Arc::new(bytes);
                     let registered = self.font_ctx.lock().unwrap().collection.register_fonts(
-                        Blob::new(Arc::new(bytes)), Some(FontInfoOverride {
+                        Blob::new(bytes.clone()), Some(FontInfoOverride {
                             family_name: Some(&family.name), weight:Some(parley::FontWeight::new(weight)), style:Some(style), ..Default::default()
                         }));
-                    if !registered.is_empty() {self.embedded_font_bytes+=len;break;}
+                    if !registered.is_empty() {
+                        #[cfg(all(feature = "headless-pdf", feature = "svg"))]
+                        self.svg_fonts.add_embedded(family.name.to_string(), bytes, weight, style);
+                        self.embedded_font_bytes+=len;
+                        break;
+                    }
                 }
             }
         }
@@ -944,7 +1174,7 @@ impl BaseDocument {
                 match kind {
                     ImageType::Image => {
                         node.element_data_mut().unwrap().special_data =
-                            SpecialElementData::Image(Box::new(ImageData::Svg(tree)));
+                            SpecialElementData::Image(Box::new(ImageData::Svg(tree.into())));
 
                         // Clear layout cache
                         node.cache.clear();
@@ -956,7 +1186,7 @@ impl BaseDocument {
                             .and_then(|el| el.background_images.get_mut(idx))
                         {
                             bg_image.status = Status::Ok;
-                            bg_image.image = ImageData::Svg(tree);
+                            bg_image.image = ImageData::Svg(tree.into());
                         }
                     }
                 }
@@ -1066,6 +1296,11 @@ impl BaseDocument {
         cb(&mut self.nodes[node_id]);
     }
 
+    /// Use ordinary DOM counter scopes for pre-paginated print sheets.
+    pub fn enable_sheet_counters(&mut self) {
+        self.sheet_counters = Some(Box::default());
+    }
+
     /// Restyle the tree and then relayout it
     pub fn resolve(&mut self, current_time_for_animations: f64) {
         if TDocument::as_node(&&self.nodes[0])
@@ -1081,6 +1316,9 @@ impl BaseDocument {
 
         // we need to resolve stylist first since it will need to drive our layout bits
         self.resolve_stylist(current_time_for_animations);
+        if self.sheet_counters.is_some() {
+            self.collect_sheet_counters(root_node_id);
+        }
         timer.record_time("style");
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
@@ -1376,7 +1614,14 @@ impl BaseDocument {
 
         // Scope shaping reuse to one resolve, one set of fonts and one scale.
         #[cfg(not(feature = "parallel-construct"))]
-        let mut plain = (iter.len() > 1).then(Default::default);
+        let mut plain = (iter.len() > 1).then(crate::layout::construct::PlainRuns::default);
+        #[cfg(not(feature = "parallel-construct"))]
+        if (32..=1024).contains(&iter.len()) && let Some(cache) = &mut plain {
+            cache.prepare(iter.as_slice().iter().filter_map(|task| {
+                let [child] = self.nodes[task.node_id].children.as_slice() else { return None };
+                Some(self.nodes[*child].text_data()?.content.as_str())
+            }));
+        }
         let results: Vec<ConstructionTaskResult> = iter
             .map(|task: ConstructionTask| match task.data {
                 ConstructionTaskData::InlineLayout(mut layout) => {
@@ -1411,6 +1656,8 @@ impl BaseDocument {
                         plain.as_mut(),
                         #[cfg(feature = "parallel-construct")]
                         None,
+                        false,
+                        self.sheet_counters.as_deref(),
                     );
 
                     #[cfg(feature = "parallel-construct")]
@@ -1448,6 +1695,84 @@ impl BaseDocument {
         self.deferred_construction_nodes.clear();
     }
 
+    /// Replace generated text in place after layout, for example `Page 1 of 1`
+    /// by `Page 1 of 3`. Each entry holds the originating node, whether it is
+    /// `::before`, the text now laid out and its replacement.
+    ///
+    /// Returns `false`, with the document unchanged, unless every replacement
+    /// exchanges digits only and the reshaped lines have exactly the geometry
+    /// of the finished ones. No other box can have moved in that case, so the
+    /// caller can skip the second layout.
+    pub fn replace_generated_digits(&mut self, entries: &[(usize, bool, String, String)]) -> bool {
+        // (text node, inline root, digits exchanged, entry)
+        let mut edits = Vec::new();
+        for (i, (id, before, old, new)) in entries.iter().enumerate() {
+            // Two rules for one pseudo-element leave the choice to the cascade.
+            if i > 0 && entries[i - 1].0 == *id && entries[i - 1].1 == *before {
+                return false;
+            }
+            if old == new {
+                continue;
+            }
+            let Some(count) = exchanged_digits(old, new) else { return false };
+            let Some(node) = self.nodes.get(*id) else { return false };
+            // An element without a box has no generated box either.
+            let Some(pseudo) = (if *before { node.before } else { node.after }) else { continue };
+            let [text] = self.nodes[pseudo].children.as_slice() else { return false };
+            if self.nodes[*text].text_data().is_none_or(|t| t.content != *old) {
+                return false;
+            }
+            let mut root = pseudo;
+            while !self.nodes[root].flags.is_inline_root() {
+                let node = &self.nodes[root];
+                let Some(parent) = node.layout_parent.get().or(node.parent) else { return false };
+                root = parent;
+            }
+            edits.push((*text, root, count, i));
+        }
+        let write = |nodes: &mut Slab<Node>, edits: &[(usize, usize, usize, usize)], undo: bool| {
+            for &(text, _, _, i) in edits {
+                let content = &mut nodes[text].text_data_mut().unwrap().content;
+                content.clear();
+                content.push_str(if undo { &entries[i].2 } else { &entries[i].3 });
+            }
+        };
+        write(&mut self.nodes, &edits, false);
+        let mut ready: Vec<(usize, TextLayout)> = Vec::new();
+        let scale = self.viewport.scale();
+        let settled = edits.iter().all(|&(_, root, ..)| {
+            if ready.iter().any(|(id, _)| *id == root) {
+                return true;
+            }
+            let Some(old) = self.nodes[root].element_data().and_then(|e| e.inline_layout_data.as_ref()) else {
+                return false;
+            };
+            let mut next = TextLayout::new();
+            build_inline_layout_into(
+                &self.nodes, &mut self.layout_ctx, &mut self.font_ctx.lock().unwrap(),
+                &mut next, scale, root, None, true, self.sheet_counters.as_deref(),
+            );
+            // The count proves that this root holds every edit made for it.
+            let expected = edits.iter().filter(|e| e.1 == root).map(|e| e.2).sum::<usize>();
+            let same = exchanged_digits(&old.text, &next.text) == Some(expected)
+                && old.layout.differs_only_in_digits(&next.layout);
+            if same {
+                ready.push((root, next));
+            }
+            same
+        });
+        if !settled {
+            write(&mut self.nodes, &edits, true);
+            return false;
+        }
+        for (root, next) in ready {
+            let old = self.nodes[root].element_data_mut().unwrap().inline_layout_data.as_mut().unwrap();
+            old.text = next.text;
+            old.layout.adopt_digits(next.layout);
+        }
+        true
+    }
+
     /// Preserve the physical content width through Taffy. Do not change
     /// the viewport used by media queries or the device scale.
     pub fn set_print_inline_size(&mut self, width: f32) {
@@ -1474,6 +1799,8 @@ impl BaseDocument {
         taffy::compute_root_layout(self, root_element_id, available_space);
         let (x,y) = self.print_offset;
         taffy::round_layout_at(self, root_element_id,x,y);
+        #[cfg(all(feature = "headless-pdf", feature = "svg"))]
+        self.resolve_svg_viewports();
 
         // println!("\n\n");
         // taffy::print_tree(self, root_node_id)
@@ -1679,9 +2006,14 @@ fn embedded_font_data(src: &str) -> Option<Vec<u8>> {
 pub(crate) fn synthesis_style_css(css: &str) -> std::borrow::Cow<'_,str> {
     use cssparser::{Parser,ParserInput,Token};
     const NAME: &str = "font-synthesis-style";
-    if css.len()<NAME.len() || !css.match_indices('-').any(|(i,_)|
-        css.as_bytes().get(i..i+16).is_some_and(|s|s.eq_ignore_ascii_case(b"-synthesis-style"))) {return css.into();}
-    fn walk(p:&mut Parser<'_, '_>, edits:&mut Vec<(usize,usize)>, depth:usize) {
+    // Chrome 159's PDF backend uses sRGB shadings even for explicit
+    // Oklab linear gradients. This Stylo build gates the syntax. Remove
+    // only a recognized interpolation clause in a gradient's prelude.
+    if !css.match_indices('-').any(|(i,_)|
+        css.as_bytes().get(i..i+16).is_some_and(|s|s.eq_ignore_ascii_case(b"-synthesis-style"))
+        || css.as_bytes().get(i..i+10).is_some_and(|s|s.eq_ignore_ascii_case(b"-gradient(")))
+    { return css.into(); }
+    fn walk(p:&mut Parser<'_, '_>, edits:&mut Vec<(usize,usize,&'static str)>, depth:usize, mut linear:bool) {
         if depth>96 {return;}
         let mut start=true;
         loop {
@@ -1690,20 +2022,31 @@ pub(crate) fn synthesis_style_css(css: &str) -> std::borrow::Cow<'_,str> {
             match token {
                 Token::WhiteSpace(_) | Token::Comment(_) => continue,
                 Token::Semicolon => {start=true;continue;}
+                Token::Comma => linear = false,
+                Token::Ident(name) if linear && name.eq_ignore_ascii_case("in") => {
+                    let save = p.state();
+                    if p.expect_ident().is_ok_and(|v| v.eq_ignore_ascii_case("oklab")
+                        || v.eq_ignore_ascii_case("srgb")) {
+                        edits.push((a, p.position().byte_index(), " "));
+                        linear = false;
+                    } else { p.reset(&save); }
+                }
                 Token::Ident(name) if start && name.eq_ignore_ascii_case(NAME) => {
                     let b = p.position().byte_index();
                     let save=p.state();
                     if p.expect_colon().is_ok() && p.expect_ident().is_ok_and(|v|
                         ["auto","none","inherit","initial","unset","revert","revert-layer"].iter().any(|k|v.eq_ignore_ascii_case(k)))
                         && matches!(p.next(),Ok(Token::Semicolon|Token::Delim('!')) | Err(_)) {
-                        edits.push((a,b));
+                        edits.push((a,b,"--foliwarp-font-synthesis-style"));
                     }
                     p.reset(&save);
                 }
                 Token::CurlyBracketBlock | Token::ParenthesisBlock | Token::Function(_) => {
                     let curly=matches!(token,Token::CurlyBracketBlock);
+                    let gradient = matches!(token,Token::Function(f) if f.eq_ignore_ascii_case("linear-gradient")
+                        || f.eq_ignore_ascii_case("repeating-linear-gradient"));
                     let _:Result<(),cssparser::ParseError<'_,()>>=p.parse_nested_block(|q| {
-                        walk(q,edits,depth+1); Ok(())
+                        walk(q,edits,depth+1,gradient); Ok(())
                     });
                     start=curly;
                     continue;
@@ -1714,15 +2057,87 @@ pub(crate) fn synthesis_style_css(css: &str) -> std::borrow::Cow<'_,str> {
         }
     }
     let mut edits=Vec::new();
-    walk(&mut Parser::new(&mut ParserInput::new(css)),&mut edits,0);
+    walk(&mut Parser::new(&mut ParserInput::new(css)),&mut edits,0,false);
     if edits.is_empty(){return css.into();}
     let mut out=String::with_capacity(css.len()+edits.len()*12);
     let mut last=0;
-    for (a,b) in edits {
+    for (a,b,replacement) in edits {
         out.push_str(&css[last..a]);
-        out.push_str("--foliwarp-font-synthesis-style");
+        out.push_str(replacement);
         last=b;
     }
     out.push_str(&css[last..]);
     out.into()
+}
+
+/// The number of digits exchanged, if nothing else differs.
+pub(crate) fn exchanged_digits(old: &str, new: &str) -> Option<usize> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut count = 0;
+    for (a, b) in old.bytes().zip(new.bytes()) {
+        if a != b {
+            if !a.is_ascii_digit() || !b.is_ascii_digit() {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+#[cfg(test)]
+mod table_attribute_tests {
+    use super::*;
+    use crate::{Attribute, qual_name};
+
+    #[test]
+    fn plain_sheet_lacks_table_attributes_only() {
+        let css = plain_tables_css();
+        assert!(!css.contains("[rules]>") && !css.contains("[rules=\"all\"]") && !css.contains("[bordercolor]"));
+        assert_eq!(css.matches('{').count(), css.matches('}').count());
+        let kept: std::collections::HashSet<_> = css.lines().collect();
+        let selectors = DEFAULT_CSS.lines().filter(|l| !kept.contains(l) && (l.ends_with(',') || l.ends_with('{')));
+        for line in selectors {
+            assert!(line.starts_with("table[rules]") || line.starts_with("table[bordercolor]"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_table_attribute_brings_in_the_full_sheet() {
+        let sheet = |attr: Option<QualNameOf>| {
+            let mut doc = BaseDocument::new(DocumentConfig::default());
+            if let Some(name) = attr {
+                let attrs = vec![Attribute { name, value: "all".into() }];
+                doc.mutate().create_element(qual_name!("table", html), attrs);
+            }
+            assert_eq!(doc.ua_stylesheets.len(), 1);
+            (doc.plain_tables, doc.ua_stylesheets[0].1.clone())
+        };
+        type QualNameOf = markup5ever::QualName;
+        let same = |a: &DocumentStyleSheet, b: &DocumentStyleSheet| ServoArc::ptr_eq(&a.0, &b.0);
+        let (plain, first) = sheet(None);
+        assert!(plain);
+        assert!(sheet(Some(qual_name!("border"))).0);
+        let (plain, full) = sheet(Some(qual_name!("rules")));
+        assert!(!plain && !same(&first, &full));
+        // The next documents on this thread parse neither of them again.
+        let color = markup5ever::QualName::new(None, markup5ever::ns!(), "bordercolor".into());
+        assert!(same(&full, &sheet(Some(color)).1));
+        assert!(same(&first, &sheet(None).1));
+    }
+}
+
+#[cfg(test)]
+mod counter_reuse_tests {
+    use super::exchanged_digits;
+
+    #[test]
+    fn only_replace_fixed_length_decimal_counters() {
+        assert_eq!(exchanged_digits("Page 1 of 1", "Page 3 of 9"), Some(2));
+        assert_eq!(exchanged_digits("Page 9", "Page 10"), None);
+        assert_eq!(exchanged_digits("Page I", "Page V"), None);
+        assert_eq!(exchanged_digits("Page i", "Page ii"), None);
+    }
 }

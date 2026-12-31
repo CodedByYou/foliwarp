@@ -7,9 +7,10 @@
 use core::mem;
 use core::ops::RangeInclusive;
 
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use super::layout::Layout;
+use super::layout::{Layout, data::Shaped};
 use super::resolve::{RangedStyle, ResolveContext, Resolved};
 use super::style::{Brush, FontFeature, FontVariation};
 use crate::inline_box::InlineBox;
@@ -22,8 +23,14 @@ use swash::text::cluster::{CharCluster, CharInfo, Token};
 use swash::text::{Language, Script};
 
 mod cache;
+pub(crate) mod plain;
 
 pub(crate) struct ShapeContext {
+    metrics: crate::layout::data::StaticMetrics,
+    ascii_coverage: LruCache<cache::ShapeDataKey, u128>,
+    plain_faces: LruCache<cache::PlainFaceKey, plain::Entry>,
+    plain_infos: Vec<harfrust::GlyphInfo>,
+    plain_positions: Vec<harfrust::GlyphPosition>,
     shape_data_cache: LruCache<cache::ShapeDataKey, harfrust::ShaperData>,
     shape_instance_cache: LruCache<cache::ShapeInstanceId, harfrust::ShaperInstance>,
     shape_plan_cache: LruCache<cache::ShapePlanId, harfrust::ShapePlan>,
@@ -35,12 +42,26 @@ impl Default for ShapeContext {
     fn default() -> Self {
         const MAX_ENTRIES: usize = 16;
         Self {
+            metrics: LruCache::new(MAX_ENTRIES),
+            ascii_coverage: LruCache::new(MAX_ENTRIES),
+            plain_faces: LruCache::new(MAX_ENTRIES),
+            plain_infos: Vec::new(),
+            plain_positions: Vec::new(),
             shape_data_cache: LruCache::new(MAX_ENTRIES),
             shape_instance_cache: LruCache::new(MAX_ENTRIES),
             shape_plan_cache: LruCache::new(MAX_ENTRIES),
             unicode_buffer: Some(harfrust::UnicodeBuffer::new()),
             features: Vec::new(),
         }
+    }
+}
+
+impl ShapeContext {
+    pub(crate) fn trim(&mut self) {
+        self.unicode_buffer = Some(harfrust::UnicodeBuffer::new());
+        self.features = Vec::new();
+        self.plain_infos = Vec::new();
+        self.plain_positions = Vec::new();
     }
 }
 
@@ -80,6 +101,27 @@ pub(crate) fn shape_text<'a, B: Brush>(
             // Push the box to the list of items
             layout.data.push_inline_box(box_idx);
         }
+        return;
+    }
+
+    // Printable ASCII in one style and one direction is a single Latin item.
+    let plain = (styles.len() == 1 && inline_boxes.is_empty() && levels.is_empty())
+        .then(|| printable_ascii(text)).flatten();
+    if let Some(used) = plain {
+        let style = &styles[0].style;
+        let item = Item {
+            style_index: 0,
+            size: style.font_size,
+            level: 0,
+            script: Script::Latin,
+            locale: style.locale,
+            variations: style.font_variations,
+            features: style.font_features,
+            word_spacing: style.word_spacing,
+            letter_spacing: style.letter_spacing,
+        };
+        let range = 0..text.len();
+        shape_item(&mut fq, rcx, styles, &item, scx, text, &range, &range, infos, Some(used), layout);
         return;
     }
 
@@ -166,6 +208,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
                 &text_range,
                 &char_range,
                 infos,
+                None,
                 layout,
             );
             item.size = style.font_size;
@@ -199,6 +242,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
             &text_range,
             &char_range,
             infos,
+            None,
             layout,
         );
     }
@@ -212,6 +256,19 @@ pub(crate) fn shape_text<'a, B: Brush>(
     }
 }
 
+/// The characters of a text, or `None` if one is not printable ASCII.
+fn printable_ascii(text: &str) -> Option<u128> {
+    let mut used = 0u128;
+    let mut other = false;
+    for b in text.bytes() {
+        used |= 1 << (b & 127);
+        other |= !(b' '..=b'~').contains(&b);
+    }
+    (!other).then_some(used)
+}
+
+/// `known` is the set of characters of an item in one style, if it is
+/// printable ASCII and the caller has been through it already.
 fn shape_item<'a, B: Brush>(
     fq: &mut Query<'a>,
     rcx: &'a ResolveContext,
@@ -222,6 +279,7 @@ fn shape_item<'a, B: Brush>(
     text_range: &core::ops::Range<usize>,
     char_range: &core::ops::Range<usize>,
     infos: &[(CharInfo, u16)],
+    known: Option<u128>,
     layout: &mut Layout<B>,
 ) {
     let item_text = &text[text_range.clone()];
@@ -247,66 +305,131 @@ fn shape_item<'a, B: Brush>(
     let mut parser = swash::text::cluster::Parser::new(item.script, tokens);
     let mut cluster = CharCluster::new();
 
-    // Reimplement swash's shape_clusters algorithm - but only for current item
-    if !parser.next(&mut cluster) {
-        return; // No clusters to process
-    }
-
-    let mut current_font = font_selector.select_font(&mut cluster);
-
-    // Main segmentation loop (based on swash shape_clusters) - only within current item
-    while let Some(font) = current_font.take() {
-        // Collect all clusters for this font segment
-        let segment_start_offset = cluster.range().start as usize - text_range.start;
-        let mut segment_end_offset = cluster.range().end as usize - text_range.start;
-
-        loop {
-            if !parser.next(&mut cluster) {
-                // End of current item - process final segment
-                break;
+    // Single-style printable ASCII has no combining marks or variation
+    // selectors. If the first candidate covers every character, the entire
+    // item is one segment. Keep HarfRust shaping and cluster indices intact.
+    let mut single_face = None;
+    let used = known.or_else(|| {
+        item_infos.iter().all(|info| info.1 == first_style_index)
+            .then(|| printable_ascii(item_text)).flatten()
+    }).unwrap_or(0);
+    if item_text.len() > 1 && used != 0 {
+        font_selector.query.matches_with(|font| {
+            // Ask a face about its whole printable range once, not about
+            // every letter of every paragraph.
+            let covered = *scx.ascii_coverage.entry(
+                cache::ShapeDataKey::new(font.blob.id(), font.index),
+                || font.charmap().map_or(0, |map| {
+                    (b' '..=b'~').filter(|&b| map.map(b).unwrap_or(0) != 0)
+                        .fold(0u128, |set, b| set | 1 << b)
+                }),
+            );
+            if used & !covered == 0 {
+                single_face = Some(font.clone());
             }
+            // A later candidate may cover the item but lose individual
+            // characters to an earlier face. Always segment on a miss.
+            fontique::QueryStatus::Stop
+        });
+    }
+    let whole_item = single_face.is_some();
+    let mut current_font = if whole_item {
+        single_face
+    } else if parser.next(&mut cluster) {
+        font_selector.select_font(&mut cluster, None).map(Cow::into_owned)
+    } else {
+        return;
+    };
 
-            if let Some(next_font) = font_selector.select_font(&mut cluster) {
-                if next_font != font {
-                    current_font = Some(next_font);
-                    break;
-                } else {
-                    // Same font - add to current segment
-                    segment_end_offset = cluster.range().end as usize - text_range.start;
-                }
-            } else {
-                // No font found - skip this cluster
+    while let Some(font) = current_font.take() {
+        let (segment_start_offset, segment_end_offset) = if whole_item {
+            (0, item_text.len())
+        } else {
+            let start = cluster.range().start as usize - text_range.start;
+            let mut segment_end_offset = cluster.range().end as usize - text_range.start;
+            loop {
                 if !parser.next(&mut cluster) {
+                    // End of current item - process final segment
                     break;
                 }
+
+                if let Some(next_font) = font_selector.select_font(&mut cluster, Some(&font)) {
+                    if let Cow::Owned(next_font) = next_font {
+                        current_font = Some(next_font);
+                        break;
+                    } else {
+                        // Same font - add to current segment
+                        segment_end_offset = cluster.range().end as usize - text_range.start;
+                    }
+                } else {
+                    // No font found - skip this cluster
+                    if !parser.next(&mut cluster) {
+                        break;
+                    }
+                }
+            }
+            (start, segment_end_offset)
+        };
+
+        let segment_text = &item_text[segment_start_offset..segment_end_offset];
+        // Plain Latin text in a face proven to place it pair by pair needs
+        // the shaper only for the pairs it has not met yet.
+        let mut plain = None;
+        if whole_item && item.script == Script::Latin && item.level & 1 == 0
+            && rcx.features(item.features).is_none_or(|f| f.is_empty())
+            && rcx.variations(item.variations).is_none_or(|v| v.is_empty())
+            && font.synthesis.variation_settings().is_empty()
+        {
+            let data = FontData::new(font.blob.clone(), font.index);
+            plain = scx.plain_faces.entry_mut(
+                cache::PlainFaceKey::new(font.blob.id(), font.index, item.locale),
+                || plain::Entry::new(&data, item.locale),
+            ).face(&data, item.locale, segment_text.len()).filter(|face| face.covers(used));
+            if plain.as_ref().is_some_and(|face| {
+                layout.data.push_run(
+                    &mut scx.metrics,
+                    data,
+                    item.size,
+                    font.synthesis,
+                    font.mac_web_ascent && web_metrics,
+                    Shaped::Plain(face, &mut scx.plain_infos, &mut scx.plain_positions),
+                    item.level,
+                    item.word_spacing,
+                    item.letter_spacing,
+                    false,
+                    segment_text,
+                    item_infos,
+                    text_range.clone(),
+                    &[],
+                )
+            }) {
+                return;
             }
         }
-
         // Shape this font segment with harfrust
-        let segment_text = &item_text[segment_start_offset..segment_end_offset];
         // Shape the entire segment text including newlines
         // The line breaking algorithm will handle newlines automatically
 
         // TODO: How do we want to handle errors like this?
         let font_ref =
-            harfrust::FontRef::from_index(font.font.blob.as_ref(), font.font.index).unwrap();
+            harfrust::FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
 
         // Create harfrust shaper
         let shaper_data = scx.shape_data_cache.entry(
-            cache::ShapeDataKey::new(font.font.blob.id(), font.font.index),
+            cache::ShapeDataKey::new(font.blob.id(), font.index),
             || harfrust::ShaperData::new(&font_ref),
         );
         let instance = scx.shape_instance_cache.entry(
             cache::ShapeInstanceKey::new(
-                font.font.blob.id(),
-                font.font.index,
-                &font.font.synthesis,
+                font.blob.id(),
+                font.index,
+                &font.synthesis,
                 rcx.variations(item.variations),
             ),
             || {
                 harfrust::ShaperInstance::from_variations(
                     &font_ref,
-                    variations_iter(&font.font.synthesis, rcx.variations(item.variations)),
+                    variations_iter(&font.synthesis, rcx.variations(item.variations)),
                 )
             },
         );
@@ -335,9 +458,9 @@ fn shape_item<'a, B: Brush>(
             .build();
         let shaper_plan = scx.shape_plan_cache.entry(
             cache::ShapePlanKey::new(
-                font.font.blob.id(),
-                font.font.index,
-                &font.font.synthesis,
+                font.blob.id(),
+                font.index,
+                &font.synthesis,
                 direction,
                 script,
                 language.clone(),
@@ -382,6 +505,10 @@ fn shape_item<'a, B: Brush>(
 
         let glyph_buffer = harf_shaper.shape_with_plan(shaper_plan, buffer, &scx.features);
 
+        if let Some(face) = plain {
+            face.learn(segment_text.as_bytes(), glyph_buffer.glyph_infos(), glyph_buffer.glyph_positions());
+        }
+
         // Extract relevant CharInfo slice for this segment
         let char_start = char_range.start + item_text[..segment_start_offset].chars().count();
         let segment_char_start = char_start - char_range.start;
@@ -391,14 +518,17 @@ fn shape_item<'a, B: Brush>(
 
         // Push harfrust-shaped run for the entire segment
         layout.data.push_run(
-            FontData::new(font.font.blob.clone(), font.font.index),
+            &mut scx.metrics,
+            FontData::new(font.blob.clone(), font.index),
             item.size,
-            font.font.synthesis,
-            font.font.mac_web_ascent && web_metrics,
-            &glyph_buffer,
+            font.synthesis,
+            font.mac_web_ascent && web_metrics,
+            Shaped::Glyphs(glyph_buffer.glyph_infos(), glyph_buffer.glyph_positions()),
             item.level,
             item.word_spacing,
             item.letter_spacing,
+            matches!(item.script, Script::Arabic | Script::Syriac | Script::Mongolian | Script::Nko
+                | Script::PhagsPa | Script::Mandaic | Script::Manichaean | Script::PsalterPahlavi),
             segment_text,
             segment_infos,
             (text_range.start + segment_start_offset)..(text_range.start + segment_end_offset),
@@ -457,7 +587,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
     ) -> Self {
         let style = &styles[style_index as usize].style;
         let fonts_id = style.font_stack.id();
-        let fonts = rcx.stack(style.font_stack).unwrap_or(&[]);
+        let fonts = rcx.stack(style.font_stack);
         let attrs = fontique::Attributes {
             width: style.font_width,
             weight: style.font_weight,
@@ -465,7 +595,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
         };
         let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
         let features = rcx.features(style.font_features).unwrap_or(&[]);
-        query.set_families(fonts.iter().copied());
+        query.set_families(fonts);
 
         let fb_script = crate::swash_convert::script_to_fontique(script);
         let fb_language = locale.and_then(crate::swash_convert::locale_to_fontique);
@@ -484,7 +614,11 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
         }
     }
 
-    fn select_font(&mut self, cluster: &mut CharCluster) -> Option<SelectedFont> {
+    fn select_font<'f>(
+        &mut self,
+        cluster: &mut CharCluster,
+        current: Option<&'f QueryFont>,
+    ) -> Option<Cow<'f, QueryFont>> {
         let style_index = cluster.user_data() as u16;
         let is_emoji = cluster.info().is_emoji();
         if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
@@ -492,8 +626,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             let style = &self.styles[style_index as usize].style;
 
             let fonts_id = style.font_stack.id();
-            let fonts = self.rcx.stack(style.font_stack).unwrap_or(&[]);
-            let fonts = fonts.iter().copied().map(QueryFamily::Id);
+            let fonts = self.rcx.stack(style.font_stack);
             if is_emoji {
                 use core::iter::once;
                 let emoji_family = QueryFamily::Generic(fontique::GenericFamily::Emoji);
@@ -533,6 +666,14 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             self.variations = self.rcx.variations(style.font_variations).unwrap_or(&[]);
             self.features = self.rcx.features(style.font_features).unwrap_or(&[]);
         }
+        // Keep the same segment identity test after coverage and fallback
+        // selection. Consecutive clusters can borrow the active face rather
+        // than cloning its blob and immediately releasing it again.
+        let select = |candidate: &QueryFont| match current {
+            Some(active) if active.family == candidate.family
+                && active.synthesis == candidate.synthesis => Cow::Borrowed(active),
+            _ => Cow::Owned(candidate.clone()),
+        };
         let mut selected_font = None;
         self.query.matches_with(|font| {
             use swash::text::cluster::Status as MapStatus;
@@ -558,37 +699,21 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
 
             match map_status {
                 MapStatus::Complete => {
-                    selected_font = Some(font.into());
+                    selected_font = Some(select(font));
                     fontique::QueryStatus::Stop
                 }
                 MapStatus::Keep => {
-                    selected_font = Some(font.into());
+                    selected_font = Some(select(font));
                     fontique::QueryStatus::Continue
                 }
                 MapStatus::Discard => {
                     if selected_font.is_none() {
-                        selected_font = Some(font.into());
+                        selected_font = Some(select(font));
                     }
                     fontique::QueryStatus::Continue
                 }
             }
         });
         selected_font
-    }
-}
-
-struct SelectedFont {
-    font: QueryFont,
-}
-
-impl From<&QueryFont> for SelectedFont {
-    fn from(font: &QueryFont) -> Self {
-        Self { font: font.clone() }
-    }
-}
-
-impl PartialEq for SelectedFont {
-    fn eq(&self, other: &Self) -> bool {
-        self.font.family == other.font.family && self.font.synthesis == other.font.synthesis
     }
 }

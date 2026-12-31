@@ -18,9 +18,17 @@ use crate::font::FontContext;
 use crate::style::TextStyle;
 use crate::util::nearly_eq;
 use crate::{LineHeight, OverflowWrap, WordBreakStrength, layout};
-use core::borrow::Borrow;
 use core::ops::Range;
-use fontique::FamilyId;
+use fontique::{FamilyId, GenericFamily, QueryFamily};
+
+/// Keep unresolved CSS entries in order. Only the selected styles need to
+/// query platform faces, and most runs never get past the registered font.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StackFamily {
+    Registered(FamilyId),
+    Generic(GenericFamily),
+    Name(usize),
+}
 use swash::text::Language;
 
 /// Style with an associated range.
@@ -116,10 +124,11 @@ impl<T: Clone + PartialEq> Cache<T> {
 /// Context for managing dynamic properties during layout.
 #[derive(Clone, Default)]
 pub(crate) struct ResolveContext {
-    families: Cache<FamilyId>,
+    families: Cache<StackFamily>,
     variations: Cache<FontVariation>,
     features: Cache<FontFeature>,
-    tmp_families: Vec<FamilyId>,
+    tmp_families: Vec<StackFamily>,
+    family_names: Vec<alloc::string::String>,
     tmp_variations: Vec<FontVariation>,
     tmp_features: Vec<FontFeature>,
 }
@@ -201,49 +210,36 @@ impl ResolveContext {
         &mut self,
         fcx: &mut FontContext,
         stack: &FontStack<'_>,
-    ) -> Resolved<FamilyId> {
+    ) -> Resolved<StackFamily> {
         self.tmp_families.clear();
+        let mut push = |family: &FontFamily<'_>| {
+            let entry = match family {
+                FontFamily::Generic(generic) => StackFamily::Generic(*generic),
+                FontFamily::Named(name) => {
+                    if let Some(id) = fcx.collection.registered_family_id(name) {
+                        StackFamily::Registered(id)
+                    } else {
+                        let names = &mut self.family_names;
+                        let index = names.iter().position(|v| v == name.as_ref()).unwrap_or_else(|| {
+                            names.push(name.as_ref().into());
+                            names.len() - 1
+                        });
+                        StackFamily::Name(index)
+                    }
+                }
+            };
+            self.tmp_families.push(entry);
+        };
         match stack {
             FontStack::Source(source) => {
                 for family in FontFamily::parse_list(source) {
-                    match family {
-                        FontFamily::Named(name) => {
-                            if let Some(family) = fcx.collection.family_by_name(&name) {
-                                self.tmp_families.push(family.id());
-                            }
-                        }
-                        FontFamily::Generic(family) => {
-                            self.tmp_families
-                                .extend(fcx.collection.generic_families(family));
-                        }
-                    }
+                    push(&family);
                 }
             }
-            FontStack::Single(family) => match family {
-                FontFamily::Named(name) => {
-                    if let Some(family) = fcx.collection.family_by_name(name) {
-                        self.tmp_families.push(family.id());
-                    }
-                }
-                FontFamily::Generic(family) => {
-                    self.tmp_families
-                        .extend(fcx.collection.generic_families(*family));
-                }
-            },
+            FontStack::Single(family) => push(family),
             FontStack::List(families) => {
-                let families: &[FontFamily<'_>] = families.borrow();
-                for family in families {
-                    match family {
-                        FontFamily::Named(name) => {
-                            if let Some(family) = fcx.collection.family_by_name(name) {
-                                self.tmp_families.push(family.id());
-                            }
-                        }
-                        FontFamily::Generic(family) => {
-                            self.tmp_families
-                                .extend(fcx.collection.generic_families(*family));
-                        }
-                    }
+                for family in families.iter() {
+                    push(family);
                 }
             }
         }
@@ -302,8 +298,12 @@ impl ResolveContext {
     }
 
     /// Returns the list of font families for the specified handle.
-    pub(crate) fn stack(&self, stack: Resolved<FamilyId>) -> Option<&[FamilyId]> {
-        self.families.get(stack)
+    pub(crate) fn stack(&self, stack: Resolved<StackFamily>) -> impl Iterator<Item = QueryFamily<'_>> {
+        self.families.get(stack).unwrap_or_default().iter().map(|entry| match *entry {
+            StackFamily::Registered(id) => QueryFamily::Id(id),
+            StackFamily::Name(i) => QueryFamily::Named(&self.family_names[i]),
+            StackFamily::Generic(family) => QueryFamily::Generic(family),
+        })
     }
 
     /// Returns the list of font variations for the specified handle.
@@ -322,6 +322,7 @@ impl ResolveContext {
     /// Clears the resources in the context.
     pub(crate) fn clear(&mut self) {
         self.families.clear();
+        self.family_names.clear();
         self.variations.clear();
         self.features.clear();
     }
@@ -331,7 +332,7 @@ impl ResolveContext {
 #[derive(Clone, PartialEq)]
 pub(crate) enum ResolvedProperty<B: Brush> {
     /// Font stack.
-    FontStack(Resolved<FamilyId>),
+    FontStack(Resolved<StackFamily>),
     /// Font size.
     FontSize(f32),
     /// Font width.
@@ -380,7 +381,7 @@ pub(crate) enum ResolvedProperty<B: Brush> {
 #[derive(Clone, PartialEq, Debug, Default)]
 pub(crate) struct ResolvedStyle<B: Brush> {
     /// Font stack.
-    pub(crate) font_stack: Resolved<FamilyId>,
+    pub(crate) font_stack: Resolved<StackFamily>,
     /// Font size.
     pub(crate) font_size: f32,
     /// Font width.
@@ -477,6 +478,7 @@ impl<B: Brush> ResolvedStyle<B> {
             underline: self.underline.as_layout_decoration(&self.brush),
             strikethrough: self.strikethrough.as_layout_decoration(&self.brush),
             line_height: self.line_height.resolve(self.font_size),
+            baseline_shift: 0.,
             overflow_wrap: self.overflow_wrap,
         }
     }
