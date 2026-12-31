@@ -50,7 +50,14 @@ jobs:
           if errorlevel 1 exit /b 1
           node bindings/node/pack.cjs native dist
       - name: Install Poppler for page and text checks
-        run: choco install poppler -y --no-progress
+        shell: pwsh
+        run: |
+          choco install poppler -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The runner also carries Xpdf, whose CLI cannot read this stdin form.
+          $poppler = Get-ChildItem "$env:ChocolateyInstall/lib/poppler/tools" -Recurse -Filter pdftotext.exe | Select-Object -First 1
+          if (!$poppler) { throw 'Missing Poppler executable' }
+          $poppler.DirectoryName >> $env:GITHUB_PATH
       - name: Verify offline install and TypeScript on Node 22
         shell: bash
         run: |
