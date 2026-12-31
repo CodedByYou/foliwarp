@@ -1,0 +1,84 @@
+name: Windows Node x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [lab/node-linux]
+    paths: ['.github/workflows/node-windows.yml', 'bindings/node/**']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      FONT: ${{ github.workspace }}\IBMPlexSans-Regular.ttf
+      FOLIWARP_TEST_FAMILY: IBM Plex Sans
+      FOLIWARP_REPEATED_HEADER: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare the released library and build kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Verified($url, $file, $hash) {
+            curl.exe -fsSL --retry 3 $url -o $file
+            if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $hash) { throw "Invalid $file" }
+          }
+          Get-Verified 'https://raw.githubusercontent.com/IBM/plex/v6.4.0/IBM-Plex-Sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf' $env:FONT '975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5'
+          curl.exe -fsSL --retry 3 https://api.nuget.org/v3-flatcontainer/foliwarp/0.1.1-preview.7/foliwarp.0.1.1-preview.7.nupkg -o native.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive native.zip -DestinationPath pkg
+          New-Item -ItemType Directory native
+          Copy-Item pkg/runtimes/win-x64/native/foliwarp_native.dll native
+          Copy-Item pkg/notices/Notices.txt native
+          if ((Get-FileHash native/foliwarp_native.dll).Hash -ne 'd37cce723a0f961e76b65693218e21e04b05934e99e09582445adbda63d47234') { throw 'Mismatched DLL' }
+          $gyp = Join-Path (Split-Path (Get-Command node).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          node $gyp install --devdir="$PWD/sdk"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "NODE_SDK=$PWD\sdk\$(node -p process.versions.node)" >> $env:GITHUB_ENV
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          "VS=$vs" >> $env:GITHUB_ENV
+      - name: Compile and pack
+        shell: cmd
+        run: |
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          node bindings/node/pack.cjs native dist
+      - name: Install Poppler for page and text checks
+        run: choco install poppler -y --no-progress
+      - name: Verify offline install and TypeScript on Node 22
+        shell: bash
+        run: |
+          cp bindings/node/test/{*.cjs,types.mts} dist/
+          cd dist
+          npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
+          npm install --ignore-scripts --no-audit --no-fund --prefix tools typescript@5.9.3 @types/node@22
+          node tools/node_modules/typescript/bin/tsc --noEmit --strict --module nodenext --typeRoots tools/node_modules/@types --types node types.mts
+          FOLIWARP_TEST_PDF_DIR=probes node --expose-gc verify.cjs "$FONT"
+          node ../bindings/native/examples/node_buffer.test.cjs prebuild/foliwarp.node "$FONT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check Node 24 and benchmark the installed prebuild
+        shell: bash
+        working-directory: dist
+        run: |
+          FOLIWARP_TEST_PDF_DIR=second node --expose-gc verify.cjs "$FONT"
+          diff -qr probes second
+          node interleave.cjs "$FONT" | tee interleave.jsonl
+          PAIRS=6 node bench.cjs "$FONT" | tee summary.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-win32-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/*.tgz
+            dist/measurements.json
+            dist/*.jsonl
+            dist/probes/*.pdf

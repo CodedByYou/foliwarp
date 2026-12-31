@@ -67,7 +67,7 @@ async function main() {
     const dir = process.env.FOLIWARP_TEST_PDF_DIR
     fs.mkdirSync(dir, {recursive:true})
     for (const [id, source] of Object.entries(cases)) {
-      const html = source.replace('sans-serif', '"DejaVu Sans"')
+      const html = source.replace('sans-serif', JSON.stringify(process.env.FOLIWARP_TEST_FAMILY || 'DejaVu Sans'))
       const pdf = r.render(html)
       assert.deepEqual(pdf, old(html))
       fs.writeFileSync(resolve(dir,id+'.pdf'), pdf)

@@ -6,6 +6,7 @@ const id = 'foliwarp-' + process.platform + '-' + process.arch + (process.platfo
 let create
 try {
   switch (id) {
+    case 'foliwarp-win32-x64':
     case 'foliwarp-darwin-arm64':
     case 'foliwarp-linux-x64-gnu':
     case 'foliwarp-linux-arm64-gnu':

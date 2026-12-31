@@ -2,6 +2,10 @@
 
 Render trusted, self-contained HTML and print CSS as PDFs or PNG previews. No browser, JavaScript execution or network resource loading. The package uses a native Node-API addon and includes TypeScript declarations. Use Node 22 or newer with optional dependencies enabled.
 
+```sh
+npm install foliwarp@0.1.1-preview.7
+```
+
 ```ts
 import { FoliwarpRenderer } from 'foliwarp'
 import { writeFile } from 'node:fs/promises'
@@ -33,4 +37,12 @@ Pass `{ pagedJs: true }` as the last argument to use Paged.js CSS conventions. F
 
 ### Native dependencies
 
-The package selects a matching binary for Apple silicon or GNU/Linux x64 and ARM64. Install Fontconfig, FreeType and the C++ runtime on Linux. Alpine/musl is unsupported. Supply the same local fonts for repeatable output. TypeScript applications need Node type declarations.
+The package selects the matching binary with npm optional dependencies. No compiler, browser download or postinstall script is needed.
+
+| Platform | Requirements |
+| --- | --- |
+| Windows x64 | x64 Node.js and the [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+| macOS ARM64 | Apple silicon with native Node.js |
+| GNU/Linux x64 or ARM64 | glibc 2.35+, libstdc++ with GLIBCXX_3.4.29, Fontconfig and FreeType |
+
+Alpine/musl is unsupported. Supply the same local fonts for repeatable output. TypeScript applications need Node type declarations.
