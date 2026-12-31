@@ -17,7 +17,7 @@ Blitz includes Mozilla resources. See the [MPL 2.0](licenses/MPL-2.0.txt) and th
 
 ## References
 
-Chromium provided the print reference. [Napkin Canvas](https://github.com/rassul-red/napkin-canvas) supplied layout cases for comparisons ([MIT notice](licenses/Napkin-Canvas.txt)). [Blood Browser](https://github.com/context-dot-dev/blood-browser) was a second implementation reference.
+Chromium provided the print reference. [Napkin Canvas](https://github.com/rassul-red/napkin-canvas) supplied layout cases for comparisons ([MIT notice](licenses/Napkin-Canvas.txt)).
 
 ## Five Pixels
 
