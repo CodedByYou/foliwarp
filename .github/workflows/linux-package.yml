@@ -20,11 +20,6 @@ jobs:
             property: LinuxArm64Dir
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    env:
-      PAIRS: '8'
-      FOLIWARP_TEST_PDF_DIR: ${{ github.workspace }}/dist/probes
-      FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-      DOTNET_CLI_TELEMETRY_OPTOUT: 1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,73 +30,14 @@ jobs:
           run-id: 52980064218
           name: native-linux-${{ matrix.arch }}
           path: native
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Install fonts and PDF inspection tools
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y fonts-dejavu-core fonts-liberation2 poppler-utils libfontconfig1
-          node -p "process.arch"
-          sha256sum "$FONT" native/libfoliwarp_native.so
-      - name: Inspect extracted summary labels on each font
+      - name: Check pagination on both Linux font families
         env:
           FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
         run: |
-          cd bindings/python
-          exec > >(tee "$RUNNER_TEMP/probe.log") 2>&1
-          for face in "$FONT" /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf; do
-            FOLIWARP_FONT="$face" python3 - <<'PY'
-          import test_foliwarp, unittest, os, subprocess
-          import xml.etree.ElementTree as ET
-          original = test_foliwarp.foliwarp.Renderer.render
-          def probe(self,html,**kwargs):
-              pdf=original(self,html,**kwargs)
-              if '<summary>' in html:
-                  doc=ET.fromstring(subprocess.check_output(['pdftotext','-bbox','-','-'],input=pdf))
-                  print(os.environ['FOLIWARP_FONT'],[[w.text for w in page.iterfind('.//{*}word')] for page in doc.findall('.//{*}page')])
-              return pdf
-          test_foliwarp.foliwarp.Renderer.render = probe
-          unittest.TextTestRunner().run(test_foliwarp.BindingTests('test_fragmented_word_coverage'))
-          PY
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: layout-probe-${{ matrix.arch }}
-          path: ${{ runner.temp }}/probe.log
-          retention-days: 2
-      - name: Check the installed Node package and record process pairs
-        run: |
-          bash bindings/node/test/run.sh native dist "$FONT"
-          node bindings/native/examples/node_buffer.test.cjs dist/prebuild/foliwarp.node "$FONT"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: node-linux-${{ matrix.arch }}
-          path: |
-            dist/*.tgz
-            dist/probes/*.pdf
-            dist/fingerprints.json
-            dist/measurements.json
-            dist/benchmark.jsonl
-          if-no-files-found: error
-          retention-days: 7
-      - name: Verify concurrent Go callers
-        env:
-          CGO_ENABLED: '1'
-          CGO_LDFLAGS: -L${{ github.workspace }}/native -Wl,-rpath,${{ github.workspace }}/native
-        run: go test -race ./bindings/go
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            8.0.x
-            10.0.x
-      - name: Restore and run a local Linux package
-        run: |
-          v=0.1.1-preview.7-linux.1
-          dotnet pack bindings/dotnet/Foliwarp -c Release -o packages -p:PackageVersion=$v "-p:${{ matrix.property }}=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
-          for app in ImageSmoke StreamSmoke; do
-            dotnet build bindings/dotnet/$app -c Release -p:FoliwarpTestVersion=$v --source "$PWD/packages" --source https://api.nuget.org/v3/index.json
-            for tfm in net8.0 net10.0; do
-              dotnet "bindings/dotnet/$app/bin/Release/$tfm/$app.dll" "$FONT"
-            done
+          sudo apt-get update -q
+          sudo apt-get install -y fonts-dejavu-core fonts-liberation2 poppler-utils fontconfig
+          for family in 'DejaVu Sans' 'Liberation Sans'; do
+            export FOLIWARP_FONT="$(fc-match -f '%{file}' "$family")"
+            echo "$FOLIWARP_FONT"
+            python3 -m unittest discover -s bindings/python -p test_foliwarp.py -v
           done

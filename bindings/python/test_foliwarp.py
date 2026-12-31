@@ -419,15 +419,19 @@ class BindingTests(unittest.TestCase):
 
         # Page totals were measured independently with Chrome 159.0.8154.113.
         # Numbered lines catch a missing line replaced by a repeated one.
-        def check(name, html, chrome_pages, unique):
+        def check(name, html, chrome_pages, unique, disclosures=None):
             pdf = self.renderer.render(style + html)
             xml = subprocess.check_output(["pdftotext", "-bbox", "-", "-"], input=pdf)
             pages = ET.fromstring(xml).findall(".//{*}page")
-            tokens, counts = [], []
+            tokens, counts, markers = [], [], []
             for index, page in enumerate(pages, 1):
                 active = []
                 words = sorted(page.iterfind(".//{*}word"), key=lambda w: float(w.get("yMin")))
-                counts.append(len(words))
+                # Poppler can expose the disclosure triangle as a standalone
+                # word with some fonts. Check it separately from body text.
+                count = sum(w.text == "▾" for w in words) if disclosures is not None else 0
+                markers.append(count)
+                counts.append(len(words) - count)
                 for word in words:
                     x, y, right, bottom = [float(word.get(k)) for k in ("xMin", "yMin", "xMax", "yMax")]
                     active = [a for a in active if a[3] > y]
@@ -435,7 +439,12 @@ class BindingTests(unittest.TestCase):
                         self.assertFalse(min(right, a[2]) > max(x, a[0]) and min(a[3], bottom) > y,
                                          (name, index, word.text, a[4], x, y))
                     active.append((x, y, right, bottom, word.text))
-                    tokens.append(word.text)
+                    if disclosures is None or word.text != "▾":
+                        tokens.append(word.text)
+            if disclosures is not None:
+                self.assertIn(markers, ([0] * len(chrome_pages), disclosures), name)
+                self.assertEqual([t for t in tokens if t.startswith("Key") and t != "Key"],
+                                 ["Key0", "Key1", "Key2", "Key3"], name)
             self.assertEqual(len(tokens), sum(chrome_pages), name)
             self.assertEqual(counts, chrome_pages, name)
             self.assertCountEqual([t for t in tokens if t.startswith("W")],
@@ -498,7 +507,7 @@ class BindingTests(unittest.TestCase):
                        "</details></td><td>Value</td></tr>"
                        for i, (start, n) in enumerate([(0, 3), (3, 20), (23, 6), (29, 4)]))
         check("summary", f"<div style='overflow:auto'><table>{head}<tbody>{body}</tbody></table></div>",
-              [15, 14, 14, 6], 33)
+              [15, 14, 14, 6], 33, disclosures=[2, 0, 2, 0])
 
     def test_gradient_image_planes(self):
         import re
