@@ -47,7 +47,7 @@ if (windows) {
   const symbols = [...fs.readFileSync(path.join(include,'foliwarp.h'),'utf8')
     .matchAll(/^(?:uint32_t|int32_t|void) (fw_\w+)\(/gm)].map(m => m[1])
   fs.writeFileSync(path.join(output,'exports.def'), ['LIBRARY '+lib,'EXPORTS',...symbols,''].join('\n'))
-  fs.writeFileSync(path.join(output,'version.h'), '#define FW_NPM_VERSION '+JSON.stringify(pkg.version)+'\n')
+  fs.writeFileSync(path.join(output,'fw-version.h'), '#define FW_NPM_VERSION '+JSON.stringify(pkg.version)+'\n')
   run('lib.exe', ['/nologo','/machine:x64','/def:exports.def','/out:fw.lib'], {cwd:output,stdio:'inherit'})
 }
 for (const [file, target] of [['node/addon.c',path.join(dest,'foliwarp.node')],
@@ -57,7 +57,7 @@ for (const [file, target] of [['node/addon.c',path.join(dest,'foliwarp.node')],
     // Run from an x64 MSVC developer shell. NODE_SDK is the node-gyp version directory.
     const sdk = process.env.NODE_SDK
     if (!sdk) throw Error('Set NODE_SDK to the directory containing include/node and x64/node.lib')
-    run('cl.exe', ['/nologo','/O2','/MD','/LD','/std:c17','/FIversion.h',
+    run('cl.exe', ['/nologo','/O2','/MD','/LD','/std:c17','/FI'+path.join(output,'fw-version.h'),
       '/I'+path.join(sdk,'include/node'), '/I'+include,source,'/link','/OUT:'+target,
       '/IMPLIB:'+path.basename(target)+'.lib','fw.lib',path.join(sdk,'x64/node.lib')],
       {cwd:output,stdio:'inherit'})
