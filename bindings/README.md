@@ -19,7 +19,7 @@ This builds the CLI and `libfoliwarp_native.dylib` on macOS or `libfoliwarp_nati
 
 Use the [Node.js binding](node/README.md) for applications. The native Linux builds target glibc 2.35+ and a C++ runtime with GLIBCXX_3.4.29. Install Fontconfig and FreeType. Alpine/musl requires a separate build.
 
-The [native Linux workflow](../.github/workflows/linux-native.yml) builds the CLI and shared library on each architecture. It tests the installed npm tarballs, the Python and Go wrappers and a local .NET package. To package an existing release build for Node, run the following commands with a Node installation that includes development headers.
+The [native Linux workflow](../.github/workflows/linux-native.yml) builds the CLI and shared library on each architecture. It tests the installed npm tarballs, the Python and Go wrappers and a local .NET package. The [Windows workflow](../.github/workflows/node-windows.yml) builds the x64 addon with MSVC, verifies the released DLL by SHA-256, and tests the same prebuild on Node 22 and 24. To package an existing macOS or Linux release build for Node, run the following commands with a Node installation that includes development headers.
 
 ```sh
 python3 bindings/notices.py "$REL/Notices.txt" "$(rustc -vV | awk '/^host:/ {print $2}')"
@@ -32,7 +32,9 @@ Install both the wrapper and the matching native tarball in your application.
 npm install --offline --ignore-scripts /path/to/node-packages/*.tgz
 ```
 
-Use a clean staging directory containing only the two tarballs for your platform. For .NET packaging, pass `LinuxX64Dir` and/or `LinuxArm64Dir` to `dotnet pack` with the directories containing the matching shared libraries. Include all target notices.
+Use a clean staging directory containing only the two tarballs for your platform. On Windows use an x64 MSVC developer shell with `NODE_SDK` set to the node-gyp directory containing `include/node` and `x64/node.lib`. Pass the folder containing `foliwarp_native.dll` and `Notices.txt` to the same packing script.
+
+For .NET packaging, pass `LinuxX64Dir` and/or `LinuxArm64Dir` to `dotnet pack` with the directories containing the matching shared libraries. Include all target notices.
 
 ## Node-API buffer example
 

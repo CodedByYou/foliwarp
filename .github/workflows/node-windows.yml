@@ -1,9 +1,6 @@
 name: Windows Node x64
 on:
   workflow_dispatch:
-  push:
-    branches: [lab/node-linux]
-    paths: ['.github/workflows/node-windows.yml', 'bindings/node/**']
 permissions:
   contents: read
 jobs:

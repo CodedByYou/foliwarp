@@ -12,7 +12,7 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Node.js and TypeScript
 
-The [Node.js preview](bindings/node/README.md) supports Node 22+ on GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. This branch builds local npm tarballs. The published NuGet preview.7 does not include Linux binaries.
+The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64, GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. This branch builds local npm tarballs. The published NuGet preview.7 does not include Linux binaries.
 
 ## Use Foliwarp from C#, Go or Python
 
