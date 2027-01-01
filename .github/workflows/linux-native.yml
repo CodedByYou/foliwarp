@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  FOLIWARP_TEST_NESTING: '1'
 jobs:
   build:
     strategy:

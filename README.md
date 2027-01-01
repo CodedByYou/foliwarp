@@ -153,6 +153,7 @@ See [Memory ownership and lifecycle](docs/memory-ownership.md) for renderer life
 ## Writing templates
 
 - Use trusted, self-contained UTF-8 HTML up to 15 MiB, including embedded assets. Render any JavaScript-driven content to static HTML first.
+- The source build rejects documents deeper than 64 nested HTML elements, including implicit `html` and `body` elements. This limit applies to the parsed tree. Sibling rows do not add depth. Published preview.8 lacks this safeguard.
 - Put CSS in a `<style>` block. Set paper size and margins with `@page` and use `break-inside: avoid` for groups such as a signature and its label.
 - Supply the fonts used by your design. A different font can change line breaks and pagination. For inline images, use double-quoted sources such as `<img src="data:image/png;base64,…">`.
 - Check your own templates before deploying. This is an early release tested on Apple silicon. CSS support and complex page breaks are still evolving.

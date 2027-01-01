@@ -16,6 +16,9 @@ static void Expect<T>(Action action) where T : Exception
 if (args.Length == 0) throw new ArgumentException("Pass at least one font path");
 using var renderer = new FoliwarpRenderer(args);
 const string small = "<!doctype html><p>Invoice 123</p>";
+// The separate NuGet install job also exercises older packages that predate this guard.
+if (Environment.GetEnvironmentVariable("FOLIWARP_TEST_NESTING") == "1")
+    Nesting.Check(renderer, small);
 // Build a multi-chunk input even when font subsetting or compression
 // makes a particular page count fit in one callback.
 string large;
