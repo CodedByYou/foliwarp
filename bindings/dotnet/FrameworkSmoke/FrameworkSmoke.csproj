@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net48</TargetFramework>
-    <FoliwarpTestVersion Condition="'$(FoliwarpTestVersion)' == ''">0.1.1-preview.7</FoliwarpTestVersion>
+    <FoliwarpTestVersion Condition="'$(FoliwarpTestVersion)' == ''">0.1.1-preview.8</FoliwarpTestVersion>
     <OutputType>Exe</OutputType>
     <PlatformTarget>x64</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>

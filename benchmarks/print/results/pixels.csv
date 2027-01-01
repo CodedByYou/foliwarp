@@ -1,0 +1,13 @@
+fixture,dpi,pages,pages_with_differences,rgb_pixels_changed
+invoice,96,1,0,0
+invoice,144,1,0,0
+invoice,300,1,0,0
+invoice,600,1,0,0
+table101,96,101,0,0
+table101,144,101,0,0
+table101,300,101,0,0
+table101,600,101,0,0
+orders,96,233,0,0
+orders,144,233,0,0
+orders,300,233,0,0
+orders,600,233,0,0

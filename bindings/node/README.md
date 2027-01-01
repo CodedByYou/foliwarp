@@ -2,8 +2,10 @@
 
 Render trusted, self-contained HTML and print CSS as PDFs or PNG previews. No browser, JavaScript execution or network resource loading. The package uses a native Node-API addon and includes TypeScript declarations. Use Node 22 or newer with optional dependencies enabled.
 
+For a source build, follow the Node.js section of `bindings/README.md` in the repository. After publication, install the matching wrapper and native binary together.
+
 ```sh
-npm install foliwarp@0.1.1-preview.7
+npm install foliwarp@0.1.1-preview.8
 ```
 
 ```ts

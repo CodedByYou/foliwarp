@@ -1,0 +1,53 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foliwarp · Paper &amp; Co. print benchmark</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#122333;background:#f6f5ef;font:16px/1.5 system-ui;--green:#00766e;--grey:#7b8897}header{background:#071b2d;color:#f6f5ef;padding:42px 0 54px}main,header>div{max-width:1140px;padding:0 5%;margin:auto}h1{font:normal clamp(38px,6vw,71px)/1.1 Georgia;letter-spacing:-.045em;margin:.35em 0}h2{font-size:24px;letter-spacing:-.03em;margin:38px 0 12px}strong{color:#68e3e4}small,.label{font-size:12px;letter-spacing:.1em;text-transform:uppercase;font-weight:650}header p{color:#c2d1db;margin-bottom:0}.panel{margin-top:-24px;background:white;border:1px solid #d1dce0;padding:clamp(14px,3vw,32px);border-radius:14px}button,select{background:transparent;border:1px solid #b6c5cb;border-radius:24px;padding:10px 16px;font:inherit;color:inherit;font-size:14px;cursor:pointer}button[aria-pressed=true]{background:#123048;color:white;border-color:#123048}.buttons{display:flex;gap:6px;flex-wrap:wrap}select{margin-left:auto}.big{display:flex;align-items:baseline;gap:22px;flex-wrap:wrap;margin:1em 0 0}.big b{font:normal clamp(48px,9vw,78px)/1.3 Georgia;color:var(--green);letter-spacing:-.05em}#subtitle{font-size:18px;font-weight:600}.bar{height:18px;background:#ecf1f3;margin:6px 0 14px;border-radius:3px;overflow:hidden}.bar div{height:100%;background:var(--green)}.bar.alt div{background:#79899c}.row{display:flex;justify-content:space-between;gap:14px;font-size:15px} .row b,td{font-variant-numeric:tabular-nums}p{max-width:85ch}#note,footer,p.muted{font-size:14px;color:#475967}.scroll{overflow:auto}table{width:100%;white-space:nowrap;border-collapse:collapse;text-align:right;font-size:14px}td,th{padding:12px 11px;border-bottom:1px solid #cfdbdd}th{font-size:12px;text-transform:uppercase;color:#506476}td:first-child,th:first-child{text-align:left}tr.fw{font-weight:650;color:var(--green)}a{color:#00675f}details{padding:16px 0;margin-top:18px;border-top:1px solid #bdcbce}summary{cursor:pointer;font-weight:650}li{margin:.6em 0}footer{padding:18px 0 70px}code{word-wrap:break-word}#outputs{margin-top:18px;display:flex;gap:20px;flex-wrap:wrap}@media(max-width:620px){select{margin-left:0}.big{gap:0}.buttons button{font-size:13px;padding:8px 11px}.row{font-size:14px}}
+</style>
+<header><div><small><strong>Foliwarp 0.1.1-preview.8 · candidate</strong> &nbsp;/&nbsp; Apple M5 · Node 24.19.0</small>
+<h1>One invoice. Ten thousand orders.</h1><p>Three original HTML documents, printed on the same Mac with Foliwarp and Chrome 159.0.8154.113. Both renderers get the same input and fonts.</p></div></header>
+<main><section class=panel>
+<div class=buttons><button>Invoice</button><button>4,301 orders</button><button>10,000 orders</button><select aria-label="Comparison metric" id="metric"><option value="median_ms">Warm median</option><option value="p95_ms">Warm p95</option><option value="first_ms">First PDF</option><option value="CPU_ms">CPU time</option><option value="peak_MiB">Peak footprint</option><option value="bytes">PDF size</option></select></div>
+<div class="big"><b id="ratio"></b><span aria-live="polite" id="subtitle"></span></div><div id=bars></div><p id=note></p><div id="outputs"></div></section>
+<h2>Warm HTML-to-PDF results</h2>
+<div class=scroll><table><thead><tr><th>Document / engine</th><th>Runs</th><th>Median</th><th>p95</th><th>CPU / PDF</th><th>Peak</th><th>Output</th></tr></thead><tbody id="results"></tbody></table></div>
+<p class=muted>Times in milliseconds. Memory is the median of three separately sampled peak physical footprints. Each warm request submits the HTML again. Chrome uses a single open tab. Foliwarp reuses a renderer with the Arial faces loaded.</p>
+<h2>What if Chrome already has the page?</h2>
+<p>This control skips sending fresh HTML to Chrome. The browser prints the same loaded page again. Foliwarp still receives HTML and produces a new PDF each time.</p>
+<div class=scroll><table><thead><tr><th>Document</th><th>Foliwarp median</th><th>Chrome print only</th><th>Chrome print only p95</th></tr></thead><tbody id="control"></tbody></table></div>
+<h2>Output checks</h2><p id="pixel"></p>
+<div class=scroll><table><thead><tr><th>Changed RGB pixels</th><th>96 DPI</th><th>144 DPI</th><th>300 DPI</th><th>600 DPI</th></tr></thead><tbody id=checks></tbody></table></div>
+<details open><summary>Test conditions and limits</summary>
+<ul><li>One Apple M5 Mac with 32 GiB RAM, macOS 27.0.1. Local fonts, no external assets, identical HTML and print CSS. Server-style, sequential requests with no HTTP, template generation or disk writes in the render timer.</li>
+<li>Eight alternating pairs of processes per input. Each process prints once, warms up five more times and then performs 60, 10 or 6 timed renders. Warm medians and nearest-rank p95 pool the recorded calls. The preloaded Chrome control runs four processes per document.</li>
+<li>Time to first PDF starts in an already running Node process with the HTML in memory. It includes loading the package and fonts or launching Chrome with a temporary profile and opening the DevTools pipe. The invoice has 20 first runs per engine, the tables have eight. OS file caches were retained.</li>
+<li>Chrome runs headless with GPU acceleration and frame limiting disabled. Node uses the DevTools pipe directly with Page.setDocumentContent and Page.printToPDF. CSS page size, printed backgrounds and untagged output are requested. Elapsed time includes decoding the returned base64 PDF. No Playwright overhead or browser launch in warm timings.</li>
+<li>CPU includes Node user and system time plus Chrome process CPU deltas via SystemInfo.getProcessInfo. Median process mean per document. Peak physical footprint is summed across Node and its children, excluding the sampler, roughly every 10 ms in a separate pass after warmup. This includes the host and can miss short spikes.</li>
+<li>This is an unreleased build. The simple invoice and fixed-layout tables exercise specific code paths. These figures do not predict general website rendering, production concurrency, or other hardware. Neither engine is doing external network work.</li></ul></details>
+<footer><a href="benchmarks.csv">Benchmark CSV</a> · <a href="pixels.csv">Pixel counts</a> · <a href="measurements.jsonl">Raw timing data</a> · <a href="preloaded.jsonl">Print-only control</a></footer>
+</main>
+<script>
+const data=PLACEHOLDERDATA, pixels=PLACEHOLDERPIXELS;
+const ids=['invoice','table101','orders'],labels=['Invoice','101 pages','233 pages']
+const at=(i,e)=>data.find(d=>d.pages===[1,101,233][i]&&d.engine===e)
+const $=id=>document.getElementById(id),fmt=n=>n.toFixed(n<1?3:2),btns=[...document.querySelectorAll('button')];
+let sel=2;
+function draw(){
+ btns.forEach((b,i)=>b.setAttribute('aria-pressed',String(sel===i)))
+ const f=at(sel,'foliwarp'),c=at(sel,'chrome'),key=$('metric').value,a=f[key],b=c[key],size=key==='bytes',mem=key==='peak_MiB'
+ const format=x=>size?x.toLocaleString('en-US')+' bytes':fmt(x)+(mem?' MiB':' ms')
+ $('ratio').textContent=(size||mem)?((1-a/b)*100).toFixed(1)+'%':(b/a).toFixed(1)+'×'
+ $('subtitle').textContent=(size?'smaller PDF':mem?'lower peak footprint':'Chrome time ÷ Foliwarp time')+' · '+f.document+' · '+f.pages+(f.pages===1?' page':' pages')
+ $('bars').innerHTML=['Foliwarp','Chrome 159'].map((s,i)=>'<div class=row><span>'+s+'</span><b>'+format([a,b][i])+'</b></div><div class="bar '+(i?'alt':'')+'"><div style="width:'+100*[a,b][i]/Math.max(a,b)+'%"></div></div>').join('')
+ $('note').textContent=({median_ms:f.samples+' measured calls per engine, reusing a renderer or an open Chrome tab. No browser startup is included.',p95_ms:'95th percentile of '+f.samples+' calls per engine after warmup.',first_ms:f.first_n+' launches per engine. Host Node startup is excluded. Includes renderer or browser initialization.',CPU_ms:'CPU milliseconds include Node and browser child processes. They differ from elapsed latency.',peak_MiB:'Median sampled peak across three runs, including Node and browser processes.',bytes:'One complete PDF from each engine. Both have '+f.pages+' page'+(sel?'s.':'.')})[key]
+ $('outputs').innerHTML=['foliwarp','chrome'].map((e,i)=>'<a href="'+e+'-'+ids[sel]+'.pdf">Open '+(i?'Chrome':'Foliwarp')+' PDF</a>').join(' &nbsp; · &nbsp; ')+' &nbsp; · &nbsp; <a href="'+ids[sel]+'.html">Source HTML</a>'
+}
+for(let i=0;i<3;i++){
+ const f=at(i,'foliwarp'),p=at(i,'preloaded')
+ btns[i].onclick=()=>{sel=i;draw()}
+ for(const d of [f,at(i,'chrome')])$('results').innerHTML+='<tr class="'+(d===f?'fw':'')+'"><td>'+labels[i]+' · '+(d===f?'Foliwarp':'Chrome')+'</td><td>'+d.samples+'</td><td>'+fmt(d.median_ms)+'</td><td>'+fmt(d.p95_ms)+'</td><td>'+fmt(d.CPU_ms)+'</td><td>'+fmt(d.peak_MiB)+' MiB</td><td>'+d.bytes.toLocaleString('en-US')+' B</td></tr>'
+ $('control').innerHTML+='<tr><td>'+labels[i]+'</td><td>'+fmt(f.median_ms)+' ms</td><td>'+fmt(p.median_ms)+' ms</td><td>'+fmt(p.p95_ms)+' ms</td></tr>'
+ $('checks').innerHTML+='<tr><td>'+labels[i]+'</td>'+pixels.filter(d=>d[0]===ids[i]).map(d=>'<td>'+d[4].toLocaleString('en-US')+'</td>').join('')+'</tr>'
+}
+$('pixel').textContent='All 335 pages have matching page counts and identical layout-preserving text extraction. PDFium 153.0.7999.0 compared every RGB channel, with zero tolerance, at four resolutions. '+pixels.reduce((s,d)=>s+d[3],0)+' of 1,340 page comparisons had differing pixels.'
+$('metric').onchange=draw;draw()
+</script></html>

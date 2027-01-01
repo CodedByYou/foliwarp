@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Paper &amp; Co. · Invoice 001</title>
+<style>
+  @page { size: A4; margin: 20mm }
+  body { color: #11233b; font: 16px/1.5 Arial, sans-serif; margin: 0 }
+  header, footer { display: flex; justify-content: space-between; align-items: baseline }
+  header { padding-bottom: 16px; border-bottom: 3px solid #16758b }
+  h1 { margin: 58px 0 4px; font: 56px/1.1 Arial, sans-serif }
+  p { margin: 0 0 48px; color: #45536b }
+  table { width: 100%; border-collapse: collapse }
+  th, td { padding: 14px; text-align: right; border-bottom: 1px solid #cbd5e1 }
+  th { background: #11233b; color: white }
+  th:first-child, td:first-child { text-align: left }
+  tfoot { color: #12697c; font-size: 22px }
+  footer { margin-top: 76px; padding-top: 18px; border-top: 1px solid #11233b;
+           break-inside: avoid }
+</style>
+<header><span>PAPER &amp; CO.</span><span>STATIONERY / 001</span></header>
+<h1>Invoice 001</h1>
+<p>One sheet, one pen, one full stop.</p>
+<table>
+  <thead><tr><th>Item</th><th>Quantity</th><th>Amount</th></tr></thead>
+  <tbody>
+    <tr><td>Ivory paper, A4</td><td>1</td><td>$2.00</td></tr>
+    <tr><td>Midnight ink</td><td>1</td><td>$0.50</td></tr>
+  </tbody>
+  <tfoot><tr><td colspan="2">Total</td><td>$2.50</td></tr></tfoot>
+</table>
+<footer><span>I owe you one sheet of paper.</span><span>A. Page</span></footer>
+</html>

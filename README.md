@@ -18,6 +18,8 @@ The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64,
 
 **Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.
 
+**Preview.8 candidate** · [Changes and validation](docs/preview-8.md) · [Reproduce the Chrome benchmark](benchmarks/print/README.md)
+
 [NuGet preview.7](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) adds PNG previews of printed pages. It also improves streaming, pagination and Windows font memory use. Check page breaks in long tables and multi-column templates when upgrading.
 
 | C# API | Targets | Use it for |
@@ -80,7 +82,7 @@ Here's the sample invoice on macOS with Arial installed.
 
 Open `invoice.pdf` and look for the signature at the bottom of the page. To try another typeface, change the CSS family in the example and pass its regular and bold font files. Use a fresh output filename for each render. The CLI refuses to overwrite existing files.
 
-For pipelines, use `-o -` to write PDF bytes to stdout. Rust callers can pass a writer to `foliwarp::render_to`. See [streaming and memory](docs/memory-streaming.md#direct-pdf-output-after-paint) for buffering and error handling.
+For pipelines, use `-o -` to write PDF bytes to stdout. Rust callers can use `foliwarp::render_to` for in-memory HTML or `foliwarp::render_file_to` for a [file on disk](docs/memory-streaming.md#file-input). See [streaming and memory](docs/memory-streaming.md#direct-pdf-output-after-paint) for buffering and error handling. For disposable destinations, the Rust and C source builds also support [writing page content during painting](docs/memory-streaming.md#progressive-pdf-output).
 
 ## Choosing a font format
 
