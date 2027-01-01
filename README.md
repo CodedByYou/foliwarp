@@ -17,6 +17,10 @@ A Rust print engine that runs inside your .NET or Node.js app.
 
 </div>
 
+> [!WARNING]
+> **Only render trusted templates in process.** If users supply HTML or CSS, render it in a separate process with restricted permissions and resource limits.
+> In either setup, escape user values where you insert them. Razor automatically HTML-encodes strings like `@Model.CustomerName`. Avoid `Html.Raw` for user input.
+
 https://github.com/user-attachments/assets/91884fa4-3757-414f-9bfd-0f12ad7677ab
 
 <div align="center">
@@ -228,7 +232,6 @@ Foliwarp 0.1.1 supports trusted, self-contained HTML and print CSS.
 - **Static HTML.** Foliwarp does not execute JavaScript. If a script draws your charts, turn them into HTML or SVG first.
 - **Self-contained input.** Put your CSS in a `<style>` block and embed images as `data:` URLs. The HTML input, including embedded assets, is limited to 15 MiB.
 - **Nesting limit.** Foliwarp rejects trees deeper than 64 elements, including implicit `html` and `body`. The renderer stays usable after the error. Sibling rows do not increase depth.
-- **Trusted templates.** The native renderer runs inside your process. Isolate untrusted HTML in a separate, resource-limited process.
 - **CSS support is still growing.** Check page breaks on your longest document. The [template tips](docs/guide.md#writing-templates) help.
 - **Arabic text can come out of `pdftotext` in the wrong order.** It looks right on the page. [What works instead](docs/preview-8.md#arabic-in-pdf-readers)
 
