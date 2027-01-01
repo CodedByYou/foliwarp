@@ -134,6 +134,16 @@ impl Primitive for BinaryStr<'_> {
         const ESCAPED: u128 =
             (1 << b'(') | (1 << b')') | (1 << b'\\') | (1 << b'\n') | (1 << b'\r');
         buf.limits.register_str_len(self.0.len());
+        // A single two-byte CID dominates separately positioned text. Emit
+        // its entire literal at once when neither byte requires escaping.
+        if let [a, b] = *self.0 {
+            if (a >= 128 || ESCAPED & (1 << a) == 0)
+                && (b >= 128 || ESCAPED & (1 << b) == 0)
+            {
+                buf.inner.extend_from_slice(&[b'(', a, b, b')']);
+                return;
+            }
+        }
         buf.reserve(2 + self.0.len());
         buf.inner.push(b'(');
         for &byte in self.0 {

@@ -41,6 +41,33 @@ async function main() {
   assert.throws(() => r.renderInto(html,Buffer.alloc(1)),{code:'PDF_BUFFER_FULL'})
   assert.throws(() => r.render('x'.repeat(15*1024*1024+1)))
   await assert.rejects(r.renderAsync(''))
+  // Check both sides of the short-input threshold, including embedded NUL,
+  // replacement characters and a string that fills three bytes per unit.
+  for (const units of [255, 256, 257, 4096]) {
+    const end = ' مرحبا 😀 \0 \ud800 x \udc00</p>'
+    const mixed = '<p>' + '界'.repeat(units - 3 - end.length) + end
+    const expected = old(mixed)
+    assert.deepEqual(r.render(mixed), expected)
+    assert.deepEqual(await r.renderAsync(mixed), expected)
+    const dense = '界'.repeat(units)
+    assert.deepEqual(r.render(dense), old(dense))
+  }
+  // At the byte limit, leave a four-byte scalar across the end of the
+  // read window. Truncation must never turn an oversized string into a PDF.
+  const limit = 15 * 1024 * 1024
+  const first = '<p>Large ↗</p><!--', trailer = '-->'
+  const large = first + 'x'.repeat(limit - Buffer.byteLength(first + trailer + '😀')) + '😀' + trailer
+  assert.equal(Buffer.byteLength(large), limit)
+  const kept = r.render(large)
+  assert.deepEqual(kept, old(large))
+  assert.deepEqual(await r.renderAsync(large), kept)
+  for (const extra of ['x', '界', '😀', 'x😀', '😀😀']) {
+    assert.throws(() => r.render(large + extra), /15 MiB/)
+  }
+  await assert.rejects(r.renderAsync(large + '😀'), /15 MiB/)
+  assert.deepEqual(r.render(large), kept)
+  // Under the JS string length limit but over the UTF-8 byte limit.
+  assert.throws(() => r.render('界'.repeat(5*1024*1024+1)), /15 MiB/)
   for (const [name, source] of Object.entries(cases)) {
     const expected = old(source)
     assert.deepEqual(r.render(source),expected)

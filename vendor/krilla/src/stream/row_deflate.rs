@@ -229,11 +229,19 @@ fn tag(a: u64) -> usize {
 fn match_len(b: &[u8], i: usize, j: usize) -> usize {
     let n = 258.min(b.len() - i);
     let mut l = 0;
-    while l + 8 <= n {
-        let z = load(b, i + l) ^ load(b, j + l);
-        if z != 0 {
-            return l + (z.trailing_zeros() >> 3) as usize;
+    let (x, y) = (&b[i..i+n], &b[j..j+n]);
+    while l + 16 <= n {
+        let lo = load(x, l) ^ load(y, l);
+        let hi = load(x, l+8) ^ load(y, l+8);
+        if lo | hi != 0 {
+            return l + if lo == 0 { 8 + (hi.trailing_zeros() >> 3) as usize }
+                        else { (lo.trailing_zeros() >> 3) as usize };
         }
+        l += 16;
+    }
+    if l + 8 <= n {
+        let z = load(x, l) ^ load(y, l);
+        if z != 0 { return l + (z.trailing_zeros() >> 3) as usize; }
         l += 8;
     }
     while l < n && b[i + l] == b[j + l] {
@@ -242,7 +250,28 @@ fn match_len(b: &[u8], i: usize, j: usize) -> usize {
     l
 }
 
-pub(super) fn compress(b: &[u8]) -> Option<Vec<u8>> {
+/// Owned by one document's compression worker. The existing page and
+/// match limits bound both vectors, including aborted compression attempts.
+#[derive(Default)]
+pub(crate) struct PageScratch {
+    back: Vec<u16>,
+    tokens: Vec<Token>,
+    encoded: Vec<u8>,
+}
+
+#[cfg(test)]
+fn compress(b: &[u8]) -> Option<Vec<u8>> {
+    PageScratch::default().compress(b).map(<[u8]>::to_vec)
+}
+
+impl PageScratch {
+    pub(super) fn compress(&mut self, b: &[u8]) -> Option<&[u8]> {
+        compress_into(b, &mut self.back, &mut self.tokens, &mut self.encoded)?;
+        Some(&self.encoded)
+    }
+}
+
+fn compress_into(b: &[u8], back: &mut Vec<u16>, tokens: &mut Vec<Token>, encoded: &mut Vec<u8>) -> Option<()> {
     if !(16384..=MAX_PAGE).contains(&b.len()) {
         return None;
     }
@@ -250,13 +279,18 @@ pub(super) fn compress(b: &[u8]) -> Option<Vec<u8>> {
     let mut short_heads = [0u16; 4096];
     // Position zero is the end of a chain. Every link points strictly
     // backwards. Keep distances inside the 32 KiB DEFLATE window.
-    let mut back = vec![0u16; b.len()];
+    // Both indices start empty. A link is reachable only after the
+    // corresponding position has been indexed on this page.
+    if back.len() < b.len() {
+        back.resize(b.len(), 0);
+    }
     let mut ll = [0u16; 286];
     ll[256] = 1;
     let mut dd = [0u16; 30];
     let mut i = 0;
     let mut unmatched = 0;
-    let mut tokens = Vec::with_capacity(b.len() / 24);
+    tokens.clear();
+    tokens.reserve(b.len() / 24);
     while i + 8 < b.len() {
         let mut best = 3;
         let mut off = 0;
@@ -354,13 +388,26 @@ pub(super) fn compress(b: &[u8]) -> Option<Vec<u8>> {
         if best <= 64 {
             let stride = if best <= 16 { 1 } else { 2 };
             let mut j = i + 1;
-            while j < end && j + 8 <= b.len() {
+            let until = end.min(b.len() - 7);
+            while j + stride < until {
+                let first = load(b, j);
+                let second = load(b, j + stride);
+                let ka = hash(first);
+                let kb = hash(second);
+                short_heads[tag(first)] = j as u16;
+                short_heads[tag(second)] = (j + stride) as u16;
+                back[j] = heads[ka];
+                heads[ka] = j as u16;
+                back[j + stride] = heads[kb];
+                heads[kb] = (j + stride) as u16;
+                j += stride * 2;
+            }
+            if j < until {
                 let word = load(b, j);
                 let key = hash(word);
                 short_heads[tag(word)] = j as u16;
                 back[j] = heads[key];
                 heads[key] = j as u16;
-                j += stride;
             }
         }
         i = end;
@@ -373,15 +420,19 @@ pub(super) fn compress(b: &[u8]) -> Option<Vec<u8>> {
     }
     let ll = tree(&ll, 15)?;
     let dd = tree(&dd, 15)?;
+    // A worker owns at most one encoded page. The PDF stream borrows it
+    // until the next job, including when a later page falls back.
+    encoded.clear();
+    encoded.reserve(b.len() / 7);
     let mut w = Bits {
-        out: Vec::with_capacity(b.len() / 7),
+        out: std::mem::take(encoded),
         acc: 0,
         n: 0,
     };
     w.out.extend_from_slice(&[0x78, 0x01]);
     header(&mut w, &ll, &dd)?;
     let mut from = 0;
-    for t in tokens {
+    for t in tokens.iter() {
         for &v in &b[from..t.start as usize] {
             w.put(ll[v as usize]);
         }
@@ -415,7 +466,8 @@ pub(super) fn compress(b: &[u8]) -> Option<Vec<u8>> {
         .extend_from_slice(&w.acc.to_le_bytes()[..w.n.div_ceil(8) as usize]);
     w.out
         .extend_from_slice(&libdeflater::adler32(b).to_be_bytes());
-    Some(w.out)
+    *encoded = w.out;
+    Some(())
 }
 
 #[cfg(test)]
@@ -445,6 +497,39 @@ mod tests {
             })
             .collect();
         assert!(compress(&random).is_none());
+    }
+
+    #[test]
+    fn shorter_page_reuses_only_the_previous_allocation() {
+        let mut scratch = PageScratch::default();
+        let long = b"BT 1 0 0 1 40 60 Tm (first page) Tj ET ".repeat(1500);
+        let short = b"q 0 0 10 10 re f Q ".repeat(1000);
+        let len = scratch.compress(&long).unwrap().len();
+        let ptr = scratch.encoded.as_ptr();
+        let expected = compress(&short).unwrap();
+        assert!(expected.len() < len);
+        assert!(scratch.compress(&[]).is_none());
+        let bytes = scratch.compress(&short).unwrap();
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn workspace_reuse_matches_fresh_after_aborted_and_short_pages() {
+        let mut scratch = PageScratch::default();
+        let mut state = 29u32;
+        let noise: Vec<_> = (0..65535)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        for n in [16384, 65535, 32768, 32769, 16383, 65536, 32767] {
+            let page: Vec<_> = noise[..n % 317 + 5].iter().copied().cycle().take(n).collect();
+            assert_eq!(scratch.compress(&page), compress(&page).as_deref());
+            assert!(scratch.compress(&noise).is_none());
+            assert_eq!(scratch.compress(&page), compress(&page).as_deref());
+        }
     }
 
     #[test]

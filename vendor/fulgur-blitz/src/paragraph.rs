@@ -549,6 +549,9 @@ fn draw_decoration_line(
 type InkPoint = (f32, f32);
 #[derive(Default)]
 struct InkBand {
+    // Convert outline points to the stripe's CSS pixel coordinate system
+    // before line intersections or Bezier subdivision.
+    scale: f32,
     start: InkPoint,
     at: InkPoint,
     low: f32,
@@ -602,17 +605,31 @@ impl InkBand {
     }
 }
 impl skrifa::outline::OutlinePen for InkBand {
-    fn move_to(&mut self, x:f32, y:f32) { self.at = (x,y); self.start = self.at; }
-    fn line_to(&mut self, x:f32, y:f32) { self.line(self.at,(x,y)); self.at = (x,y); }
-    fn quad_to(&mut self, cx:f32, cy:f32, x:f32, y:f32) {
-        self.bezier([self.at, (cx,cy), (x,y), (0.,0.)],3,10);
-        self.at = (x,y);
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.at = (x * self.scale, y * self.scale);
+        self.start = self.at;
     }
-    fn curve_to(&mut self, a:f32,b:f32,c:f32,d:f32,x:f32,y:f32) {
-        self.bezier([self.at, (a,b), (c,d), (x,y)],4,10);
-        self.at = (x,y);
+    fn line_to(&mut self, x: f32, y: f32) {
+        let end = (x * self.scale, y * self.scale);
+        self.line(self.at, end);
+        self.at = end;
     }
-    fn close(&mut self) { self.line(self.at,self.start); self.at = self.start; }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let s = self.scale;
+        let end = (x*s, y*s);
+        self.bezier([self.at, (cx*s, cy*s), end, (0.,0.)], 3, 10);
+        self.at = end;
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        let s = self.scale;
+        let end = (x*s, y*s);
+        self.bezier([self.at, (a*s,b*s), (c*s,d*s), end], 4, 10);
+        self.at = end;
+    }
+    fn close(&mut self) {
+        self.line(self.at, self.start);
+        self.at = self.start;
+    }
 }
 
 fn draw_solid_text_lines(canvas: &mut Canvas<'_, '_>, run: &ShapedGlyphRun, x: f32, baseline: f32, width: f32, before_text: bool) {
@@ -676,6 +693,16 @@ fn draw_solid_text_lines(canvas: &mut Canvas<'_, '_>, run: &ShapedGlyphRun, x: f
             let pad = thickness.min(13.);
             let outlines = font.outline_glyphs();
             let location = LocationRef::default();
+            // Skrifa 0.37's scaled HarfBuzz TrueType path interprets a
+            // fixed-point scale in the wrong units. Request design units
+            // and apply the floating-point ppem / UPEM transform exactly
+            // once. CFF outlines already include their font matrix.
+            let (size, scale) = if outlines.format() == Some(skrifa::outline::OutlineGlyphFormat::Glyf) {
+                let upem = font.metrics(Size::unscaled(), location).units_per_em;
+                (Size::unscaled(), if upem == 0 { 1.0 } else { em / f32::from(upem) })
+            } else {
+                (Size::new(em), 1.0)
+            };
             let metrics = font.glyph_metrics(Size::new(em), location);
             let mut pen = 0.;
             for g in &run.glyphs {
@@ -686,8 +713,8 @@ fn draw_solid_text_lines(canvas: &mut Canvas<'_, '_>, run: &ShapedGlyphRun, x: f
                 let id = skrifa::GlyphId::new(g.id);
                 if metrics.bounds(id).is_some_and(|b| b.y_min > high || b.y_max < low) { continue; }
                 let Some(glyph) = outlines.get(id) else { continue };
-                let mut band = InkBand {low, high, left:f32::INFINITY, right:f32::NEG_INFINITY, ..Default::default()};
-                if glyph.draw(skrifa::outline::DrawSettings::unhinted(Size::new(em), location)
+                let mut band = InkBand {scale, low, high, left:f32::INFINITY, right:f32::NEG_INFINITY, ..Default::default()};
+                if glyph.draw(skrifa::outline::DrawSettings::unhinted(size, location)
                     .with_path_style(skrifa::outline::pen::PathStyle::HarfBuzz), &mut band).is_err()
                     || band.left > band.right { continue; }
                 let left = x + (gx + band.left - pad) * PT;
@@ -1069,6 +1096,58 @@ pub(crate) fn tabular_figures(bytes: &Arc<FontProgram>, index: u32) -> Option<st
     })
 }
 
+// A bidi line arrives in visual run order. Recover its logical range only
+// when the runs form a partition of one source. Never bridge an omitted
+// cluster, an independent link or a line/page boundary.
+fn reordered_line(items: &[LineItem]) -> Option<&str> {
+    let [LineItem::Text(first), .., LineItem::Text(last)] = items else { return None };
+    let start = last.glyphs.last()?.text_range.start;
+    if first.glyphs.first()?.text_range.start <= start {
+        return None;
+    }
+    let mut left = usize::MAX;
+    let mut right = 0;
+    let mut ranges = Vec::with_capacity(items.len());
+    let mut descending = false;
+    let mut forward = false;
+    for item in items {
+        let LineItem::Text(run) = item else { return None };
+        if !Arc::ptr_eq(&first.text, &run.text) || run.link.is_some()
+            || !matches!(run.decoration.paint, InlinePaint::None)
+            || !run.decoration.line.is_none() || run.color[3] != 255
+            || run.font_size.to_f32() <= 0. || run.synthetic_italic
+        {
+            return None;
+        }
+        let mut prev = &run.glyphs.first()?.text_range;
+        if prev.is_empty() { return None; }
+        let mut lo = prev.start;
+        let mut hi = prev.end;
+        for g in &run.glyphs[1..] {
+            let r = &g.text_range;
+            if r == prev { continue; }
+            if r.is_empty() { return None; }
+            if r.start == hi {
+                hi = r.end;
+                forward = true;
+            } else if r.end == lo {
+                lo = r.start;
+                descending = true;
+            } else {
+                return None;
+            }
+            prev = r;
+        }
+        left = left.min(lo);
+        right = right.max(hi);
+        ranges.push(lo..hi);
+    }
+    if !descending || !forward { return None; }
+    ranges.sort_unstable_by_key(|r| r.start);
+    if ranges.windows(2).any(|p| p[0].end != p[1].start) { return None; }
+    first.text.get(left..right)
+}
+
 /// Draw pre-shaped text lines at the given position.
 pub fn draw_shaped_lines(
     canvas: &mut Canvas<'_, '_>,
@@ -1093,6 +1172,10 @@ pub fn draw_shaped_lines(
         _ => None,
     };
     for line in lines {
+        let source = if run_region.is_none() { reordered_line(&line.items) } else { None };
+        if let Some(text) = source {
+            canvas.surface.start_logical_line(text, line.items.len());
+        }
         let line_top_abs = y + line_top;
         let baseline_y = y + line.baseline;
 
@@ -1378,6 +1461,9 @@ pub fn draw_shaped_lines(
             }
         }
 
+        if source.is_some() {
+            canvas.surface.end_logical_line();
+        }
         // Strike-through and the remaining decoration styles paint above text.
         draw_line_decorations(canvas, &line.items, x, baseline_y);
 

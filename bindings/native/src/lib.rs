@@ -100,7 +100,10 @@ pub unsafe extern "C" fn fw_create(
             handle.write(ptr::null_mut());
             let paths: Vec<String> =
                 serde_json::from_str(utf8(data, len)?).map_err(|e| e.to_string())?;
-            let assets = AssetBundle::from_font_files(paths).map_err(|e| e.to_string())?;
+            let mut assets = AssetBundle::from_font_files(paths).map_err(|e| e.to_string())?;
+            if cfg!(feature = "shared-file-fonts") {
+                assets.share_file_fonts();
+            }
             handle.write(Box::into_raw(Box::new(assets)));
             Ok(Vec::new())
         })
@@ -179,6 +182,36 @@ pub unsafe extern "C" fn fw_render_to(
     context: *mut std::ffi::c_void,
     out: *mut Buffer,
 ) -> i32 {
+    unsafe { fw_render_to_mode(handle, data, len, paged_js, callback, context, out, false) }
+}
+
+/// Report completed streams early. Discard all output on any failure.
+/// # Safety
+/// Same inputs, callback lifetime and safety requirements as [fw_render_to].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_progressive_to(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+) -> i32 {
+    unsafe { fw_render_to_mode(handle, data, len, paged_js, callback, context, out, true) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn fw_render_to_mode(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+    early: bool,
+) -> i32 {
     unsafe {
         boundary(out, || {
             let assets = handle.as_ref().ok_or("Missing renderer")?;
@@ -189,12 +222,76 @@ pub unsafe extern "C" fn fw_render_to(
                 callback: callback.ok_or("Missing output callback")?,
                 context,
             };
-            foliwarp::render_to_with_options(
+            let render = if early { foliwarp::render_progressive_to } else { foliwarp::render_to_with_options };
+            render(
                 utf8(data, len)?,
                 assets.clone(),
                 foliwarp::RenderOptions { paged_js: paged_js != 0 },
                 &mut sink,
             ).map_err(|e| e.to_string())?;
+            Ok(Vec::new())
+        })
+    }
+}
+
+/// Render a trusted, stable file named by a UTF-8 path to a synchronous callback.
+/// # Safety
+/// As for fw_render. The callback and context must remain live until return.
+/// Consume all bytes synchronously and never unwind across the ABI boundary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_file_to(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+) -> i32 {
+    unsafe { fw_render_file_to_mode(handle, data, len, paged_js, callback, context, out, false) }
+}
+
+/// Report completed streams early. Discard all output on any failure.
+/// # Safety
+/// Same inputs, callback lifetime and safety requirements as [fw_render_file_to].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fw_render_file_progressive_to(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+) -> i32 {
+    unsafe { fw_render_file_to_mode(handle, data, len, paged_js, callback, context, out, true) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn fw_render_file_to_mode(
+    handle: *const AssetBundle,
+    data: *const u8,
+    len: usize,
+    paged_js: i32,
+    callback: Option<WriteCallback>,
+    context: *mut std::ffi::c_void,
+    out: *mut Buffer,
+    early: bool,
+) -> i32 {
+    unsafe {
+        boundary(out, || {
+            let assets = handle.as_ref().ok_or("Missing renderer")?;
+            let mut sink = CallbackSink {
+                callback: callback.ok_or("Missing output callback")?,
+                context,
+            };
+            let path = utf8(data, len)?;
+            let options = foliwarp::RenderOptions { paged_js: paged_js != 0 };
+            if early {
+                foliwarp::render_file_progressive_to(path, assets.clone(), options, &mut sink)
+            } else {
+                foliwarp::render_file_to(path, assets.clone(), options, &mut sink)
+            }.map_err(|e| e.to_string())?;
             Ok(Vec::new())
         })
     }
@@ -276,5 +373,42 @@ pub unsafe extern "C" fn fw_destroy(handle: *mut AssetBundle) {
         unsafe {
             drop(Box::from_raw(handle));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn native_fonts_share_only_identical_programs_and_expire() {
+        let font = |file: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/support")
+                .join(file)
+        };
+        let load = move |paths: [&str; 2]| {
+            let mut bundle = AssetBundle::from_font_files(paths.map(font)).unwrap();
+            bundle.share_file_fonts();
+            bundle
+        };
+        // Same length, different glyph programs. A length match cannot
+        // substitute one for the other or change the fallback order.
+        let a = "binary-pairs.ttf";
+        let b = "templates.ttf";
+        let original = load([a, b]);
+        assert_eq!(original.fonts[0].len(), original.fonts[1].len());
+        assert_ne!(original.fonts[0].as_slice(), original.fonts[1].as_slice());
+        let other = std::thread::spawn(move || load([a, b])).join().unwrap();
+        for i in 0..2 {
+            assert!(Arc::ptr_eq(&original.fonts[i], &other.fonts[i]));
+        }
+        let different = load([b, a]);
+        assert_eq!(original.fonts[0].as_slice(), different.fonts[1].as_slice());
+        assert_eq!(original.fonts[1].as_slice(), different.fonts[0].as_slice());
+        let weak = Arc::downgrade(&different.fonts[0]);
+        drop(different);
+        assert!(weak.upgrade().is_none());
     }
 }

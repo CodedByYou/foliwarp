@@ -202,7 +202,18 @@ impl Engine {
     /// Serialize into a forward-only sink after layout and paint succeed.
     /// The caller owns flushing. Discard partial output on a write error.
     pub fn render_to(&self, html: &str, sink: &mut dyn std::io::Write) -> Result<()> {
-        self.paint_document(html)?.finish_into(sink).map_err(|e| match e {
+        Self::write_document(self.paint_document(html)?, sink)
+    }
+
+    /// Publish completed page streams before the final page is painted.
+    /// Discard all output on failure, including a late table layout rejection.
+    pub fn render_progressive_to(&self, html: &str, sink: &mut dyn std::io::Write) -> Result<()> {
+        let doc = self.paint_with_output(html, Some(sink))?;
+        Self::write_document(doc, sink)
+    }
+
+    fn write_document(doc: krilla::Document, sink: &mut dyn std::io::Write) -> Result<()> {
+        doc.finish_into(sink).map_err(|e| match e {
             krilla::error::KrillaError::Output(kind, message) =>
                 crate::error::Error::Io(std::io::Error::new(kind, message)),
             other => crate::error::Error::PdfGeneration(format!("{other:?}")),
@@ -219,37 +230,76 @@ impl Engine {
         Ok(self.paint_document(html)?.finish_replay())
     }
 
+    fn can_stream_rows(&self) -> bool {
+        !self.config.effective_tagging() && self.base_path.is_none()
+            && self.assets.as_ref().is_none_or(|a| a.combined_css().is_empty())
+    }
+
+    /// Probe a stable, seekable table. Declining never writes to the sink.
+    /// The caller supplies the full file length, owns the file cursor
+    /// exclusively, and rewinds before using the general renderer.
+    #[doc(hidden)]
+    pub fn try_table_file(&self, file: &std::fs::File, len: usize, sink: &mut dyn std::io::Write) -> Result<bool> {
+        self.table_file(file, len, sink, false)
+    }
+
+    /// Like `try_table_file`, with early publication and no retries after output.
+    #[doc(hidden)]
+    pub fn try_progressive_table_file(&self, file: &std::fs::File, len: usize, sink: &mut dyn std::io::Write) -> Result<bool> {
+        self.table_file(file, len, sink, true)
+    }
+
+    fn table_file(&self, file: &std::fs::File, len: usize, sink: &mut dyn std::io::Write, early: bool) -> Result<bool> {
+        if !self.can_stream_rows() { return Ok(false); }
+        let Some(scan) = crate::row_stream::Scan::from_file(file, len) else { return Ok(false) };
+        let Some(doc) = self.paint_rows(&scan, Some(file), early.then_some(&mut *sink))? else { return Ok(false) };
+        Self::write_document(doc, sink)?;
+        Ok(true)
+    }
+
+    fn paint_rows(&self, scan: &crate::row_stream::Scan<'_>, file: Option<&std::fs::File>, output: Option<&mut dyn std::io::Write>) -> Result<Option<krilla::Document>> {
+        let mut publication = output.map(|sink| Publication { sink, started: false });
+        let mut extended = false;
+        let mut extra = Vec::new();
+        for _ in 0..8 {
+            let Some((mut stream, preview)) = scan.preview(extended, self.paged_js, &extra, file) else {break};
+            let Ok(mut plan)=self.layout_to_drawables(&preview, None, None, false, Some(&mut stream)) else {break};
+            if plan.needs_pass_two {break}
+            if stream.prepare(&mut plan.pagination_geometry, &mut plan.drawables, &mut plan.running_store, self.assets.as_ref()).is_none() {
+                if !extended && stream.needs_more_rows {extended = true; continue}
+                break;
+            }
+            // Automatic columns follow their widest value. Measure once with
+            // the resolved fonts, and lay the missing rows out as well.
+            if extra.is_empty() {
+                extra = stream.wider_rows();
+                if !extra.is_empty() {continue}
+            }
+            let sink = publication.as_mut().map(|p| p as &mut dyn std::io::Write);
+            match self.render_artifacts(plan, None, Some(&mut stream), sink) {
+                Ok(document) => return Ok(Some(document)),
+                Err(e) if publication.as_ref().is_some_and(|p| p.started) => return Err(e),
+                Err(_) => {}
+            }
+            match stream.overflow {
+                Some(row) if extra.len() < 24 && !extra.contains(&row) => extra.push(row),
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
     // Complete all speculative row work before the first irreversible write.
     fn paint_document(&self, html: &str) -> Result<krilla::Document> {
-        if html.len() >= 16384 && !self.config.effective_tagging()
-            && self.base_path.is_none()
-            && self.assets.as_ref().is_none_or(|a| a.combined_css().is_empty())
+        self.paint_with_output(html, None)
+    }
+
+    fn paint_with_output(&self, html: &str, mut output: Option<&mut dyn std::io::Write>) -> Result<krilla::Document> {
+        if html.len() >= 16384 && self.can_stream_rows()
+            && let Some(scan) = crate::row_stream::Scan::new(html)
+            && let Some(pdf) = self.paint_rows(&scan, None, output.as_mut().map(|w| &mut **w as &mut dyn std::io::Write))?
         {
-            let mut extended = false;
-            let mut extra = Vec::new();
-            let scan = crate::row_stream::Scan::new(html);
-            for scan in std::iter::repeat_n(scan.as_ref(), 8).flatten() {
-                let Some((mut stream, preview)) = scan.preview(extended, &extra) else {break};
-                let Ok(mut plan)=self.layout_to_drawables(&preview, None, None, false, Some(&mut stream)) else {break};
-                if plan.needs_pass_two {break}
-                if stream.prepare(&mut plan.pagination_geometry, &mut plan.drawables, &mut plan.running_store, self.assets.as_ref()).is_none() {
-                    if !extended && stream.needs_more_rows {extended = true; continue}
-                    break;
-                }
-                // Automatic columns follow their widest value. Measure once with
-                // the resolved fonts, and lay the missing rows out as well.
-                if extra.is_empty() {
-                    extra = stream.wider_rows();
-                    if !extra.is_empty() {continue}
-                }
-                if let Ok(document) = self.render_artifacts(plan, None, Some(&mut stream)) {
-                    return Ok(document);
-                }
-                match stream.overflow {
-                    Some(row) if extra.len() < 24 && !extra.contains(&row) => extra.push(row),
-                    _ => break,
-                }
-            }
+            return Ok(pdf);
         }
         // Pass 1: layout only. `layout_to_drawables` parses the full GCPM
         // context (AssetBundle, `<link>`-loaded stylesheets, inline `<style>`
@@ -262,7 +312,7 @@ impl Engine {
         // 2-pass loop; the final PDF serialization happens exactly once.
         let pass1 = self.layout_to_drawables(html, None, None, self.config.effective_tagging(), None)?;
         if !pass1.needs_pass_two {
-            return self.render_artifacts(pass1, None, None);
+            return self.render_artifacts(pass1, None, None, output);
         }
         // Pass 2: re-lay-out with the pass-1 AnchorMap so `target-*` resolvers
         // substitute resolved values instead of fixed-width placeholders, then
@@ -272,7 +322,7 @@ impl Engine {
             ..
         } = pass1;
         let pass2 = self.layout_to_drawables(html, Some(&anchor_map), page_counters, self.config.effective_tagging(), None)?;
-        self.render_artifacts(pass2, Some(&anchor_map), None)
+        self.render_artifacts(pass2, Some(&anchor_map), None, output)
     }
 
     /// Run the full parse → style → layout → convert pipeline for a single
@@ -1325,6 +1375,9 @@ impl Engine {
         // Every reflow (including continuation sheets) has finished.
         #[cfg(feature = "chrome-print")]
         doc.finish_print_layout();
+        if !self.paged_js && print_scale == 1.0 && let Some(rows) = workspace.as_ref() {
+            let _ = rows.project_header(&doc, resolved_content_height_px, &mut convert_ctx.pagination_geometry);
+        }
         let mut drawables = crate::convert::dom_to_drawables_with_semantics(&doc, &mut convert_ctx, record_semantics);
         paged_columns.install(&mut drawables);
         drawables.print_scale = print_scale;
@@ -1366,6 +1419,7 @@ impl Engine {
         artifacts: LayoutArtifacts,
         anchor_map: Option<&AnchorMap>,
         stream: Option<&mut crate::row_stream::Rows<'_>>,
+        output: Option<&mut dyn std::io::Write>,
     ) -> Result<krilla::Document> {
         let LayoutArtifacts {
             mut drawables,
@@ -1422,6 +1476,7 @@ impl Engine {
             anchor_map,
             &implicit_href_map,
             stream,
+            output,
         )?;
         // Links and the structure tree are complete. Release paint inputs
         // before font subsetting, object remapping and output allocation.
@@ -2837,5 +2892,23 @@ mod tests {
             .render(html)
             .expect("bookmarks + target-refs render should succeed");
         assert!(pdf.starts_with(b"%PDF"));
+    }
+}
+
+// A failed write may have consumed bytes. Disallow retry from the first
+// attempt, including the case where the first write reports an error.
+struct Publication<'a> {
+    sink: &'a mut dyn std::io::Write,
+    started: bool,
+}
+
+impl std::io::Write for Publication<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.started = true;
+        self.sink.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
     }
 }

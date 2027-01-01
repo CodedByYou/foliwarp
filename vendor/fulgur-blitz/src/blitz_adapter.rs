@@ -469,49 +469,74 @@ fn parse_inner(
         // default FontContext (system fonts enabled).
         None
     } else {
-        // Keep one pristine registration per thread, never a document's mutable context.
-        // Arc identity is stable across AssetBundle clones in the warm worker.
-        type Registered = (bool, Vec<Arc<fulgur_core::asset::RegisteredFont>>, FontContext);
-        thread_local! {
-            static LAST: std::cell::RefCell<Option<Registered>> = const { std::cell::RefCell::new(None) };
+        // Each worker holds its last pristine catalog. A weak handoff lets
+        // another worker on the same renderer skip rescanning the font files.
+        // No document, source cache or query state crosses worker boundaries.
+        struct Registration {
+            system: bool,
+            fonts: Vec<Arc<fulgur_core::asset::RegisteredFont>>,
+            collection: parley::fontique::Collection,
         }
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<Arc<Registration>>> = const { std::cell::RefCell::new(None) };
+        }
+        static RECENT: std::sync::Mutex<std::sync::Weak<Registration>> =
+            std::sync::Mutex::new(std::sync::Weak::new());
         Some(LAST.with_borrow_mut(|slot| {
-            if let Some((system, saved, ctx)) = slot
-                && *system == system_fonts && saved.len() == font_data.len()
-                && saved.iter().zip(font_data).all(|(a,b)| Arc::ptr_eq(a,b))
-            {
-                return ctx.clone();
-            }
-            let collection = parley::fontique::Collection::new(parley::fontique::CollectionOptions {
-                system_fonts, ..Default::default()
-            });
-            let mut ctx = FontContext {
-                collection,
+            let matches = |entry: &Arc<Registration>| {
+                entry.system == system_fonts && entry.fonts.len() == font_data.len()
+                    && entry.fonts.iter().zip(font_data).all(|(a,b)| Arc::ptr_eq(a,b))
+            };
+            let context = |entry: &Registration| FontContext {
+                collection: entry.collection.clone(),
                 source_cache: parley::fontique::SourceCache::new(Default::default()),
             };
+            if let Some(entry) = slot.as_ref().filter(|r| matches(r)) {
+                return context(entry);
+            }
+            // Lock only on a local miss. Build the catalog outside the lock,
+            // even if two workers arrive together on the first request.
+            let recent = RECENT.lock().ok().and_then(|weak| weak.upgrade());
+            if let Some(entry) = recent.filter(matches) {
+                let ctx = context(&entry);
+                *slot = Some(entry);
+                return ctx;
+            }
             // Resolve one registered text family on a cache miss. Multiple
             // weights of the same family are unambiguous. Ignore symbol
             // faces lacking ordinary Latin letters or digits.
             let mut monospace = None;
             let mut ambiguous = false;
-            for data in font_data {
-                let blob = parley::fontique::Blob::new(data.clone());
-                let families = ctx.collection.register_fonts(blob, None);
-                if let [(id, faces)] = families.as_slice()
-                    && !ambiguous && monospace != Some(*id)
-                    && let [face] = faces.as_slice()
-                    && face.is_fixed_pitch()
-                    && let Some(cmap) = face.charmap_index().charmap(data)
-                    && ['0', 'A', 'a'].iter().all(|&c| cmap.map(c).is_some_and(|g| g != 0))
-                {
-                    ambiguous |= monospace.is_some_and(|old| old != *id);
-                    monospace = Some(*id);
-                }
-            }
+            let collection = parley::fontique::Collection::from_blobs(
+                system_fonts,
+                font_data.iter().map(|data| parley::fontique::Blob::new(data.clone())),
+                |id, face, bytes| {
+                    if !ambiguous && monospace != Some(id)
+                        && face.is_fixed_pitch()
+                        && let Some(cmap) = face.charmap_index().charmap(bytes)
+                        && ['0', 'A', 'a'].iter().all(|&c| cmap.map(c).is_some_and(|g| g != 0))
+                    {
+                        ambiguous |= monospace.is_some_and(|old| old != id);
+                        monospace = Some(id);
+                    }
+                },
+            );
+            let mut ctx = FontContext {
+                collection,
+                source_cache: parley::fontique::SourceCache::new(Default::default()),
+            };
             if let Some(id) = monospace.filter(|_| !ambiguous) {
                 ctx.collection.set_generic_families(parley::fontique::GenericFamily::Monospace, std::iter::once(id));
             }
-            *slot = Some((system_fonts, font_data.to_vec(), ctx.clone()));
+            let entry = Arc::new(Registration {
+                system: system_fonts,
+                fonts: font_data.to_vec(),
+                collection: ctx.collection.clone(),
+            });
+            if let Ok(mut recent) = RECENT.lock() {
+                *recent = Arc::downgrade(&entry);
+            }
+            *slot = Some(entry);
             ctx
         }))
     };

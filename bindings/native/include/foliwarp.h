@@ -29,6 +29,16 @@ int32_t fw_render_paged_js(const fw_renderer *handle, const uint8_t *html, size_
 typedef int32_t (*fw_write_fn)(void *context, const uint8_t *data, size_t len);
 int32_t fw_render_to(const fw_renderer *handle, const uint8_t *html, size_t len,
                      int32_t paged_js, fw_write_fn write, void *context, fw_buffer *out);
+/* Same sink contract. Supply a trusted UTF-8 path, stable until return. */
+int32_t fw_render_file_to(const fw_renderer *handle, const uint8_t *path, size_t len,
+                     int32_t paged_js, fw_write_fn write, void *context, fw_buffer *out);
+/* Optional early output. Same ownership and callback contract as above.
+ * A late layout failure after publication returns an error, without retry.
+ * Discard every byte on failure. A complete PDF still needs the trailer. */
+int32_t fw_render_progressive_to(const fw_renderer *handle, const uint8_t *html, size_t len,
+                     int32_t paged_js, fw_write_fn write, void *context, fw_buffer *out);
+int32_t fw_render_file_progressive_to(const fw_renderer *handle, const uint8_t *path, size_t len,
+                     int32_t paged_js, fw_write_fn write, void *context, fw_buffer *out);
 /* Draw pages with Skia at dpi pixels to the inch. 96 gives CSS pixels.
  * fw_render_images calls write once for each page, in order, with one whole
  * PNG file. fw_render_image returns one PNG file with all pages, each below

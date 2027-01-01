@@ -46,6 +46,7 @@ use crate::SerializeSettings;
 // we might need to clone a pattern (including its stream)
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
 pub struct Stream {
+    pub(crate) page_text: Option<Box<crate::content::PageText>>,
     pub(crate) content: Vec<u8>,
     pub(crate) prefix_len: usize,
     pub(crate) margin_offsets: Vec<usize>,
@@ -69,6 +70,7 @@ impl Stream {
     ) -> Self {
         Self {
             content,
+            page_text: None,
             prefix_len: 0,
             margin_offsets: Vec::new(),
             counter_cuts: Vec::new(),
@@ -86,6 +88,7 @@ impl Stream {
     pub(crate) fn empty() -> Self {
         Self {
             content: vec![],
+            page_text: None,
             prefix_len: 0,
             margin_offsets: Vec::new(),
             counter_cuts: Vec::new(),
@@ -262,10 +265,15 @@ impl<'a> FilterStreamBuilder<'a> {
         Self::new_from_content_stream(content, settings)
     }
 
-    pub(crate) fn new_for_repeated_page(data: &[u8], stitched: bool) -> Self {
-        let encoded = if stitched { row_deflate::compress(data) } else { None };
+    pub(crate) fn new_for_repeated_page(
+        data: &[u8],
+        stitched: bool,
+        scratch: &'a mut PageScratch,
+    ) -> Self {
+        let encoded = if stitched { scratch.compress(data) } else { None };
         Self {
-            content: Cow::Owned(encoded.unwrap_or_else(|| deflate_content(data, true))),
+            content: encoded.map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(deflate_content(data, true))),
             filters: StreamFilters::Single(StreamFilter::Flate),
         }
     }
@@ -445,6 +453,7 @@ pub(crate) fn deflate_subset(data: &[u8], cacheable: bool) -> Vec<u8> {
 }
 
 mod row_deflate;
+pub(crate) use row_deflate::PageScratch;
 
 fn deflate_content(data: &[u8], dense: bool) -> Vec<u8> {
     // Large drawing streams have repeated paths, graphics states and text

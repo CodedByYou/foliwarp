@@ -749,8 +749,10 @@ fn collect_complex_layout_children(
 
                 // Set style data
                 let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
-                let read_guard = doc.guard.read();
-                let guards = StylesheetGuards::same(&read_guard);
+                let guards = StylesheetGuards {
+                    author: &doc.guard.read(),
+                    ua_or_user: &doc.ua_guard.read(),
+                };
                 let style = doc.stylist.style_for_anonymous::<&Node>(
                     &guards,
                     &PseudoElement::ServoAnonymousBox,
@@ -1099,10 +1101,32 @@ pub(crate) struct PlainRuns {
     // crowd repeated labels out of the bounded shape cache. Collisions
     // can only change admission, never equivalence.
     initial: [u64; 8],
+    numeric: Vec<Box<NumericLeaf>>,
     candidates: Option<Box<[u64; 32]>>,
     seen: Vec<u64>,
     runs: std::collections::HashMap<String,
     (parley::TextStyle<'static,TextBrush>,Option<bool>,TextLayout)>,
+}
+
+// Each entry contains the last real shape for an ASCII numeric pattern.
+// Bounded to this construction pass. A new style, fallback or adjusted pair
+// goes through the ordinary shaper before it can contribute any advances.
+struct NumericLeaf {
+    pattern: [u8; 32],
+    style: parley::TextStyle<'static, TextBrush>,
+    text: String,
+    layout: parley::Layout<TextBrush>,
+    digits: Option<parley::Digits>,
+}
+
+fn number_pattern(text: &str) -> Option<[u8; 32]> {
+    if text.len() > 32 || !text.bytes().all(|b| b.is_ascii_graphic())
+        || !text.bytes().any(|b| b.is_ascii_digit()) { return None }
+    let mut pattern = [0; 32];
+    for (slot, b) in pattern.iter_mut().zip(text.bytes()) {
+        *slot = if b.is_ascii_digit() { b'0' } else { b };
+    }
+    Some(pattern)
 }
 
 impl PlainRuns {
@@ -1190,6 +1214,15 @@ pub(crate) fn build_inline_layout_into(
     {
         Some(text.content.as_str())
     } else { None };
+    let numeric = key.and_then(|text| {
+        if direction != Some(false) || min_content || parley_style.letter_spacing != 0.
+            || plain.as_ref()?.candidates.is_none()
+            || root_node.element_data()?.name.local != local_name!("td")
+            || !matches!(&parley_style.font_features, parley::FontSettings::List(v) if v.is_empty())
+            || !matches!(&parley_style.font_variations, parley::FontSettings::List(v) if v.is_empty())
+        { return None; }
+        Some((number_pattern(text)?, text))
+    });
     let key = key.filter(|value| plain.as_ref().is_some_and(|cache| cache.may_repeat(value)));
     if let Some(key) = key && let Some((saved,dir,run)) = plain.as_deref_mut().and_then(|m|m.runs.get_mut(key)) {
         // Brush IDs select decoration and color after shaping. Rebind the
@@ -1197,6 +1230,23 @@ pub(crate) fn build_inline_layout_into(
         saved.brush = parley_style.brush;
         if *dir == direction && *saved == parley_style {
             *text_layout = run.clone();
+            text_layout.layout.set_plain_brush(parley_style.brush);
+            return;
+        }
+    }
+    if let Some((pattern, text)) = numeric
+        && let Some(leaf) = plain.as_deref_mut().and_then(|cache|
+            cache.numeric.iter_mut().find(|leaf| leaf.pattern == pattern))
+    {
+        leaf.style.brush = parley_style.brush;
+        if leaf.style == parley_style && let Some(digits) = leaf.digits.as_mut()
+            && digits.substitute_leaf(&leaf.text, text, &mut leaf.layout)
+        {
+            // Advance the template together with the glyphs.
+            leaf.text.clear();
+            leaf.text.push_str(text);
+            text_layout.text.clone_from(&leaf.text);
+            text_layout.layout = leaf.layout.clone();
             text_layout.layout.set_plain_brush(parley_style.brush);
             return;
         }
@@ -1546,6 +1596,25 @@ pub(crate) fn build_inline_layout_into(
                 _ => root_line_height * scale,
             };
             text_layout.layout.set_baseline_strut(baseline, (line_height - baseline).max(0.0));
+        }
+    }
+    if let Some((pattern, text)) = numeric
+        && let Some(cache) = plain.as_deref_mut()
+        && text_layout.text == text
+        && let [style] = text_layout.layout.styles()
+        && style.underline.is_none() && style.strikethrough.is_none()
+    {
+        if let Some(leaf) = cache.numeric.iter_mut().find(|leaf| leaf.pattern == pattern) {
+            if leaf.style == parley_style && leaf.digits.is_some() {
+                leaf.text.clone_from(&text_layout.text);
+                leaf.layout = text_layout.layout.clone();
+            }
+        } else if cache.numeric.len() < 12 {
+            cache.numeric.push(Box::new(NumericLeaf {
+                pattern, style: parley_style.clone(), text: text_layout.text.clone(),
+                layout: text_layout.layout.clone(),
+                digits: parley::Digits::from_leaf(&text_layout.layout),
+            }));
         }
     }
     if let (Some(key),Some(cache)) = (key,plain)

@@ -7,7 +7,7 @@ use super::{StyleContext, absolute_to_rgba};
 use crate::draw_primitives::{BlockStyle, BorderStyleValue};
 use crate::units::F32Units;
 
-pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
+pub(super) fn apply_edges(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
     // Resolve each physical edge independently, including CSS currentColor.
     // The default on all four sides is currentColor. In that common
     // case one color conversion is sufficient, without cloning the values.
@@ -20,6 +20,17 @@ pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
         colors.map(|color| absolute_to_rgba(color.resolve_to_absolute(ctx.current_color)))
     };
 
+    style.border_styles = [
+        map_border_style(ctx.styles.clone_border_top_style()),
+        map_border_style(ctx.styles.clone_border_right_style()),
+        map_border_style(ctx.styles.clone_border_bottom_style()),
+        map_border_style(ctx.styles.clone_border_left_style()),
+    ];
+}
+
+/// Collapsed cells still use the CSS radii, but their colors and line
+/// styles come entirely from the winners of the shared edge calculation.
+pub(super) fn apply_radii(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
     // Border radii. Stylo evaluates length-percentage values in CSS px
     // space, so we feed it the CSS-px border-box basis and convert the
     // returned radius to pt. border_radii is consumed downstream alongside
@@ -49,13 +60,6 @@ pub(super) fn apply_to(style: &mut BlockStyle, ctx: &StyleContext<'_>) {
             resolve_radius(&bl.0.width, width),
             resolve_radius(&bl.0.height, height),
         ],
-    ];
-
-    style.border_styles = [
-        map_border_style(ctx.styles.clone_border_top_style()),
-        map_border_style(ctx.styles.clone_border_right_style()),
-        map_border_style(ctx.styles.clone_border_bottom_style()),
-        map_border_style(ctx.styles.clone_border_left_style()),
     ];
 }
 

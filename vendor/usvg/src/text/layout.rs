@@ -200,7 +200,7 @@ pub(crate) fn layout_text(
         for span in &chunk.spans {
             if !fonts_cache.contains_key(&span.font) {
                 if let Some(font) =
-                    (resolver.select_font)(&span.font, fontdb).and_then(|id| fontdb.load_font(id))
+                    (resolver.select_font)(&span.font, fontdb).and_then(|id| fontdb.load_font(id, shapers))
                 {
                     fonts_cache.insert(span.font.clone(), Arc::new(font));
                 }
@@ -1249,15 +1249,14 @@ fn form_glyph_clusters(glyphs: &[Glyph], text: &str, font_size: f32) -> GlyphClu
 }
 
 pub(crate) trait DatabaseExt {
-    fn load_font(&self, id: ID) -> Option<ResolvedFont>;
+    fn load_font(&self, id: ID, shapers: &mut Shapers) -> Option<ResolvedFont>;
     fn has_char(&self, id: ID, c: char) -> bool;
 }
 
 impl DatabaseExt for Database {
     #[inline(never)]
-    fn load_font(&self, id: ID) -> Option<ResolvedFont> {
-        self.with_face_data(id, |data, face_index| -> Option<ResolvedFont> {
-            let font = ttf_parser::Face::parse(data, face_index).ok()?;
+    fn load_font(&self, id: ID, shapers: &mut Shapers) -> Option<ResolvedFont> {
+        shapers.with_outline_face(id, self, |font| {
 
             let units_per_em = NonZeroU16::new(font.units_per_em())?;
 
@@ -1324,7 +1323,7 @@ impl DatabaseExt for Database {
                 subscript_offset,
                 superscript_offset,
             })
-        })?
+        })
     }
 
     #[inline(never)]
@@ -1367,7 +1366,7 @@ pub(crate) fn shape_text(
 
         if let Some(c) = missing {
             let fallback_font = match (resolver.select_fallback)(c, &used_fonts, fontdb)
-                .and_then(|id| fontdb.load_font(id))
+                .and_then(|id| fontdb.load_font(id, shapers))
             {
                 Some(v) => Arc::new(v),
                 None => break 'outer,
@@ -1556,6 +1555,22 @@ impl std::fmt::Debug for Shapers {
 }
 
 impl Shapers {
+    // Each label needs metrics, shaping and outlines. All three can read the
+    // same face for this SVG. File-backed mappings still end at the callback.
+    pub(super) fn with_outline_face<T>(
+        &mut self,
+        id: ID,
+        db: &Database,
+        read: impl FnOnce(&ttf_parser::Face<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if matches!(db.face(id)?.source, fontdb::Source::Binary(_)) {
+            return self.with_face(id, db, |face, _| read(face));
+        }
+        db.with_face_data(id, |data, index| {
+            read(&ttf_parser::Face::parse(data, index).ok()?)
+        })?
+    }
+
     fn with_face<T>(
         &mut self,
         id: ID,

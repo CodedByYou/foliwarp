@@ -37,3 +37,25 @@ feature kern { pos g49 g49 -140; } kern;
 """)
 font.font["head"].created = font.font["head"].modified = 3600000000
 font.save(Path(__file__).with_name("pairs.ttf"))
+
+# The fixed label may have nominal glyphs covered by optional features.
+# X followed by a one, however, actually changes the glyph for X.
+addOpenTypeFeaturesFromString(font.font, """
+languagesystem DFLT dflt;
+languagesystem latn dflt;
+feature c2sc { sub g79 by g111; } c2sc;
+feature smcp { sub g114 by g82; } smcp;
+feature cpsp { pos g79 30; } cpsp;
+feature ccmp {
+    lookup fixedSpace { sub g32' [g65 g66] by g90; } fixedSpace;
+    lookup variableX { sub g88' [g49 g50] by g90; } variableX;
+} ccmp;
+feature kern { pos g49 g49 -140; } kern;
+""")
+font.save(Path(__file__).with_name("templates.ttf"))
+
+# Power-of-two design units exercise exact 16.16 placement. Keep the
+# contextual digit substitutions and non-nominal "11" pair above.
+from fontTools.ttLib.scaleUpem import scale_upem
+scale_upem(font.font, 2048)
+font.save(Path(__file__).with_name("binary-pairs.ttf"))

@@ -462,8 +462,14 @@ pub(super) fn splittable(
         .and_then(|c| c.element_data())
         .and_then(|e| e.inline_layout_data.as_ref())
         .is_some_and(|text| {
+            // Both CSS limits are positive. A single line has no break
+            // opportunity, regardless of the inherited values.
+            let lines = text.layout.len();
+            if lines <= 1 {
+                return false;
+            }
             let (orphans, widows) = paragraph_limits(doc, styles, id);
-            text.layout.len() > orphans.max(widows)
+            lines > orphans.max(widows)
         })
 }
 

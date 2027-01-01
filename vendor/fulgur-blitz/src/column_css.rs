@@ -1155,10 +1155,10 @@ pub(crate) fn build_column_style_table(
     // Repeated report rows commonly share the same small set of selectors.
     // Only memoize when every match depends on this element alone. Inline
     // declarations, adjacent siblings and Stylo's complex rules stay local.
-    let reuse = stylesheet_rules.len() >= 8 && doc.tree().len() >= 256
-        && stylesheet_rules.iter().all(|r| r.selectors.iter().all(|s| s.prev_sibling.is_none()));
+    let plan = SelectorPlan::new(stylesheet_rules);
+    let reuse = stylesheet_rules.len() >= 8 && doc.tree().len() >= 256 && !plan.previous;
     let mut matches = reuse.then(std::collections::HashMap::new);
-    walk(doc, root.id, None, true, stylesheet_rules, &mut table,
+    walk(doc, root.id, None, plan.last, &plan, &mut table,
         &mut std::collections::HashMap::new(), &mut matches, 0);
     // The fast selector parser does not accept descendant combinators.
     // Delegate complex clamp overrides to Stylo, once per rule.
@@ -1175,6 +1175,29 @@ pub(crate) fn build_column_style_table(
         }
     }
     table
+}
+
+// Inspect the parsed selectors once. These flags only skip work that
+// no supported selector can observe. Inline declarations and complex
+// clamp rules are independent of this plan.
+struct SelectorPlan<'a> {
+    rules: &'a [StyleRule],
+    previous: bool,
+    last: bool,
+    requires_class: bool,
+}
+
+impl<'a> SelectorPlan<'a> {
+    fn new(rules: &'a [StyleRule]) -> Self {
+        let mut plan = Self { rules, previous: false, last: false, requires_class: true };
+        for selector in rules.iter().flat_map(|rule| &rule.selectors) {
+            plan.previous |= selector.prev_sibling.is_some();
+            plan.last |= selector.subject.parts.contains(&SimpleSelector::LastChild);
+            plan.requires_class &= selector.subject.parts.iter()
+                .any(|part| matches!(part, SimpleSelector::Class(_)));
+        }
+        plan
+    }
 }
 
 // Scan once per parent. Ignore comments and trailing whitespace.
@@ -1203,7 +1226,7 @@ fn walk<'a>(
     node_id: usize,
     previous_element_sibling_id: Option<usize>,
     last: bool,
-    rules: &[StyleRule],
+    plan: &SelectorPlan<'_>,
     table: &mut ColumnStyleTable,
     cache: &mut std::collections::HashMap<&'a str, ColumnStyleProps>,
     matches: &mut Option<MatchedRules<'a>>,
@@ -1221,7 +1244,7 @@ fn walk<'a>(
         let previous_element_sibling = previous_element_sibling_id.and_then(|id| doc.get_node(id));
         let cascade = || {
             let mut props = ColumnStyleProps::default();
-            for rule in rules {
+            for rule in plan.rules {
                 if rule.selectors.iter().any(|sel|
                     matches_complex_with_prev(sel, node, previous_element_sibling, last))
                 {
@@ -1230,7 +1253,11 @@ fn walk<'a>(
             }
             props
         };
-        let mut props = if let (Some(memo), Some(elem)) = (matches.as_mut(), node.element_data()) {
+        let mut props = if plan.requires_class && node.element_data()
+            .and_then(|elem| crate::blitz_adapter::get_attr(elem, "class")).is_none()
+        {
+            ColumnStyleProps::default()
+        } else if let (Some(memo), Some(elem)) = (matches.as_mut(), node.element_data()) {
             use crate::blitz_adapter::get_attr;
             let key = (elem.name.local.as_ref(), get_attr(elem, "id"), get_attr(elem, "class"), last);
             if let Some(props) = memo.get(&key) {
@@ -1266,7 +1293,7 @@ fn walk<'a>(
     // sibling forward. Non-element children (text/comment) do not advance the
     // marker, so `E + F` skips them exactly as the old backward scan did — but
     // without rescanning the child list per node.
-    let last = last_element(doc, node);
+    let last = if plan.last { last_element(doc, node) } else { None };
     let mut prev_child_element_id = None;
     for &child_id in &node.children {
         if walk(
@@ -1274,12 +1301,12 @@ fn walk<'a>(
             child_id,
             prev_child_element_id,
             last == Some(child_id),
-            rules,
+            plan,
             table,
             cache,
             matches,
             depth + 1,
-        ) {
+        ) && plan.previous {
             prev_child_element_id = Some(child_id);
         }
     }

@@ -73,28 +73,29 @@ impl SourceCache {
                 files.swap_remove(i);
             }
             let mut blob = load_blob(path)?;
-            if blob.len() <= 4 * 1024 * 1024 {
-                // On a worker's first use, share the mapping itself. Creating
-                // an independent view on every thread inflates process RSS.
-                // The file is opened before locking. Only immutable system
-                // paths qualify and no entry keeps an unused font alive.
-                type Mapping = (Arc<Path>, WeakBlob<u8>);
-                static LIVE: Mutex<alloc::vec::Vec<Mapping>> = Mutex::new(alloc::vec::Vec::new());
+            // The PDF face cache has its own size limit. The weak mapping
+            // index must also identify large system collections, otherwise
+            // using one glyph copies every strike into an owned buffer.
+            // On a worker's first use, share the mapping itself. Creating
+            // an independent view on every thread inflates process RSS.
+            // The file is opened before locking. Only immutable system
+            // paths qualify and no entry keeps an unused font alive.
+            type Mapping = (Arc<Path>, WeakBlob<u8>);
+            static LIVE: Mutex<alloc::vec::Vec<Mapping>> = Mutex::new(alloc::vec::Vec::new());
+            {
+                let mut live = LIVE.lock().unwrap_or_else(|err| err.into_inner());
+                if let Some(saved) = live.iter().find(|(p, _)| p == path)
+                    .and_then(|(_, weak)| weak.upgrade())
                 {
-                    let mut live = LIVE.lock().unwrap_or_else(|err| err.into_inner());
-                    if let Some(saved) = live.iter().find(|(p, _)| p == path)
-                        .and_then(|(_, weak)| weak.upgrade())
-                    {
-                        blob = saved;
-                    } else {
-                        live.retain(|(_, weak)| weak.upgrade().is_some());
-                        if live.len() >= 8 { live.remove(0); }
-                        live.push((path.clone(), blob.downgrade()));
-                    }
+                    blob = saved;
+                } else {
+                    live.retain(|(_, weak)| weak.upgrade().is_some());
+                    if live.len() >= 8 { live.remove(0); }
+                    live.push((path.clone(), blob.downgrade()));
                 }
-                if files.len() >= 8 { files.remove(0); }
-                files.push(SystemFile { path: path.clone(), mapping: blob.downgrade(), bytes: std::sync::Weak::new() });
             }
+            if files.len() >= 8 { files.remove(0); }
+            files.push(SystemFile { path: path.clone(), mapping: blob.downgrade(), bytes: std::sync::Weak::new() });
             Some(blob)
         })
     }
@@ -292,4 +293,30 @@ pub(crate) fn load_blob(path: &Path) -> Option<Blob<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let mapped = unsafe { memmap2::Mmap::map(&file).ok()? };
     Some(Blob::new(Arc::new(mapped)))
+}
+
+#[cfg(all(test, feature = "std", target_os = "macos"))]
+#[test]
+fn large_system_collection_reuses_the_original_mapping() {
+    // Do not require a particular macOS font set or bundle a large fixture.
+    let Some(path) = std::fs::read_dir("/System/Library/Fonts")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|file| file.path())
+        .find(|p| {
+            p.extension().is_some_and(|ext| ext == "ttc")
+                && p.metadata().is_ok_and(|m| m.len() > 4 * 1024 * 1024)
+        })
+    else {
+        return;
+    };
+    let blob = SourceCache::mapped_source(&Arc::from(path)).unwrap();
+    let first = SourceCache::system_bytes(&blob).unwrap();
+    let second = SourceCache::system_bytes(&blob).unwrap();
+    assert!(std::ptr::eq(blob.data(), first.data()));
+    assert!(Arc::ptr_eq(&first, &second));
+    let weak = Arc::downgrade(&first);
+    drop((first, second));
+    assert!(weak.upgrade().is_none());
 }
