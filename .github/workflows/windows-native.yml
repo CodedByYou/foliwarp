@@ -35,3 +35,5 @@ jobs:
           path: |
             target/release/foliwarp_native.dll
             target/Windows-dependencies.txt
+      - name: Test repeated RTL glyphs and escaped UTF-16
+        run: cargo +stable test --locked --release --test rtl_overflow

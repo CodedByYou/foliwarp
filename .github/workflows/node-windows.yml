@@ -65,6 +65,8 @@ jobs:
           $env:FOLIWARP_LIBRARY = "$PWD/native/foliwarp_native.dll"
           $env:FOLIWARP_FONT = $env:FONT
           python bindings/python/check_arabic.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python .github/measure_plain.py
       - name: Verify offline install and TypeScript on Node 22
         shell: bash
         run: |

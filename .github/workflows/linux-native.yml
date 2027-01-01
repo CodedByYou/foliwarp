@@ -82,7 +82,9 @@ jobs:
         env:
           FOLIWARP_FONT: ${{ runner.temp }}/IBMPlexSans-Regular.ttf
           FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
-        run: python3 bindings/python/check_arabic.py
+        run: |
+          python3 bindings/python/check_arabic.py
+          python3 .github/measure_plain.py
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -137,6 +139,10 @@ jobs:
               dotnet "bindings/dotnet/$app/bin/Release/$tfm/$app.dll" "$FONT"
             done
           done
+      - name: Test repeated RTL glyphs and escaped UTF-16
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/foliwarp"
+          cargo test --locked --release --test rtl_overflow
   compare:
     needs: build
     runs-on: ubuntu-24.04

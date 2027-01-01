@@ -2819,8 +2819,7 @@ impl ContentBuilder {
     pub(crate) fn start_logical_line(&mut self, text: &str, runs: usize) {
         debug_assert!(runs > 0 && self.logical_runs == 0);
         self.end_device_space();
-        let mut span = self.content.begin_marked_content_with_properties(Name(b"Span"));
-        span.properties().actual_text(TextStr(text));
+        self.content.begin_actual_text(text);
         self.logical_runs = runs;
         self.logical_start = None;
     }
@@ -4809,45 +4808,78 @@ impl ContentBuilder {
                     } else {
                         None
                     };
-                    let spanned = GlyphSpanner::new(
-                        glyphs,
-                        text,
-                        // For CID runs the writer splits strings inside a TJ
-                        // array, preserving the pen through reversed spaces.
-                        reversed && !pen.as_ref().is_some_and(|p| p.cid),
-                        source.is_some() || sb.logical_runs != 0,
-                        sc.serialize_settings()
-                            .validator()
-                            .requires_codepoint_mappings(),
-                        context_color,
-                        font_container.clone(),
-                    );
-
                     // Several glyphs can represent one source character even
                     // without explicit combining marks (e.g. a detached dot).
                     // Per-cluster replacement strings split those words in
                     // readers and create nested spans inside the tagged MCID.
                     // Keep the original logical UTF-8 range once for the run.
                     if let Some(source) = source {
-                        let mut span = sb.content.begin_marked_content_with_properties(Name(b"Span"));
-                        span.properties().actual_text(TextStr(source));
+                        sb.content.begin_actual_text(source);
                     }
-                    for fragment in spanned {
-                        let fragment = if source.is_some() || sb.logical_runs != 0 { GlyphSpan::Unspanned(fragment.glyphs()) } else { fragment };
-                        sb.fill_stroke_glyph_span(
-                            &mut pen,
-                            units,
-                            &mut cur_x,
-                            &mut cur_y,
-                            fragment,
-                            sc,
-                            fill_render_mode,
-                            font_container.clone(),
-                            context_color,
+                    // A strictly descending, contiguous run has one cluster per
+                    // glyph. Reuse registered CID mappings when the spanner and
+                    // grouper would emit one uninterrupted baseline. Keep the
+                    // original split at interior spaces for a non-CID pen.
+                    let cid_pen = pen.as_ref().is_some_and(|p| p.cid);
+                    let direct = reversed && source.is_some() && glyphs.len() <= cids.len() && {
+                        let fonts = font_container.borrow();
+                        let font = fonts.cid_font();
+                        glyphs.iter().enumerate().all(|(i, g)| {
+                            if g.y_offset(1.) != 0. || g.y_advance(1.) != 0.
+                                || g.glyph_id().to_u32() > u16::MAX as u32
+                            {
+                                return false;
+                            }
+                            let cluster = &text[g.text_range()];
+                            if !cid_pen && i > 0 && i + 1 != glyphs.len() && cluster == " " {
+                                return false;
+                            }
+                            let Some(id) = font.get_cid(g.glyph_id()) else { return false };
+                            cids[i] = id;
+                            id != 0 && font.get_codepoints(id) == Some(cluster)
+                        })
+                    };
+                    if direct {
+                        let fonts = font_container.borrow();
+                        let cid = fonts.cid_font();
+                        sb.select_mode(fill_render_mode);
+                        sb.encode_consecutive_glyph_run(
+                            &mut pen, units, sc, &mut cur_x, cur_y, cid.identifier(), cid,
+                            font_size, context_color, glyphs, text,
+                            if cid_pen { &cids[..glyphs.len()] } else { &[] },
+                        );
+                    } else {
+                        let spanned = GlyphSpanner::new(
+                            glyphs,
                             text,
-                            font_size,
-                            reversed && source.is_none(),
-                        )
+                            // For CID runs the writer splits strings inside a TJ
+                            // array, preserving the pen through reversed spaces.
+                            reversed && !pen.as_ref().is_some_and(|p| p.cid),
+                            source.is_some() || sb.logical_runs != 0,
+                            sc.serialize_settings()
+                                .validator()
+                                .requires_codepoint_mappings(),
+                            context_color,
+                            font_container.clone(),
+                        );
+
+                        for fragment in spanned {
+                            let fragment = if source.is_some() || sb.logical_runs != 0 { GlyphSpan::Unspanned(fragment.glyphs()) } else { fragment };
+                            sb.fill_stroke_glyph_span(
+                                &mut pen,
+                                units,
+                                &mut cur_x,
+                                &mut cur_y,
+                                fragment,
+                                sc,
+                                fill_render_mode,
+                                font_container.clone(),
+                                context_color,
+                                text,
+                                font_size,
+                                reversed && source.is_none(),
+                            )
+                        }
                     }
                     if source.is_some() { sb.content.end_marked_content(); }
                 } else {
