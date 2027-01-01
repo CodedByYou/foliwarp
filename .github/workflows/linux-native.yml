@@ -1,6 +1,8 @@
 name: Build and validate GNU/Linux packages
 on:
   workflow_dispatch:
+  push:
+    branches: [lab/preview8-native]
 permissions:
   contents: read
 jobs:
@@ -76,6 +78,11 @@ jobs:
           echo "975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5  $FOLIWARP_FONT" | sha256sum -c -
           echo "fe11304a5fe956d5744e9b6a246cc83d90425245e75a62230044966ca96a7f50  $FOLIWARP_MONO_FONT" | sha256sum -c -
           python3 -m unittest discover -s bindings/python -p test_foliwarp.py -v
+      - name: Check Arabic copy and search on all pages
+        env:
+          FOLIWARP_FONT: ${{ runner.temp }}/IBMPlexSans-Regular.ttf
+          FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
+        run: python3 bindings/python/check_arabic.py
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -122,7 +129,7 @@ jobs:
             10.0.x
       - name: Restore and run a local Linux package
         run: |
-          v=0.1.1-preview.7-linux.1
+          v=0.1.1-preview.8-linux.1
           dotnet pack bindings/dotnet/Foliwarp -c Release -o packages -p:PackageVersion=$v "-p:${{ matrix.property }}=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
           for app in ImageSmoke StreamSmoke; do
             dotnet build bindings/dotnet/$app -c Release -p:FoliwarpTestVersion=$v --source "$PWD/packages" --source https://api.nuget.org/v3/index.json

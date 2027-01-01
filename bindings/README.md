@@ -15,6 +15,18 @@ export REL="$PWD/target/release"
 
 This builds the CLI and `libfoliwarp_native.dylib` on macOS or `libfoliwarp_native.so` on Linux. All four wrappers check ABI version 1. If you are calling the C API yourself, keep the handle alive through every render and free each output, including error messages, with `fw_buffer_free`.
 
+### Sharing fonts across native handles
+
+Prefer one long-lived renderer per font set. If an application needs several live handles in the same process, a custom native build can share identical font programs across those handles.
+
+```sh
+cargo build --release --locked -p foliwarp-native --features shared-file-fonts
+```
+
+This experimental feature is off by default. Each handle still reads and validates its font files at creation. A new handle can reuse a live font allocation when the decoded bytes match exactly at the same position in the font list. This applies to the first 16 positions and owned programs up to 4 MiB each. Mapped Windows system fonts stay on their existing path.
+
+The lookup keeps weak references. It does not keep font programs alive or lock the rendering path. Concurrent loads can miss a reuse. Existing handles keep their original fonts when a file changes. Create a new handle to pick up the change.
+
 ## Node.js and TypeScript
 
 Use the [Node.js binding](node/README.md) for applications. The native Linux builds target glibc 2.35+ and a C++ runtime with GLIBCXX_3.4.29. Install Fontconfig and FreeType. Alpine/musl requires a separate build.
@@ -129,7 +141,7 @@ foreach ($tfm in 'net48','net8.0','net10.0') {
 
 ## Build a local NuGet package
 
-Use the .NET 10 SDK to build the multi-target package, even when the consuming application targets .NET 8. Build the native renderer for the deployment platform first. The package includes only the native libraries available at pack time. The commands below give local builds a separate version. For a new build of the same checkout, pass a fresh version such as `-p:PackageVersion=0.1.1-preview.7.local.2` to `dotnet pack` and install that version to avoid a stale NuGet cache.
+Use the .NET 10 SDK to build the multi-target package, even when the consuming application targets .NET 8. Build the native renderer for the deployment platform first. The package includes only the native libraries available at pack time. The commands below give local builds a separate version. For a new build of the same checkout, pass a fresh version such as `-p:PackageVersion=0.1.1-preview.8.local.2` to `dotnet pack` and install that version to avoid a stale NuGet cache.
 
 Keep local verification packages private. Native binaries can embed absolute source and dependency paths. Before distributing a package, build in a clean checkout, remap private build paths and inspect the unpacked libraries and license notices.
 
@@ -139,10 +151,10 @@ From the repository root on macOS with Apple silicon, run the following commands
 cargo build --release --locked -p foliwarp-native
 mkdir -p target/packages
 python3 bindings/notices.py target/Dependencies.txt
-dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.7.local.1 \
+dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.8.local.1 \
   -p:Notices="$PWD/target/Dependencies.txt" -o target/packages
 dotnet add /path/to/MyApp.csproj package Foliwarp \
-  --version 0.1.1-preview.7.local.1 --source "$PWD/target/packages"
+  --version 0.1.1-preview.8.local.1 --source "$PWD/target/packages"
 ```
 
 On Windows x64, use PowerShell from the repository root with Rust, the MSVC build tools, Python and the .NET 10 SDK installed.
@@ -151,8 +163,8 @@ On Windows x64, use PowerShell from the repository root with Rust, the MSVC buil
 cargo build --release --locked -p foliwarp-native
 New-Item -ItemType Directory -Force target/packages | Out-Null
 python bindings/notices.py target/Dependencies.txt x86_64-pc-windows-msvc
-dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.7.local.1 "-p:Notices=$PWD/target/Dependencies.txt" -o target/packages
-dotnet add C:/path/to/MyApp.csproj package Foliwarp --version 0.1.1-preview.7.local.1 --source "$PWD/target/packages"
+dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.8.local.1 "-p:Notices=$PWD/target/Dependencies.txt" -o target/packages
+dotnet add C:/path/to/MyApp.csproj package Foliwarp --version 0.1.1-preview.8.local.1 --source "$PWD/target/packages"
 ```
 
 Replace the application path in the last command. If the application needs other feeds, add the package folder as a local NuGet source alongside the existing sources and select the local version. Keep that source available for later restores. To pack both platforms from a Mac, also pass `-p:WindowsNativeDir=/path/to/windows/release` with the corresponding Windows x64 build. For [ASP.NET Core](../docs/aspnet-core.md), use a singleton. For a one-off job, a scoped renderer is enough.

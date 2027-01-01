@@ -82,6 +82,70 @@ pub fn render_to_with_options(
     Ok(engine.render_to(&source, sink)?)
 }
 
+/// Write completed content streams while later pages are painted.
+/// Use a disposable destination. After the first write a late table layout
+/// rejection is an error. Discard the prefix and use [render_to_with_options]
+/// with a fresh destination if automatic layout fallback is required.
+pub fn render_progressive_to(
+    html: &str, assets: AssetBundle, options: RenderOptions, sink: &mut dyn std::io::Write,
+) -> Result<(), Box<dyn Error>> {
+    let (engine, source) = prepare(html, assets, options)?;
+    Ok(engine.render_progressive_to(&source, sink)?)
+}
+
+/// Render a trusted UTF-8 file to a forward-only sink. Keep the file stable
+/// until return. Large regular tables are indexed and read back in batches.
+/// Unsupported inputs use the same bounded reader as the in-memory API.
+pub fn render_file_to(
+    path: impl AsRef<std::path::Path>,
+    assets: AssetBundle,
+    options: RenderOptions,
+    sink: &mut dyn std::io::Write,
+) -> Result<(), Box<dyn Error>> {
+    render_file_impl(path.as_ref(), assets, options, sink, false)
+}
+
+/// File variant of [render_progressive_to]. Keep the trusted file stable
+/// during rendering and discard the entire destination on error.
+pub fn render_file_progressive_to(
+    path: impl AsRef<std::path::Path>, assets: AssetBundle, options: RenderOptions,
+    sink: &mut dyn std::io::Write,
+) -> Result<(), Box<dyn Error>> {
+    render_file_impl(path.as_ref(), assets, options, sink, true)
+}
+
+fn render_file_impl(
+    path: &std::path::Path, assets: AssetBundle, options: RenderOptions,
+    sink: &mut dyn std::io::Write, early: bool,
+) -> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() > MAX_HTML_BYTES as u64 {
+        return Err("expected between one byte and 15 MiB of HTML".into());
+    }
+    if meta.is_file() && meta.len() >= 128 * 1024 {
+        let engine = Engine::builder().assets(assets.clone()).paged_js(options.paged_js).build();
+        let len = meta.len() as usize;
+        let handled = if early {
+            engine.try_progressive_table_file(&file, len, sink)?
+        } else {
+            engine.try_table_file(&file, len, sink)?
+        };
+        if handled {
+            return Ok(());
+        }
+        file.rewind()?;
+    }
+    let mut html = String::new();
+    file.take(MAX_HTML_BYTES as u64 + 1).read_to_string(&mut html)?;
+    if early {
+        render_progressive_to(&html, assets, options, sink)
+    } else {
+        render_to_with_options(&html, assets, options, sink)
+    }
+}
+
 fn prepare(html: &str, mut assets: AssetBundle, options: RenderOptions)
     -> Result<(Engine, std::borrow::Cow<'_, str>), Box<dyn Error>>
 {

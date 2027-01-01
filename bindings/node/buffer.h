@@ -76,10 +76,11 @@ static char *utf8(napi_env env, napi_value arg, size_t *len) {
 #include <emmintrin.h>
 #endif
 
-// V8 already stores the UTF-16 length. Read the units once and encode
-// into the front of the same allocation. After consuming i units we
-// write at most 3*i bytes, before the next unread unit at n + 2*i.
-static size_t encode_html(const char16_t *s, size_t n, uint8_t *out) {
+// Read UTF-16 at the start of the allocation and compact in place.
+// ASCII and two-byte encodings never overtake unread input. Surrogate
+// pairs consume four bytes before writing four bytes.
+static size_t encode_html(uint8_t *out, size_t n) {
+    const char16_t *s = (const char16_t *)out;
     uint8_t *p = out;
     size_t i = 0;
     while (i < n) {
@@ -120,6 +121,14 @@ static size_t encode_html(const char16_t *s, size_t n, uint8_t *out) {
                 *p++ = (uint8_t)(0xf0 | (c >> 18));
                 *p++ = 0x80 | ((c >> 12) & 63);
             } else if (c >= 0x800) {
+                // Only a three-byte encoding can overtake the reader.
+                // Shift the unread suffix at most once. The aligned offset
+                // gives every input unit room to expand by one byte.
+                if (p + 3 > (const uint8_t *)(s + i) && i < n) {
+                    char16_t *shifted = (char16_t *)(out + n + (n & 1));
+                    memmove(shifted + i, s + i, (n - i) * sizeof(char16_t));
+                    s = shifted;
+                }
                 *p++ = (uint8_t)(0xe0 | (c >> 12));
             } else {
                 *p++ = (uint8_t)(0xc0 | (c >> 6));
@@ -139,20 +148,32 @@ static char *html_bytes(napi_env env, napi_value arg, size_t *len) {
         napi_throw_type_error(env, NULL, "Expected a UTF-8 string up to 15 MiB");
         return NULL;
     }
-    // For large strings use V8's exact byte count, both to enforce the
-    // byte limit and to bound temporary storage. Tiny inputs need no SIMD.
-    if (units < 256 || units > HTML_LIMIT / 3) return utf8(env, arg, len);
-    size_t offset = units + (units & 1);
-    uint8_t *bytes = malloc(offset + (units + 1) * sizeof(char16_t));
+    if (units < 256) return utf8(env, arg, len);
+    if (units > HTML_LIMIT / 3) {
+        // Avoid a second traversal of long strings to determine UTF-8 size.
+        // V8 writes complete scalars. Four extra payload bytes guarantee
+        // that even a truncated read has crossed the byte limit.
+        size_t cap = HTML_LIMIT + 4;
+        char *bytes = malloc(cap + 1);
+        if (!bytes) return utf8(env, arg, len);
+        if (napi_get_value_string_utf8(env, arg, bytes, cap + 1, len) != napi_ok ||
+            *len > HTML_LIMIT) {
+            free(bytes);
+            napi_throw_type_error(env, NULL, "Expected a UTF-8 string up to 15 MiB");
+            return NULL;
+        }
+        return bytes;
+    }
+    uint8_t *bytes = malloc(3 * units + 1);
     if (!bytes) return utf8(env, arg, len);
-    char16_t *wide = (char16_t *)(bytes + offset);
+    char16_t *wide = (char16_t *)bytes;
     if (napi_get_value_string_utf16(env, arg, wide, units + 1, &copied) != napi_ok ||
         copied != units) {
         free(bytes);
         napi_throw_error(env, NULL, "Failed to read HTML");
         return NULL;
     }
-    *len = encode_html(wide, units, bytes);
+    *len = encode_html(bytes, units);
     return (char *)bytes;
 }
 
@@ -240,8 +261,14 @@ static napi_value render_into(napi_env env, napi_callback_info info) {
         if (dst.data) dst.capacity = r->hint;
     }
     fw_buffer error = {0};
+    // Tell V8 about large transient native inputs while they coexist with
+    // the output. Do not charge a caller's Buffer or reserved address space.
+    int64_t total;
+    bool charged = len >= 1024 * 1024 &&
+        napi_adjust_external_memory(env, (int64_t)len, &total) == napi_ok;
     int status = fw_render_to(r->handle, (uint8_t *)html, len, paged, append, &dst, &error);
     free(html);
+    if (charged) napi_adjust_external_memory(env, -(int64_t)len, &total);
     if (status && !dst.overflow) {
         if (dst.owned) free(dst.data);
         return fail(env, error);

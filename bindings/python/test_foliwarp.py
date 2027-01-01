@@ -81,6 +81,61 @@ class BindingTests(unittest.TestCase):
                                          library=os.environ["FOLIWARP_LIBRARY"])
         self.addCleanup(self.renderer.close)
 
+    @unittest.skipUnless(os.environ.get("FOLIWARP_ARABIC_FONT") and shutil.which("pdftotext"),
+                         "requires Noto Sans Arabic and Poppler")
+    def test_mixed_rtl_source_and_selection_stay_on_their_page(self):
+        from xml.etree import ElementTree
+
+        lines = [
+            "الحمد لله رب العالمين", "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
+            "تقارير مالية", "مرحبا بكم", "بسم الله الرحمن الرحيم",
+            "سلام عليكم", "الفاتورة 123 ABC", "اللَّهِ", "المبلغ",
+            "نماذج", "المجموع ١٢٣٤",
+        ]
+        # A later sheet exercises translated CSS coordinates alongside a run
+        # for which converting the point origin to CSS would change its value.
+        html = ('<!doctype html><html lang=ar dir=rtl><style>'
+                'p{font:24px "Noto Sans Arabic"} p+p{break-before:page}</style>'
+                + "".join(f"<p>{text}</p>" for text in lines) + "</html>")
+        with foliwarp.Renderer(os.environ["FOLIWARP_FONT"], os.environ["FOLIWARP_ARABIC_FONT"],
+                               library=os.environ["FOLIWARP_LIBRARY"]) as renderer:
+            pdf = renderer.render(html)
+        xml = subprocess.check_output(["pdftotext", "-bbox-layout", "-", "-"], input=pdf)
+        pages = ElementTree.fromstring(xml).findall(".//{*}page")
+        self.assertEqual(len(pages), len(lines))
+        for page, source in zip(pages, lines):
+            words = page.findall(".//{*}word")
+            self.assertEqual([w.text for w in words], [source])
+            for w in words:
+                for axis, dimension in (("x", "width"), ("y", "height")):
+                    lo, hi = (float(w.get(axis + end)) for end in ("Min", "Max"))
+                    self.assertTrue(0 <= lo < hi <= float(page.get(dimension)), w.attrib)
+
+    def test_font_file_replacement_only_affects_new_handles(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        support = Path(__file__).resolve().parents[2] / "tests" / "support"
+        original = (support / "binary-pairs.ttf").read_bytes()
+        alternate = (support / "templates.ttf").read_bytes()
+        self.assertEqual(len(original), len(alternate))
+        html = "<!doctype html><style>body{font:16px PairTest}</style>1110 X21"
+        library = os.environ["FOLIWARP_LIBRARY"]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "same.ttf"
+            path.write_bytes(original)
+            with foliwarp.Renderer(path, library=library) as first:
+                before = first.render(html)
+                with foliwarp.Renderer(path, library=library) as second:
+                    self.assertEqual(before, second.render(html))
+                path.write_bytes(alternate)
+                with foliwarp.Renderer(path, library=library) as third:
+                    self.assertNotEqual(before, third.render(html))
+                    path.unlink()
+                    with self.assertRaises(foliwarp.RenderError):
+                        foliwarp.Renderer(path, library=library)
+                    self.assertEqual(before, first.render(html))
+
     @unittest.skipUnless(shutil.which("pdftotext"), "requires Poppler")
     def test_inline_body_fragmentation_keeps_words_and_first_inset(self):
         tokens = [f"X{i:04d}" for i in range(600)]

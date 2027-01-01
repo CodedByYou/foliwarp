@@ -5,10 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks Condition="'$(TargetFramework)' != 'net48'">true</AllowUnsafeBlocks>
-    <Version>0.1.1-preview.7</Version>
+    <Version>0.1.1-preview.8</Version>
     <Authors>CodedByYou</Authors>
     <Description>In-process HTML to PDF and PNG rendering with Foliwarp. Preview for Windows x64 and Apple silicon.</Description>
-    <PackageReleaseNotes>Render a PNG per printed page or a single stacked image on .NET Framework 4.8, .NET 8 and .NET 10. Improved pagination, streaming and Windows font memory use. Check page breaks in long tables and multi-column layouts when upgrading.</PackageReleaseNotes>
+    <PackageReleaseNotes>Improved Arabic cluster mapping and mixed-direction text extraction, shared font resources and long-table rendering. Existing .NET streaming APIs retain their delivery behavior. Test selection and copy in your target PDF viewer.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

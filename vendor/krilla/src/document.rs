@@ -47,7 +47,9 @@ impl Document {
     /// Overlap compression of one completed page with the next page's layout.
     /// No shared worker pool survives the document, even after a failed render.
     pub fn pipeline_pages(&mut self) {
-        self.serializer_context.compressor = crate::page::Compressor::start();
+        if self.serializer_context.compressor.is_none() {
+            self.serializer_context.compressor = crate::page::Compressor::start();
+        }
     }
 
     /// Create a new document with default serialize settings.
@@ -126,6 +128,14 @@ impl Document {
     /// to call this function for them.
     pub fn register_named_destination(&mut self, dest: NamedDestination) {
         self.serializer_context.register_named_destination(dest);
+    }
+
+    /// Publish complete content stream objects while later pages are painted.
+    /// Always finish with `finish_into` on the very same sink. On any error,
+    /// discard the document and all bytes. Conformance modes defer output.
+    #[doc(hidden)]
+    pub fn publish_ready(&mut self, sink: &mut dyn std::io::Write) -> std::io::Result<()> {
+        self.serializer_context.publish_ready(sink)
     }
 
     /// Attempt to export the document to a PDF file.

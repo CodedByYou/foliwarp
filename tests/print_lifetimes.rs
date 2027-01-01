@@ -632,3 +632,384 @@ fn tagged_table_text_is_linked_to_its_own_cell() {
     assert!(nested_text);
     assert!(pdf.contains("/StructParents "));
 }
+
+#[test]
+fn static_label_substitutions_and_digit_sensitive_context_match_full_layout() {
+    use std::fmt::Write;
+    let mut assets = AssetBundle::new();
+    assets.add_font_bytes(include_bytes!("support/templates.ttf").to_vec()).unwrap();
+    let renderer = Engine::builder().assets(assets).tagged(false).build();
+    let mut html = String::from(
+        "<!doctype html><style>@page{size:590px 430px;margin:12px}body{margin:0;font:13px/18px PairTest}\
+         table{width:100%;border-collapse:collapse;table-layout:fixed}td{padding:1px 4px}</style>\
+         <table><thead><tr><th>Key</th><th>Ref</th><th>Count</th></tr></thead><tbody>",
+    );
+    for i in 0..512 {
+        let n = (137 * i) % 10000;
+        write!(html, "<tr><td>Order {n:04}</td><td>X{n:04}</td><td>{n:04}.11</td></tr>").unwrap();
+    }
+    html.push_str("</tbody></table>");
+    let full = renderer.render(&html.replace("<tbody>", "<tbody >")).unwrap();
+    assert!(renderer.render(&html).unwrap() == full);
+}
+
+#[test]
+fn unpainted_rows_preserve_page_origin_and_live_subset_widths() {
+    use std::fmt::Write;
+    let mut assets = AssetBundle::new();
+    assets.add_font_bytes(include_bytes!("support/binary-pairs.ttf").to_vec()).unwrap();
+    let renderer = Engine::builder().assets(assets).tagged(false).build();
+    for (size, pad, rule) in [
+        ("12", "1", ""),
+        ("12", "1.25", "td:last-child{background:#eee}"),
+        ("12.3", "1.5", "td:last-child{border-bottom:1px solid}"),
+    ] {
+        let mut html = format!(
+            "<!doctype html><style>@page{{size:800px 920px;margin:20px}}body{{margin:0;font:{size}px/18px PairTest}}\
+             table{{width:100%;border-collapse:collapse;table-layout:fixed}}td,th{{padding:{pad}px 4px}}th{{font-weight:400}}{rule}</style>\
+             <table><thead><tr><th>Label</th><th>ID</th><th>Total</th></tr></thead><tbody>"
+        );
+        for i in 0..512 {
+            let n = (137 * i) % 10000;
+            write!(html, "<tr><td>Order {n:04}</td><td>X{n:04}</td><td>{n:04}.11</td></tr>").unwrap();
+        }
+        html.push_str("</tbody></table>");
+        let full = renderer.render(&html.replace("<tbody>", "<tbody >")).unwrap();
+        assert!(renderer.render(&html).unwrap() == full, "size {size}, padding {pad}");
+    }
+}
+
+#[test]
+fn page_worker_preserves_kerned_and_fallback_cells_across_batch_limits() {
+    use std::fmt::Write;
+    let mut assets = AssetBundle::new();
+    assets.add_font_bytes(include_bytes!("support/binary-pairs.ttf").to_vec()).unwrap();
+    let renderer = Engine::builder().assets(assets).tagged(false).build();
+    // 16+ sheets, including a taller layout with more than 256 runs per
+    // page. Alternate kerned labels, PDF string escapes and ordinary runs.
+    for (height, rows) in [(520, 600), (840, 800)] {
+        let mut html = format!(
+            "<!doctype html><style>@page{{size:960px {height}px;margin:20px}}\
+             body{{margin:0;font:12px/18px PairTest}}table{{width:100%;border-collapse:collapse;table-layout:fixed}}\
+             td,th{{padding:1px 4px}}th{{font-weight:400}}</style>\
+             <table><thead><tr><th>Order</th><th>Item</th><th>Units</th><th>Total</th><th>A</th><th>B</th><th>C</th><th>D</th></tr></thead><tbody>"
+        );
+        for i in 0..rows {
+            write!(html, "<tr><td>Sale {i:04}</td><td>(11) Item {i:04}</td><td>Box 111</td><td>{i:04}.00</td><td>12</td><td>25</td><td>34</td><td>56</td></tr>").unwrap();
+        }
+        html.push_str("</tbody></table>");
+        let reference = renderer.render(&html.replace("<tbody>", "<tbody >")).unwrap();
+        let pdf = renderer.render(&html).unwrap();
+        assert!(packed_pages(&pdf) >= 16);
+        assert!(pdf == reference, "page height {height}");
+    }
+}
+
+#[test]
+fn worker_defaults_do_not_mix_author_styles_or_table_modes() {
+    let renderer = engine(false);
+    let cases = ["", " rules='all'"].map(|attrs| {
+        ["red", "blue"].map(|color| {
+            let html = format!(
+                "<!doctype html><style>td{{background:{color};font:18px Bullet}}</style>\
+                 <table{attrs}><tr><td>•</td><td>▪</td></tr></table>"
+            );
+            let pdf = renderer.render(&html).unwrap();
+            (html, pdf)
+        })
+    });
+    assert_ne!(cases[0][0].1, cases[0][1].1);
+    std::thread::scope(|scope| {
+        for offset in 0..6 {
+            let cases = &cases;
+            let renderer = &renderer;
+            scope.spawn(move || {
+                for i in 0..12 {
+                    let (html, expected) = &cases[(offset + i) % 2][(offset + i / 2) % 2];
+                    assert_eq!(renderer.render(html).unwrap().as_slice(), expected.as_slice());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn short_preview_preserves_repeated_headers_and_late_widths() {
+    use std::fmt::Write;
+    let mut assets = AssetBundle::new();
+    assets.add_font_bytes(include_bytes!("support/binary-pairs.ttf").to_vec()).unwrap();
+    let renderer = Engine::builder().assets(assets).tagged(false).build();
+    for (mode, count) in [("auto", 607), ("fixed", 608)] {
+        // One preview fits well inside the first sheet. The full table
+        // crosses multiple pages, with a new maximum near the end.
+        let mut html = format!(
+            "<!doctype html><style>@page{{size:640px 1200px;margin:20px}}\
+             body{{margin:0;font:12px/17.25px PairTest}}\
+             table{{width:100%;border-collapse:collapse;table-layout:{mode}}}\
+             th{{padding:4.25px;background:#348;color:white;border-bottom:1px solid #555}}\
+             td{{padding:2px;border-bottom:1px solid #ccc}}\
+             tr:nth-child(even) td{{background:#eee}}</style>\
+             <p>Intro</p><table><thead><tr><th>ID</th><th>Label</th></tr></thead><tbody>"
+        );
+        for i in 0..count {
+            let label = if i == 281 { "WWWWWWWW" } else if i % 31 == 8 { "" } else { "Wi" };
+            write!(html, "<tr><td>{i}</td><td>{label}</td></tr>").unwrap();
+        }
+        html.push_str("</tbody></table>");
+        assert!(html.len() >= 16384);
+        let general = renderer.render(&html.replace("<tbody>", "<tbody >")).unwrap();
+        assert!(packed_pages(&general) > 2);
+        assert!(renderer.render(&html).unwrap() == general);
+        let mut bytes = Vec::new();
+        renderer.render_to(&html, &mut bytes).unwrap();
+        assert!(bytes == general);
+    }
+}
+
+#[test]
+fn ordinary_numeric_cells_match_independent_inline_shapes() {
+    use std::fmt::Write;
+    // X1 and X2 may trigger contextual substitutions, and 11 can be kerned.
+    // Force independent shaping with a neutral inline wrapper in the control.
+    let mut html = String::from(
+        "<!doctype html><style>@page{size:260px 300px;margin:10px}
+        body{margin:0;font:12px/15px PairTest}table{width:100%;border-collapse:collapse}
+        td{border-bottom:1px solid #369;padding:2px}tr:nth-child(even) td{color:blue;background:#eee}
+        td:last-child{text-align:right}tr:nth-child(7n) td{font-size:13px}</style><table><tbody>",
+    );
+    for i in 0..60 {
+        write!(html, "<tr><td>X{i:02}</td><td>{:02}.11%</td><td>${:02}.75</td></tr>",
+            i * 17 % 100, i * 23 % 100).unwrap();
+    }
+    html.push_str("</tbody></table>");
+    let control = html.replace("<td>", "<td><span>").replace("</td>", "</span></td>");
+    for face in [
+        &include_bytes!("support/pairs.ttf")[..],
+        &include_bytes!("support/templates.ttf")[..],
+        &include_bytes!("support/binary-pairs.ttf")[..],
+    ] {
+        let mut assets = AssetBundle::new();
+        assets.add_font_bytes(face.to_vec()).unwrap();
+        let engine = Engine::builder().assets(assets).tagged(false).build();
+        let reference = engine.render(&control).unwrap();
+        assert!(packed_pages(&reference) > 1);
+        assert!(engine.render(&html).unwrap() == reference);
+        let mut streamed = Vec::new();
+        engine.render_to(&html, &mut streamed).unwrap();
+        assert!(streamed == reference);
+    }
+}
+
+#[test]
+fn initial_print_defaults_follow_the_parsed_tree() {
+    let renderer = engine(false);
+    let cases = [
+        "<table><tr><td>•</td></tr></table>",
+        "<table align=center frame=box border=2><caption>•</caption><tr><td>•</td></tr></table>",
+        "<details open><summary>•</summary>▪</details><ol><li>•</li></ol>",
+        "<table><tr><td><input type=checkbox checked></td></tr></table>",
+        "<canvas height=20 width=40></canvas><video></video><audio controls></audio>",
+    ];
+    for content in cases.iter().chain(cases.iter().rev()) {
+        let html = format!(
+            "<!doctype html><style>body{{font:14px Bullet}}td{{color:#345}}\
+             caption{{color:#456}}</style>{content}"
+        );
+        // A hidden legacy table requires the complete UA sheet. The visible
+        // subtree must have identical defaults before and after switching.
+        let before = renderer.render(&html).unwrap();
+        let full = renderer.render(&format!(
+            "{html}<table style='display:none' rules='all'></table>"
+        )).unwrap();
+        assert!(before == full, "{content}");
+        assert!(renderer.render(&html).unwrap() == before);
+    }
+}
+
+#[test]
+fn print_selectors_observe_siblings_and_keep_classless_inline_breaks() {
+    let renderer = engine(false);
+    let pages = |selector: &str, inline: &str| {
+        // Enough nodes and rules to exercise the selector memo as well as
+        // the adjacent-sibling path that cannot use it.
+        let padding = "<i></i>".repeat(270);
+        let html = format!(
+            "<!doctype html><style>@page{{size:320px 320px;margin:0}}\
+             body{{margin:0}}div{{height:12px;background:black}}i{{display:none}}\
+             .x{{break-before:avoid}}.y{{break-before:avoid}}.z{{break-before:avoid}}\
+             .a{{break-after:avoid}}.b{{break-after:avoid}}.c{{break-after:avoid}}\
+             .d{{break-after:avoid}}{selector}{{break-before:page}}</style>\
+             {padding}<section><div class='start'></div> <!-- gap -->\
+             <div class='end'></div> <div {inline}></div> <!-- tail --></section>\
+             <section><div></div><div class='end'></div> <!-- tail --></section>"
+        );
+        packed_pages(&renderer.render(&html).unwrap())
+    };
+    assert_eq!(pages(".end", ""), 3);
+    assert_eq!(pages(".start + .end", ""), 2);
+    assert_eq!(pages(".end:last-child", ""), 2);
+    assert_eq!(pages(".start + .end:last-child", ""), 1);
+    assert_eq!(pages(".unused", "style='break-before:page'"), 2);
+}
+
+#[test]
+fn incremental_page_segments_preserve_interleaved_annotation_order() {
+    use krilla::action::{Action, LinkAction};
+    use krilla::annotation::{LinkAnnotation, Target};
+    use krilla::geom::Rect;
+    use krilla::page::PageSettings;
+
+    fn create(pipeline: bool) -> krilla::Document {
+        let mut doc = krilla::Document::new();
+        if pipeline {
+            doc.pipeline_pages();
+        }
+        for i in 0..1024 {
+            if pipeline && i == 500 {
+                doc.pipeline_pages();
+            }
+            // Distinct dimensions make order observable even on blank pages.
+            let settings = PageSettings::from_wh(300. + i as f32, 400.).unwrap();
+            let mut page = doc.start_page_with(settings);
+            if matches!(i, 0 | 1 | 37 | 512 | 513 | 1023) {
+                let rect = Rect::from_ltrb(10., 10., 20., 20.).unwrap();
+                let action = LinkAction::new(format!("https://example.org/{i}"));
+                let target = Target::Action(Action::Link(action));
+                page.add_annotation(LinkAnnotation::new(rect, target).into());
+            }
+        }
+        doc
+    }
+
+    let serial = create(false).finish().unwrap();
+    assert!(serial == create(true).finish().unwrap());
+    let mut streamed = Vec::new();
+    create(true).finish_into(&mut streamed).unwrap();
+    assert!(serial == streamed);
+}
+
+#[test]
+fn table_scans_keep_utf8_entities_and_whitespace_at_word_boundaries() {
+    let renderer = engine(false);
+    let mut html = String::from(r#"<!doctype html><html><head><style>
+        @page {size:420px 390px;margin:0}
+        body {margin:0;font:10px/20px sans-serif}
+        table {width:100%;table-layout:fixed;border-collapse:collapse}
+        th,td {padding:0;border-bottom:1px solid red}
+        </style></head><body><table><thead><tr><th>•</th><th>•</th></tr></thead><tbody>"#);
+    for i in 0..640 {
+        html.push_str("<tr><td>");
+        html.push_str(&"•".repeat(i % 17 + 1));
+        html.push_str(" •</td><td>");
+        html.push_str(&"&#8226;".repeat(i % 9 + 1));
+        html.push_str("</td></tr>");
+    }
+    html.push_str("</tbody></table></body></html>");
+    for input in [html.clone(), html.replacen(" •</td>", "  •</td>", 1)] {
+        let general = renderer.render(&input.replace("<tbody>", "<tbody >")).unwrap();
+        let mut bytes = Vec::new();
+        renderer.render_to(&input, &mut bytes).unwrap();
+        assert!(bytes == general);
+    }
+}
+
+#[test]
+fn progressive_streams_precede_later_destinations_and_keep_stable_ids() {
+    use krilla::action::{Action, LinkAction};
+    use krilla::annotation::{LinkAnnotation, Target};
+    use krilla::geom::Rect;
+
+    fn render(pipeline: bool) -> Vec<u8> {
+        let mut doc = krilla::Document::new();
+        if pipeline {
+            doc.pipeline_pages();
+        }
+        let mut bytes = Vec::new();
+        for i in 0..320 {
+            let settings = krilla::page::PageSettings::from_wh(400. + i as f32, 500.).unwrap();
+            let mut page = doc.start_page_with(settings);
+            if matches!(i, 0 | 1 | 30 | 255 | 319) {
+                let rect = Rect::from_ltrb(1., 1., 30., 30.).unwrap();
+                let action = LinkAction::new(format!("https://example.org/p/{i}"));
+                let target = Target::Action(Action::Link(action));
+                page.add_annotation(LinkAnnotation::new(rect, target).into());
+            }
+            drop(page);
+            doc.publish_ready(&mut bytes).unwrap();
+            if i == 1 {
+                // Both page dictionaries still have pending annotations.
+                assert!(bytes.starts_with(b"%PDF-"));
+                assert!(bytes.ends_with(b"endstream\nendobj\n\n"));
+            }
+        }
+        doc.finish_into(&mut bytes).unwrap();
+        bytes
+    }
+    let pdf = render(false);
+    assert!(pdf == render(true));
+    assert_eq!(packed_pages(&pdf), 320);
+    assert!(support::objects(&pdf).windows(8).any(|v| v == b"/Annots "));
+}
+
+#[test]
+fn progressive_table_stops_on_the_first_rejected_write_and_recovers() {
+    use std::io::{self, Write};
+    struct Reject(usize);
+    impl Write for Reject {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
+            assert_eq!(self.0, 1, "a published prefix cannot be retried");
+            assert!(bytes.starts_with(b"%PDF-"));
+            assert!(bytes.windows(9).any(|w| w == b"endstream"));
+            assert!(!bytes.ends_with(b"%%EOF"));
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("caller owns flushing")
+        }
+    }
+    let renderer = engine(false);
+    let html = format!("<!doctype html><style>@page{{size:400px 390px;margin:0}}\
+        body{{margin:0;font:10px/20px sans-serif}}table{{width:100%;table-layout:fixed;\
+        border-collapse:collapse}}td{{padding:0;border-bottom:1px solid red}}</style>\
+        <table><tbody>{}</tbody></table>", "<tr><td>•</td><td>••</td></tr>".repeat(1600));
+    let mut sink = Reject(0);
+    assert!(renderer.render_progressive_to(&html, &mut sink).is_err());
+    assert_eq!(sink.0, 1);
+    let mut bytes = Vec::new();
+    renderer.render_progressive_to(&html, &mut bytes).unwrap();
+    assert_eq!(packed_pages(&bytes), packed_pages(&renderer.render(&html).unwrap()));
+    assert!(bytes.ends_with(b"%%EOF"));
+}
+
+#[test]
+fn progressive_output_preserves_tagged_links_and_handles_short_writes() {
+    use std::io::{self, Write};
+    #[derive(Default)]
+    struct Short(Vec<u8>);
+    impl Write for Short {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let n = b.len().min(29);
+            self.0.extend_from_slice(&b[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("caller owns flushing")
+        }
+    }
+    let html = "<!doctype html><html lang='en'><style>p+p{break-before:page}</style>\
+        <p><a href='#end'>Go</a></p><p>Middle</p>\
+        <p id='end'><a href='https://example.org'>End</a></p></html>";
+    for tagged in [false, true] {
+        let renderer = engine(tagged);
+        let mut sink = Short::default();
+        renderer.render_progressive_to(html, &mut sink).unwrap();
+        let objects = support::objects(&sink.0);
+        let has = |s: &[u8]| objects.windows(s.len()).any(|w| w == s);
+        assert!(has(b"/Count 3") && has(b"/Annots") && has(b"https://example.org"));
+        assert_eq!(has(b"/StructTreeRoot"), tagged);
+        let mut bytes = Vec::new();
+        renderer.render_progressive_to(html, &mut bytes).unwrap();
+        assert!(sink.0 == bytes);
+    }
+}

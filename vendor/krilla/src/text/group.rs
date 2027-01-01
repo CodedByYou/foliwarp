@@ -58,6 +58,7 @@ where
     slice: &'a [T],
     context_color: rgb::Color,
     reversed: bool,
+    prefer_advance: bool,
     forbid_invalid_codepoints: bool,
     font_container: Rc<RefCell<FontContainer>>,
     text: &'a str,
@@ -71,6 +72,7 @@ where
         slice: &'a [T],
         text: &'a str,
         reversed: bool,
+        prefer_advance: bool,
         forbid_invalid_codepoints: bool,
         context_color: rgb::Color,
         font_container: Rc<RefCell<FontContainer>>,
@@ -79,6 +81,7 @@ where
             slice,
             context_color,
             reversed,
+            prefer_advance,
             forbid_invalid_codepoints,
             text,
             font_container,
@@ -97,7 +100,8 @@ where
         fn func<U>(
             g: &U,
             context_color: rgb::Color,
-            previous_range: Option<Range<usize>>,
+            carrier: bool,
+            logical: bool,
             forbid_invalid_codepoints: bool,
             mut font_container: RefMut<FontContainer>,
             text: &str,
@@ -121,41 +125,57 @@ where
             // one we are seeing right now.
             let incompatible_codepoint = same == Some(false);
 
-            // Only set the codepoint if there isn't a previous, different mapping.
-            //
-            // If we could set it, we only want to insert a codepoint if we are not already
-            // building a spanned run (which is the case if the previous range is the same).
-            // If we are building a spanned run, it means that the glyphs are part of the same
-            // cluster, in which case only the first glyph should be assigned the codepoint,
-            // while all other glyphs in the same cluster should not be assigned anything.
-            // Otherwise, when copying text from the PDF, we will get the same codepoint multiple
-            // times in viewers that don't support `ActualText`.
+            // Assign the cluster once, on the glyph carrying its advance.
+            // Readers that ignore ActualText use the mapped glyph's box
+            // for word boundaries. A detached mark can be far from it.
             //
             // However, in case we are for example exporting to PDF/UA, every glyph is required
             // to have a valid codepoint mapping. So in this case, we still add the codepoints
             // to each glyph in the cluster, this will result in worse copy-pasting in viewers
             // that don't support `ActualText`.
             if !incompatible_codepoint
-                && (previous_range != Some(range.clone()) || forbid_invalid_codepoints)
+                && (carrier || forbid_invalid_codepoints)
                 && same.is_none()
             {
                 pdf_font.set_codepoints(pdf_glyph, text.to_string(), g.location());
             }
 
+            if logical && carrier && incompatible_codepoint && !forbid_invalid_codepoints {
+                if let super::PDFGlyph::Cid(cid) = pdf_glyph {
+                    font_container.cid_font.register_cluster(cid, text, g.location());
+                }
+            }
             (range, incompatible_codepoint)
         }
 
         let mut use_span = None;
         let mut count = 1;
 
+        // A cluster can start with a zero-width accent or a detached dot.
+        // Preserve the original owner when the whole cluster has no advance.
+        let carrier = |start: usize| {
+            if self.prefer_advance && self.slice[start].x_advance(1.) == 0. {
+                let range = self.slice[start].text_range();
+                if let Some(delta) = self.slice[start..].iter()
+                    .take_while(|g| g.text_range() == range)
+                    .position(|g| g.x_advance(1.) != 0.)
+                {
+                    return start + delta;
+                }
+            }
+            start
+        };
         let mut iter = self.slice.iter();
+        let first = iter.next()?;
+        let mut owner = carrier(0);
 
         // Get the range of the first glyph, as well as whether it's
         // incompatible.
         let (first_range, first_incompatible) = func(
-            iter.next()?,
+            first,
             self.context_color,
-            None,
+            owner == 0,
+            self.prefer_advance,
             self.forbid_invalid_codepoints,
             self.font_container.borrow_mut(),
             self.text,
@@ -163,11 +183,15 @@ where
 
         let mut prev_range = first_range.clone();
 
-        for next in iter {
+        for (index, next) in iter.enumerate() {
+            if prev_range != next.text_range() {
+                owner = carrier(index + 1);
+            }
             let (next_range, next_incompatible) = func(
                 next,
                 self.context_color,
-                Some(prev_range.clone()),
+                owner == index + 1,
+                self.prefer_advance,
                 self.forbid_invalid_codepoints,
                 self.font_container.borrow_mut(),
                 self.text,

@@ -26,7 +26,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $runs = gh run list --workflow windows-native.yml --branch release/windows-x64 --limit 20 --json headSha,databaseId,status,conclusion | ConvertFrom-Json
+          $runs = gh run list --workflow windows-native.yml --branch "$env:GITHUB_REF_NAME" --limit 20 --json headSha,databaseId,status,conclusion | ConvertFrom-Json
           foreach ($run in $runs) {
             if ($run.status -eq 'completed' -and $run.conclusion -ne 'success') { continue }
             git merge-base --is-ancestor $run.headSha HEAD
@@ -47,11 +47,11 @@ jobs:
         run: |
           dotnet pack bindings/dotnet/Foliwarp -c Release -o packages
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.7
+          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           bindings/dotnet/FrameworkSmoke/bin/Release/net48/FrameworkSmoke.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.7
+          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1-preview.8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

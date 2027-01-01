@@ -138,25 +138,37 @@ struct PrintGrid {
 struct CidStep<'a> {
     advance: f32,
     cid: u16,
-    cached: &'a mut (u32, smallvec::SmallVec<[u8; 24]>),
+    steps: &'a mut StepCache,
 }
+
 impl pdf_writer::Primitive for CidStep<'_> {
     fn write(self, buf: &mut pdf_writer::Buf) {
-        let bits = self.advance.to_bits();
-        if self.advance == self.advance.trunc() {
-            GlyphNumber(self.advance).write(buf);
-        } else if self.cached.0 == bits {
-            buf.extend(self.cached.1.iter().copied());
-        } else {
-            let from = buf.as_slice().len();
-            GlyphNumber(self.advance).write(buf);
-            self.cached.0 = bits;
-            self.cached.1.clear();
-            self.cached.1.extend_from_slice(&buf.as_slice()[from..]);
-        }
-        buf.extend(b" 0 Td\n".iter().copied());
+        write_horizontal_step(buf, self.steps, self.advance, false);
+        buf.extend(b"\n");
         BinaryStr(&self.cid.to_be_bytes()).write(buf);
     }
+}
+
+// A reverse run is safe to replace only when its clusters tile a
+// single nonempty source range. Do not infer intervening characters
+// across font changes, bidi boundaries or omitted content.
+fn descending_cluster_text<'a>(glyphs: &[impl Glyph], text: &'a str) -> Option<&'a str> {
+    let mut previous = glyphs.first()?.text_range();
+    let end = previous.end;
+    if previous.is_empty() || previous.start <= glyphs.last()?.text_range().start {
+        return None;
+    }
+    let mut shared = false;
+    for glyph in &glyphs[1..] {
+        let next = glyph.text_range();
+        if next == previous {
+            shared = true;
+        } else if next.is_empty() || next.end != previous.start {
+            return None;
+        }
+        previous = next;
+    }
+    if shared { text.get(previous.start..end) } else { None }
 }
 
 fn known_cids(fonts: &FontContainer, glyphs: &[impl Glyph], text: &str, cids: &mut [u16]) -> bool {
@@ -422,6 +434,34 @@ struct EncodedStep {
 }
 
 type StepCache = [EncodedStep; 64];
+
+// Both serializers use the same exact decimal token. A run also needs the
+// previous text-show operator. Only the spelling is cached, never the pen,
+// the CID, or the PDF text state. Collisions simply reformat the operand.
+#[inline]
+fn write_horizontal_step(buf: &mut pdf_writer::Buf, steps: &mut StepCache, advance: f32, run: bool) {
+    use pdf_writer::Primitive;
+    let key = advance.to_bits();
+    let entry = &mut steps[(key.wrapping_mul(0x9e3779b9) >> 26) as usize];
+    if entry.key == key && entry.len > 0 {
+        let offset = if run { 0 } else { 3 };
+        buf.extend(&entry.bytes[offset..entry.len as usize]);
+        return;
+    }
+    if run { buf.extend(b"Tj\n"); }
+    let start = buf.as_slice().len();
+    GlyphNumber(advance).write(buf);
+    buf.extend(b" 0 Td");
+    let bytes = &buf.as_slice()[start..];
+    // Integers always go through pdf-writer's limits accounting.
+    if advance.trunc() != advance && bytes.len() + 3 <= entry.bytes.len() {
+        entry.bytes[..3].copy_from_slice(b"Tj\n");
+        entry.bytes[3..3 + bytes.len()].copy_from_slice(bytes);
+        entry.key = key;
+        entry.len = (bytes.len() + 3) as u8;
+    }
+}
+
 
 // Each TJ carries a single string. A trailing number moves only the
 // text pen. Td still
@@ -819,25 +859,7 @@ impl pdf_writer::Primitive for HorizontalRun<'_> {
             if let Some(out) = cuts.as_deref_mut() {
                 out.push(buf.as_slice().len() + b"Tj\n".len());
             }
-            // The glyph changes even in fixed-pitch text. Reuse the
-            // complete operator prefix, keyed by the exact movement.
-            let key = advance.to_bits();
-            let entry = &mut self.steps[(key.wrapping_mul(0x9e3779b9) >> 26) as usize];
-            if entry.key == key && entry.len > 0 {
-                buf.extend(&entry.bytes[..entry.len as usize]);
-            } else {
-                let start = buf.as_slice().len();
-                buf.extend(b"Tj\n");
-                GlyphNumber(advance).write(buf);
-                buf.extend(b" 0 Td");
-                let bytes = &buf.as_slice()[start..];
-                // Integer operands still pass through the writer's limits.
-                if advance.trunc() != advance && bytes.len() <= entry.bytes.len() {
-                    entry.bytes[..bytes.len()].copy_from_slice(bytes);
-                    entry.key = key;
-                    entry.len = bytes.len() as u8;
-                }
-            }
+            write_horizontal_step(buf, self.steps, advance, true);
             self.encoding.write_single(cid, buf);
         }
     }
@@ -1756,7 +1778,18 @@ fn paint_rects(rects: &[RectOp], content: &mut Content, palette: &mut Palette) {
     }
 }
 
+// Local to one resource dictionary. Never send the mutable subset or
+// reuse a name across page builders. Numeric substitutions are looked up
+// in the live subset even when this selection is still valid.
+struct CellFace {
+    font: Font,
+    subset: Rc<RefCell<FontContainer>>,
+    name: smallvec::SmallVec<[u8; 8]>,
+}
+
 pub(crate) struct ContentBuilder {
+    pub(crate) page_text: Option<Box<PageText>>,
+    cell_face: Option<Box<CellFace>>,
     rd_builder: ResourceDictionaryBuilder,
     content: Content,
     validation_errors: HashSet<ValidationError>,
@@ -1807,7 +1840,6 @@ pub(crate) struct ContentBuilder {
     bbox_important: bool,
     /// A temporary buffer that's reused across the builder.
     scratch: Vec<u8>,
-    last_step: (u32, smallvec::SmallVec<[u8; 24]>),
     pub(crate) active_marked_content: bool,
     // Announced by the next operation, if it may share a graphics state.
     residue: Option<Residue>,
@@ -1817,6 +1849,8 @@ pub(crate) struct ContentBuilder {
     scope_mode: Option<TextRenderingMode>,
     scope_font: Option<(smallvec::SmallVec<[u8; 8]>, u32)>,
     /// The next operation is a text object, and may extend the last one.
+    logical_runs: usize,
+    logical_start: Option<(f32, f32, f32)>,
     text_op: bool,
     in_text: bool,
     /// Page translation of the open rectangles, unless they use sheet units.
@@ -1873,6 +1907,8 @@ impl ContentBuilder {
         storage: Option<Vec<u8>>,
     ) -> Self {
         Self {
+            page_text: None,
+            cell_face: None,
             rd_builder: ResourceDictionaryBuilder::new(),
             validation_errors: HashSet::new(),
             content: storage.map_or_else(Content::new, Content::with_storage),
@@ -1916,13 +1952,14 @@ impl ContentBuilder {
             graphics_states: GraphicsStates::new(),
             bbox: None,
             scratch: Vec::new(),
-            last_step: Default::default(),
             active_marked_content: false,
             residue: None,
             scope: None,
             scope_fill: None,
             scope_mode: None,
             scope_font: None,
+            logical_runs: 0,
+            logical_start: None,
             text_op: false,
             in_text: false,
             rect_origin: None,
@@ -2739,6 +2776,7 @@ impl ContentBuilder {
             self.rd_builder.finish(),
             self.uses_mask,
         );
+        stream.page_text = self.page_text;
         stream.prefix_len = self.prefix_len;
         stream.margin_offsets = self.margin_offsets;
         stream.counter_cuts = self.counter_cuts;
@@ -2779,6 +2817,22 @@ impl ContentBuilder {
         }
 
         tag.write_properties(sc, properties);
+    }
+
+    pub(crate) fn start_logical_line(&mut self, text: &str, runs: usize) {
+        debug_assert!(runs > 0 && self.logical_runs == 0);
+        self.end_device_space();
+        let mut span = self.content.begin_marked_content_with_properties(Name(b"Span"));
+        span.properties().actual_text(TextStr(text));
+        self.logical_runs = runs;
+        self.logical_start = None;
+    }
+
+    pub(crate) fn end_logical_line(&mut self) {
+        if self.logical_runs != 0 {
+            self.content.end_marked_content();
+            self.logical_runs = 0;
+        }
     }
 
     pub(crate) fn end_marked_content(&mut self) {
@@ -3088,6 +3142,18 @@ impl ContentBuilder {
                         PathVerb::Line, PathVerb::Close])
                 {
                     let [a,b,c,d] = path.points() else { unreachable!() };
+                    // A bottom border can start at the lower right corner.
+                    // Rotating this closed rectangle by two vertices preserves
+                    // winding and lets the device path apply the fractional
+                    // print clip. Leave inset paths and mitered corners alone.
+                    let (a, b, c, d) = if self.page_text_origin.is_some()
+                        && a.x > c.x && a.y > c.y
+                        && self.shader_bounds.is_some_and(|bounds| a.x > bounds[0] + bounds[2])
+                    {
+                        (c, d, a, b)
+                    } else {
+                        (a, b, c, d)
+                    };
                     if self.page_text_origin.is_some() && a.x == d.x && a.y == b.y && b.x == c.x
                         && c.y == d.y && c.x > a.x && c.y > a.y
                     {
@@ -3544,7 +3610,7 @@ impl ContentBuilder {
                 self.scratch.clear();
                 for (index, g) in glyphs.iter().enumerate() {
                     let id = cids.get(index).copied().map(crate::text::PDFGlyph::Cid)
-                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap());
+                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color), &text[g.text_range()]).unwrap());
                     let crate::text::PDFGlyph::Cid(cid) = id else { unreachable!() };
                     let range = g.text_range();
                     let isolated = face.encoded_scalar(g.glyph_id()).is_some_and(|cp| {
@@ -3638,7 +3704,7 @@ impl ContentBuilder {
                 // converted GPOS placement. Do not round their fixed sum.
                 let origin = (state.fixed as f32 + offset as f32) / 65536.;
                 let id = cids.get(index).copied().map(crate::text::PDFGlyph::Cid)
-                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap());
+                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color), &text[g.text_range()]).unwrap());
                 let keep = (group || row_face.is_some()) && !self.scratch.is_empty()
                     && state.previous.is_some_and(|(prev,y)| y == cur_y && origin - prev == automatic);
                 // Subset and ActualText boundaries flush a Tj without
@@ -3679,7 +3745,8 @@ impl ContentBuilder {
                             }
                             crate::text::PDFGlyph::Cid(cid) if y == cur_y && !group && row_face.is_none() => {
                                 self.content.op("Tj").operand(CidStep {
-                                    advance: origin - previous, cid, cached: &mut self.last_step,
+                                    advance: origin - previous, cid,
+                                    steps: self.steps.get_or_insert_with(|| Box::new([EncodedStep::default(); 64])),
                                 });
                                 emitted = true;
                             }
@@ -3732,7 +3799,7 @@ impl ContentBuilder {
             let mut natural = 0.;
             for (index, g) in glyphs.iter().enumerate() {
                 let id = cids.get(index).copied().map(crate::text::PDFGlyph::Cid)
-                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap());
+                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color), &text[g.text_range()]).unwrap());
                 if reset {
                     self.show_glyph_bytes();
                     self.scratch.clear();
@@ -3785,7 +3852,7 @@ impl ContentBuilder {
         // only if `TJ` is used. With `Tj`, it's fine.
         if let [glyph] = glyphs {
             if approx_eq!(f32, glyph.x_offset(1.0), 0.0, epsilon = 0.001) {
-                self.encode_single_glyph(cur_x, pdf_font, size, context_color, glyph);
+                self.encode_single_glyph(cur_x, pdf_font, size, context_color, glyph, text);
                 return;
             }
         }
@@ -3807,9 +3874,10 @@ impl ContentBuilder {
         size: f32,
         context_color: rgb::Color,
         glyph: &impl Glyph,
+        text: &str,
     ) {
         let pdf_glyph = pdf_font
-            .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color))
+            .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color), &text[glyph.text_range()])
             .unwrap();
         self.scratch.clear();
         let encoded = &mut self.scratch;
@@ -3844,7 +3912,7 @@ impl ContentBuilder {
 
         for glyph in glyphs {
             let pdf_glyph = pdf_font
-                .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color))
+                .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color), &text[glyph.text_range()])
                 .unwrap();
 
             let scale = |val| val * pdf_em;
@@ -3909,6 +3977,135 @@ impl ContentBuilder {
         positioned.finish();
     }
 
+    // The ordinary page writer already folds adjacent text scopes in
+    // apply_op_in_units. For an unchanged translated scope, do the same
+    // join before building another graphics state. Only use an existing
+    // one-to-one Unicode mapping. The page worker can also emit one
+    // explicit kerning step. More complex runs retain the general writer.
+    #[allow(clippy::too_many_arguments)]
+    fn append_table_cell(
+        &mut self,
+        sc: &mut SerializeContext,
+        font: &Font,
+        size: f32,
+        color: rgb::Color,
+        origin: (f32, f32),
+        x: f32,
+        y: f32,
+        glyphs: &[impl Glyph],
+        text: &str,
+    ) -> bool {
+        let Some(last) = self.scope.as_ref() else { return false };
+        let em = font.units_per_em();
+        if !binary_em(font) || !(2..=64).contains(&glyphs.len()) || glyphs.len() != text.len()
+            || (size * 65536. / em).fract() != 0. || print_size(size) != size
+            || self.device_scope != DeviceScope::Device
+            || last.units != Some(PaintUnits::Translated(origin.0, origin.1))
+            || last.end != self.content.position() || self.margin_offsets.last() == Some(&last.end)
+            || self.scope_mode != Some(TextRenderingMode::Fill) || self.scope_fill != Some(color.into())
+            || self.content.state_nesting_depth() != 1 || self.inner_clip.last() == Some(&true)
+            || !self.graphics_states.cur().ext_g_state().empty() || self.active_marked_content
+            || self.synthetic_italic || self.print_scale.is_some() || self.bbox_important
+            || self.print_inline_origin != 0. || self.print_viewport.is_some()
+            || self.sheet_flip.is_none() || sc.no_device_cs() || crate::text::print_outlines(font)
+            || font.postscript_name() == Some("LastResort")
+            || !self.content.as_bytes()[..last.close].ends_with(b"\nET\n")
+        {
+            return false;
+        }
+        let Some((selected, selected_size)) = self.scope_font.as_ref() else { return false };
+        if *selected_size != size.to_bits() {
+            return false;
+        }
+        let binding = self.cell_face.as_deref().filter(|b| b.font == *font);
+        let registered;
+        let container = if let Some(b) = binding {
+            if b.name != *selected {
+                return false;
+            }
+            &b.subset
+        } else {
+            registered = sc.register_font_container(font.clone());
+            &registered
+        };
+        let fonts = container.borrow();
+        let cid = fonts.cid_font();
+        let Some(table) = cid.ascii_entries() else { return false };
+        let widths = cid.widths();
+        let mut bytes = [0; 128];
+        let mut split = 0;
+        for (i, (g, b)) in glyphs.iter().zip(text.bytes()).enumerate() {
+            let Some(entry) = table.get(b as usize) else { return false };
+            let pair = entry.get();
+            let id = pair as u16;
+            if id == 0 || pair >> 16 == 0 || pair >> 16 != g.glyph_id().to_u32()
+                || g.text_range() != (i..i + 1) || g.x_offset(1.) != 0. || g.y_offset(1.) != 0.
+            {
+                return false;
+            }
+            if widths[id as usize] != g.x_advance(1.) * em {
+                if split != 0 || self.page_text.is_none() {
+                    return false;
+                }
+                split = i + 1;
+            }
+            bytes[2 * i..2 * i + 2].copy_from_slice(&id.to_be_bytes());
+        }
+        if binding.is_none() {
+            let name = self.rd_builder.register_resource(sc.register_font_identifier(cid.identifier()));
+            if selected.as_slice() != name.to_pdf_name().0 {
+                return false;
+            }
+            if self.page_text.is_some() && self.cell_face.is_none() {
+                let subset = container.clone();
+                drop(fonts);
+                self.cell_face = Some(Box::new(CellFace {
+                    font: font.clone(), subset, name: selected.clone(),
+                }));
+            }
+        }
+        // Inserting immediately before ET leaves the balanced parent
+        // scope intact. Further cells can share the same insertion point.
+        self.previous_pen = None;
+        let last = self.scope.as_mut().unwrap();
+        if let Some(batch) = self.page_text.as_mut().filter(|_| self.margin_offsets.is_empty()) {
+            let step = if split != 0 && split < glyphs.len() {
+                // Match encode_consecutive_glyph_run's signed 16.16 pen. Only
+                // integral design widths at an exact scale enter this path.
+                if size.fract() != 0. || size > 64. || size <= 0. {
+                    return false;
+                }
+                let mut pen = 0i64;
+                for g in &glyphs[..split] {
+                    let width = g.x_advance(1.) * em;
+                    if width.fract() != 0. || width < 0. || width > 65535. {
+                        return false;
+                    }
+                    pen += (g.x_advance(size) * 65536.).trunc() as i64;
+                }
+                pen as f32 / 65536.
+            } else {
+                split = 0;
+                0.
+            };
+            if batch.push(last.close - 3, x, y, &bytes[..glyphs.len() * 2], split, step) {
+                return true;
+            }
+        }
+        if split != 0 {
+            return false;
+        }
+        self.content.save_state();
+        self.content.truncate(last.close - 3);
+        self.content.set_text_matrix([1., 0., 0., -1., x, y]);
+        self.content.op("Tj").operand(BinaryStr(&bytes[..glyphs.len() * 2]));
+        self.content.end_text();
+        last.close = self.content.position();
+        self.content.restore_state();
+        last.end = self.content.position();
+        true
+    }
+
     // Narrow the transform selection in fill_stroke_glyph_run to the
     // untranslated device branch with a page-local text origin.
     pub(crate) fn try_table_text(
@@ -3926,7 +4123,6 @@ impl ContentBuilder {
             return false;
         };
         if !cfg!(feature = "chrome-print")
-            || self.rect_color.is_none()
             || self.continue_pen
             || self.cur_transform() != Transform::from_scale(0.99999994, 0.99999994)
             || self.stitched_origin().is_some()
@@ -3948,6 +4144,9 @@ impl ContentBuilder {
             )
         {
             return false;
+        }
+        if self.rect_color.is_none() {
+            return self.append_table_cell(sc, font, size, color, (left, top), x, y, glyphs, text);
         }
         self.try_band_text(sc, font, size, color, (left, top), x, y, glyphs, text, layout)
     }
@@ -4418,6 +4617,7 @@ impl ContentBuilder {
         // rounded page transform and em correction can change coverage.
         // Whole CSS sizes with exactly representable run origins can use
         // native CSS text operands without re-rounding a glyph origin.
+        let point_x = x;
         let stitched = self.stitched_origin();
         // Synthetic outlines still use static font advances. As with
         // variable Type 3 faces, PDF readers must see the explicit pen.
@@ -4499,6 +4699,9 @@ impl ContentBuilder {
             (PaintUnits::Translated(offset, top), x - offset)
         } else { (units, x) };
         let previous = self.previous_pen.take();
+        if self.logical_runs != 0 && self.logical_start.is_none() {
+            self.logical_start = Some((point_x, x, ys));
+        }
         let resume = std::mem::take(&mut self.continue_pen);
         let inherited = previous.filter(|&(prior, start, baseline, size, fixed)| {
             let end = start + fixed as f32 / 65536.;
@@ -4512,7 +4715,7 @@ impl ContentBuilder {
             && matches!(units, PaintUnits::Device | PaintUnits::Stitched | PaintUnits::Translated(..))
             && !(font.units_per_em() as u32).is_power_of_two()
             && glyphs.iter().any(|g| (g.x_advance(font_size)*65536.).fract() != 0.);
-        if self.rect_color.is_some() && inherited.is_none()
+        if self.rect_color.is_some() && inherited.is_none() && self.logical_runs == 0
             && (explicit_cid || (cfg!(feature = "chrome-print") && !outline && binary_em(&font)))
         {
             if let (Some(color), PaintUnits::Translated(tx, ty)) = (opaque, units) {
@@ -4522,6 +4725,7 @@ impl ContentBuilder {
             }
         }
         self.residue = (solid_fill && fill_render_mode == TextRenderingMode::Fill).then_some(Residue::Fill);
+        let closing_line = self.logical_runs == 1;
         self.text_op = true;
         self.apply_op_in_units(
             units,
@@ -4603,12 +4807,18 @@ impl ContentBuilder {
                 } else if do_text_span {
                     // Separate into distinct glyph runs that either are encoded using actual text, or are
                     // not.
+                    let source = if cfg!(feature = "chrome-print") && !reversed && sb.logical_runs == 0 {
+                        descending_cluster_text(glyphs, text)
+                    } else {
+                        None
+                    };
                     let spanned = GlyphSpanner::new(
                         glyphs,
                         text,
                         // For CID runs the writer splits strings inside a TJ
                         // array, preserving the pen through reversed spaces.
                         reversed && !pen.as_ref().is_some_and(|p| p.cid),
+                        source.is_some() || sb.logical_runs != 0,
                         sc.serialize_settings()
                             .validator()
                             .requires_codepoint_mappings(),
@@ -4616,39 +4826,17 @@ impl ContentBuilder {
                         font_container.clone(),
                     );
 
-                    // In a descending visual run, multiple glyphs can represent
-                    // one source cluster. Separate ActualText spans for marks
-                    // let readers infer word gaps from their ink offsets.
-                    let visual = if cfg!(feature = "chrome-print") && !reversed && glyphs.len() > 2
-                        && glyphs[0].text_range().start > glyphs.last().unwrap().text_range().start
-                        && glyphs.windows(2).all(|p| p[0].text_range() == p[1].text_range()
-                            || p[0].text_range().start == p[1].text_range().end)
-                        // Adjacent marked clusters and stacked marks have
-                        // overlapping ink. Leave isolated clusters alone.
-                        && {
-                            use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
-                            let mut previous_mark = false;
-                            glyphs.chunk_by(|a,b| a.text_range() == b.text_range()).any(|cluster| {
-                                let range = cluster[0].text_range();
-                                let mut marks = text[range].chars().filter(|c| matches!(c.general_category(),
-                                    GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark));
-                                let marked = cluster.len() > 1 && marks.next().is_some();
-                                let overlap = marked && (previous_mark || marks.next().is_some());
-                                previous_mark = marked;
-                                overlap
-                            })
-                        }
-                    {
-                        let mut visual = String::new();
-                        for cluster in glyphs.chunk_by(|a,b| a.text_range() == b.text_range()) {
-                            visual.push_str(&text[cluster[0].text_range().clone()]);
-                        }
+                    // Several glyphs can represent one source character even
+                    // without explicit combining marks (e.g. a detached dot).
+                    // Per-cluster replacement strings split those words in
+                    // readers and create nested spans inside the tagged MCID.
+                    // Keep the original logical UTF-8 range once for the run.
+                    if let Some(source) = source {
                         let mut span = sb.content.begin_marked_content_with_properties(Name(b"Span"));
-                        span.properties().actual_text(TextStr(&visual));
-                        true
-                    } else { false };
+                        span.properties().actual_text(TextStr(source));
+                    }
                     for fragment in spanned {
-                        let fragment = if visual { GlyphSpan::Unspanned(fragment.glyphs()) } else { fragment };
+                        let fragment = if source.is_some() || sb.logical_runs != 0 { GlyphSpan::Unspanned(fragment.glyphs()) } else { fragment };
                         sb.fill_stroke_glyph_span(
                             &mut pen,
                             units,
@@ -4664,7 +4852,7 @@ impl ContentBuilder {
                             reversed,
                         )
                     }
-                    if visual { sb.content.end_marked_content(); }
+                    if source.is_some() { sb.content.end_marked_content(); }
                 } else {
                     let glyph_span = GlyphSpan::Unspanned(glyphs);
 
@@ -4688,9 +4876,48 @@ impl ContentBuilder {
                     sb.previous_pen = Some((units, span_start, ys, font_size, p.fixed));
                 }
                 sb.content.end_text();
+                if sb.logical_runs != 0 {
+                    sb.logical_runs -= 1;
+                    if sb.logical_runs == 0 {
+                        if let Some((first, x0, y0)) = sb.logical_start.take() {
+                            sb.finish_logical_extent(first, x0, y0, point_x, x, ys, units, glyphs, font_size);
+                        }
+                        sb.content.end_marked_content();
+                    }
+                }
             },
             sc,
-        )
+        );
+        // A closing transform belongs to this run's private q/Q.
+        if closing_line {
+            self.scope = None;
+        }
+    }
+
+    // Poppler stores the first and last user-space coordinates and applies
+    // the graphics state at EMC to both. If the two runs used different
+    // origins, map the first endpoint into the final frame while keeping
+    // the right edge fixed. This runs after ET, before Q. No glyph or
+    // subsequent operation is painted through this selection transform.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_logical_extent(&mut self, first: f32, x0: f32, y0: f32,
+        point_x: f32, x: f32, y: f32, units: PaintUnits, glyphs: &[impl Glyph], size: f32)
+    {
+        let scale = match units {
+            PaintUnits::Points => 1.,
+            PaintUnits::Css | PaintUnits::Device | PaintUnits::Stitched
+                | PaintUnits::Scroll(..) | PaintUnits::Translated(..) => 0.75,
+            _ => return,
+        };
+        let left = x + (first - point_x) / scale;
+        if y0 == y && (left - x0).abs() <= 4. * f32::EPSILON * x.abs() {
+            return;
+        }
+        let right = x + glyphs.iter().map(|g| g.x_advance(size)).sum::<f32>();
+        let sx = (right - left) / (right - x0);
+        if sx.is_finite() && sx > 0. && (y-y0).is_finite() {
+            self.content.transform([sx, 0., 0., 1., left - sx * x0, y - y0]);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4709,6 +4936,7 @@ impl ContentBuilder {
         font_size: f32,
         reversed: bool,
     ) {
+        let reversed = reversed && self.logical_runs == 0;
         if let Some(text) = fragment.actual_text() {
             let mut actual_text = self
                 .content
@@ -5557,4 +5785,92 @@ fn get_glyphs_bbox(glyphs: &[impl Glyph], x: f32, y: f32, size: f32, font: Font)
     }
 
     Rect::from_ltrb(bl, bt, br, bb).unwrap()
+}
+
+// Absolute positions into the unexpanded stream. No worker may assign
+// subset IDs, touch the renderer or mutate the page resource dictionary.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PageText {
+    runs: Vec<PlacedRun>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PlacedRun {
+    at: u32,
+    x: u32,
+    y: u32,
+    step: u32,
+    len: u8,
+    split: u8,
+}
+
+impl PageText {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub(crate) fn max_extra(&self) -> usize {
+        // Three bounded decimal operands and two strings per run.
+        self.runs.len() * 96 + self.bytes.len() * 2
+    }
+
+    fn push(&mut self, at: usize, x: f32, y: f32, codes: &[u8], split: usize, step: f32) -> bool {
+        if self.runs.len() >= 256 || self.bytes.len() + codes.len() > 8192
+            || at > u32::MAX as usize
+            || [x, y, step].iter().any(|v| *v != 0. && !(0.0000011..1e10).contains(&v.abs()))
+        {
+            return false;
+        }
+        if self.runs.is_empty() {
+            self.runs.reserve(192);
+            self.bytes.reserve(4096);
+        }
+        self.runs.push(PlacedRun {
+            at: at as u32, x: x.to_bits(), y: y.to_bits(),
+            step: step.to_bits(), split: (split * 2) as u8, len: codes.len() as u8,
+        });
+        self.bytes.extend_from_slice(codes);
+        true
+    }
+
+    pub(crate) fn emit(&self, body: &[u8], start: usize) -> Vec<u8> {
+        use pdf_writer::Primitive;
+        let mut out = Content::with_capacity(body.len() + self.runs.len() * 32 + self.bytes.len()).finish();
+        let mut cursor = 0;
+        let mut bytes = self.bytes.as_slice();
+        for run in &self.runs {
+            let at = run.at as usize - start;
+            out.extend(&body[cursor..at]);
+            cursor = at;
+            out.extend(b"1 0 0 -1 ");
+            f32::from_bits(run.x).write(&mut out);
+            out.extend(b" ");
+            f32::from_bits(run.y).write(&mut out);
+            out.extend(b" Tm\n");
+            let (ids, rest) = bytes.split_at(run.len as usize);
+            bytes = rest;
+            let show = |ids: &[u8], buf: &mut pdf_writer::Buf| {
+                #[cfg(feature = "compact-streams")]
+                if let [a,b] = ids {
+                    HexPair([*a,*b]).write(buf);
+                    buf.extend(b" Tj\n");
+                    return;
+                }
+                BinaryStr(ids).write(buf);
+                buf.extend(b" Tj\n");
+            };
+            if run.split > 0 {
+                let (first, second) = ids.split_at(run.split as usize);
+                show(first, &mut out);
+                f32::from_bits(run.step).write(&mut out);
+                out.extend(b" 0 Td\n");
+                show(second, &mut out);
+            } else {
+                show(ids, &mut out);
+            }
+        }
+        out.extend(&body[cursor..]);
+        out.into_vec()
+    }
 }

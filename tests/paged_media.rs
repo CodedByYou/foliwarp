@@ -228,3 +228,17 @@ fn generated_sheets_already_contain_the_continuation_margin() {
     let raw = "<main data-page-number='1'><section></section><section></section><section></section><section></section></main>";
     assert!(print(raw, css) != print(raw, ""));
 }
+
+#[test]
+fn empty_margin_histories_preserve_counters_on_later_pages() {
+    let paint = |content: &str, extra: &str| {
+        let rules = format!("@page{{@bottom-center{{content:{content}}}}}{extra}");
+        let html = document(&rules, "<section></section><section style='break-before:page'></section>");
+        render(&html, AssetBundle::new()).unwrap()
+    };
+    let expected = paint("counter(page)", "");
+    assert_ne!(expected, paint("none", ""));
+    for css in ["", ".a{display:none}", ".b{display: none}.a{display:none}"] {
+        assert!(expected == paint("string(unset-name) counter(page)", css));
+    }
+}

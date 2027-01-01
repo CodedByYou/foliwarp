@@ -2,7 +2,7 @@ name: Windows native renderer
 on:
   workflow_dispatch:
   push:
-    branches: [release/windows-x64]
+    branches: [release/windows-x64, lab/preview8-native]
     paths: ['bindings/notices.py', 'licenses/Skia.txt', 'src/**', 'vendor/**', 'bindings/native/**', 'Cargo.*', '.github/workflows/windows-native.yml']
 permissions:
   contents: read

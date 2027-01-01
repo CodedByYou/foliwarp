@@ -21,6 +21,10 @@ struct Alphabet {
     // Zero excludes a character from replay. This is deliberately a small
     // alphabet: printable ASCII is insensitive to Unicode digit joining.
     ids: [u16; 160],
+    // A lookup can start here but cannot see a changing figure.
+    // Keep its nominal ID for pair analysis and for already shaped,
+    // unchanged characters only. Never synthesize one from the cmap.
+    fixed_only: [bool; 160],
     // Bit d of `after[x]` says that the pair (x, d) can be adjusted, and of
     // `before[x]` that (d, x) can. Kerning tables usually hold very few
     // figure pairs, such as "11". Only text containing one is not replayable.
@@ -145,6 +149,19 @@ impl Alphabet {
         Some(())
     }
 
+    fn fixed_lookup(&mut self, coverage: CoverageTable<'_>) {
+        for (i, id) in self.ids.iter_mut().enumerate() {
+            if *id == 0 || coverage.get(skrifa::GlyphId::new(*id as u32)).is_none() {
+                continue;
+            }
+            if (48..58).contains(&i) {
+                *id = 0;
+            } else {
+                self.fixed_only[i] = true;
+            }
+        }
+    }
+
     fn exclude(&mut self, coverage: CoverageTable<'_>, figures: bool) {
         for (gid, reaches) in self.ids.iter_mut().zip(&mut self.reaches) {
             if *gid != 0 && coverage.get(skrifa::GlyphId::new(*gid as u32)).is_some() {
@@ -189,7 +206,7 @@ impl Alphabet {
             return None;
         }
         let map = face.charmap();
-        let mut safe = Self { ids: [0; 160], after: [0; 160], before: [0; 160], kerned: false, reaches: [false; 160] };
+        let mut safe = Self { fixed_only: [false; 160], ids: [0; 160], after: [0; 160], before: [0; 160], kerned: false, reaches: [false; 160] };
         for ch in 32..127u8 {
             safe.ids[ch as usize] = u16::try_from(map.map(ch).unwrap_or_default().to_u32()).ok()?;
         }
@@ -264,13 +281,12 @@ impl Alphabet {
                     match lookup.subtables().ok()? {
                         Sub::Single(t) => {
                             for s in t.iter() {
-                                safe.exclude(
+                                safe.fixed_lookup(
                                     match s.ok()? {
                                         SingleSubst::Format1(v) => v.coverage(),
                                         SingleSubst::Format2(v) => v.coverage(),
                                     }
                                     .ok()?,
-                                    false,
                                 );
                             }
                         }
@@ -291,15 +307,16 @@ impl Alphabet {
                             for s in t.iter() {
                                 let s = s.ok()?;
                                 let seen = sees(&s, &figure)?;
-                                safe.exclude(
-                                    match s {
-                                        Chain::Format1(v) => v.coverage(),
-                                        Chain::Format2(v) => v.coverage(),
-                                        Chain::Format3(v) => v.input_coverages().get(0),
-                                    }
-                                    .ok()?,
-                                    seen,
-                                );
+                                let coverage = match s {
+                                    Chain::Format1(v) => v.coverage(),
+                                    Chain::Format2(v) => v.coverage(),
+                                    Chain::Format3(v) => v.input_coverages().get(0),
+                                }.ok()?;
+                                if seen {
+                                    safe.exclude(coverage, true);
+                                } else {
+                                    safe.fixed_lookup(coverage);
+                                }
                             }
                         }
                         _ => return None,
@@ -316,13 +333,12 @@ impl Alphabet {
                 match lookup.ok()?.subtables().ok()? {
                     Pos::Single(t) => {
                         for s in t.iter() {
-                            safe.exclude(
+                            safe.fixed_lookup(
                                 match s.ok()? {
                                     SinglePos::Format1(v) => v.coverage(),
                                     SinglePos::Format2(v) => v.coverage(),
                                 }
                                 .ok()?,
-                                false,
                             );
                         }
                     }
@@ -417,7 +433,8 @@ fn sees(chain: &Chain<'_>, figure: &impl Fn(CoverageTable<'_>) -> bool) -> Optio
     Some(false)
 }
 
-pub(crate) struct Digits {
+/// Substitutions proven by actual shaping for one face, style and scale.
+pub struct Digits {
     face: FontData,
     alphabet: Arc<Alphabet>,
     observed: [Option<f32>; 10],
@@ -432,7 +449,33 @@ impl Digits {
         })
     }
 
+    /// Construct from an unbroken plain leaf. The caller keeps the shaping
+    /// style and font selection context fixed until this object is dropped.
+    pub fn from_leaf<B: Brush>(layout: &Layout<B>) -> Option<Self> {
+        let [font] = layout.data.fonts.as_slice() else { return None };
+        Self::new(font)
+    }
+
+    /// Reuse clusters before line breaking. No line widths, positions or
+    /// brush IDs from the source cell may be reused in the target cell.
+    pub fn substitute_leaf<B: Brush>(
+        &mut self, old: &str, new: &str, layout: &mut Layout<B>,
+    ) -> bool {
+        if !layout.data.lines.is_empty() || !layout.data.inline_boxes.is_empty()
+            || layout.data.styles.len() != 1 || !layout.data.rtl_edges.is_empty()
+            || layout.data.shifted_spans || layout.data.baseline_strut.is_some() {
+            return false;
+        }
+        self.substitute(old, new, layout)
+    }
+
     pub(crate) fn replay<B: Brush>(
+        &mut self, old: &str, new: &str, layout: &mut Layout<B>,
+    ) -> bool {
+        layout.data.lines.len() == 1 && self.substitute(old, new, layout)
+    }
+
+    fn substitute<B: Brush>(
         &mut self,
         old: &str,
         new: &str,
@@ -448,7 +491,6 @@ impl Digits {
             || font.index != self.face.index
             || data.base_level != 0
             || data.runs.len() != 1
-            || data.lines.len() != 1
             || old.len() != new.len()
             || data.clusters.len() != old.len()
             || !old.is_ascii()
@@ -460,7 +502,7 @@ impl Digits {
         }
         for ((a, b), c) in old.bytes().zip(new.bytes()).zip(&data.clusters) {
             let id = self.alphabet.ids[a as usize];
-            if id == 0
+            if id == 0 || self.alphabet.fixed_only[a as usize]
                 || c.glyph_len != 0xff
                 || c.glyph_offset != u32::from(id)
                 || c.text_len != 1
@@ -546,9 +588,33 @@ impl TabularAlphabet {
         slot(ch).is_some_and(|i| !self.0.reaches[i])
     }
 
+    /// Validate an existing shaped glyph for reuse in a template where
+    /// all non-digits are byte-identical. The caller must check clusters,
+    /// font identity, and the held digit mask of both strings.
+    pub fn matches_template(&self, ch: char, glyph: u32) -> bool {
+        slot(ch).is_some_and(|i| glyph != 0 && u32::from(self.0.ids[i]) == glyph)
+    }
+
     /// Return a nominal glyph only for a proven independent character.
     pub fn glyph(&self, ch: char) -> Option<u32> {
-        let id = *self.0.ids.get(slot(ch)?)?;
+        let i = slot(ch)?;
+        if self.0.fixed_only[i] { return None; }
+        let id = self.0.ids[i];
         (id != 0).then_some(u32::from(id))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_labels_accept_only_the_shaped_glyph_and_guard_digit_context() {
+    let bytes = include_bytes!("../../../tests/support/templates.ttf");
+    let abc = TabularAlphabet::inspect(bytes, 0).unwrap();
+    for ch in ['O', 'r', ' '] {
+        let glyph = ch as u32 - 31;
+        assert!(abc.matches_template(ch, glyph));
+        assert!(!abc.matches_template(ch, glyph + 1));
+        assert_eq!(abc.glyph(ch), None);
+    }
+    assert!(!abc.matches_template('X', 'X' as u32 - 31));
+    assert_eq!(abc.held("Order 11"), Some(0b1100_0000));
 }

@@ -26,6 +26,11 @@
 //  - `default`: Enables the features listed below.
 //  - `tracing`: Enables tracing support.
 
+/// Minimum number of row and cell records for compact print tracks.
+/// A streaming preview must reach this threshold to inspect its columns.
+#[cfg(feature = "headless-pdf")]
+pub const MIN_COMPACT_TABLE_ITEMS: usize = 32;
+
 pub const DEFAULT_CSS: &str = include_str!("../assets/default.css");
 pub(crate) const BULLET_FONT: &[u8] = include_bytes!("../assets/moz-bullet-font.otf");
 

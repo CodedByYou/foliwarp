@@ -640,12 +640,12 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
                     let mode = cluster.info().emoji();
                     let symbol = match chars {
                         [c] if mode != Emoji::Color =>
-                            self.query.symbol_family(c.ch, mode == Emoji::Text),
+                            Some(QueryFamily::Symbol(c.ch, mode == Emoji::Text)),
                         [c, vs] if vs.ch == '\u{fe0e}' =>
-                            self.query.symbol_family(c.ch, true),
+                            Some(QueryFamily::Symbol(c.ch, true)),
                         _ => None,
                     };
-                    fonts.chain(symbol.map(QueryFamily::Id))
+                    fonts.chain(symbol)
                 };
                 self.query.set_families(fonts.chain(once(emoji_family)));
                 self.fonts_id = None;

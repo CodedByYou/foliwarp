@@ -1,8 +1,8 @@
-use foliwarp::{AssetBundle, MAX_HTML_BYTES, RenderOptions, render_with_options};
+use foliwarp::{AssetBundle, RenderOptions, render_file_to};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -86,18 +86,17 @@ fn batch(mut args: impl Iterator<Item = OsString>, options: RenderOptions) -> Re
 }
 
 fn print_file(input: &Path, output: &Path, assets: AssetBundle, options: RenderOptions) -> Result<(), Box<dyn Error>> {
-    let mut html = String::new();
-    File::open(input)
-        .map_err(|e| format!("{}: {e}", input.display()))?
-        .take(MAX_HTML_BYTES as u64 + 1)
-        .read_to_string(&mut html)?;
+    let render = |sink: &mut dyn Write| {
+        render_file_to(input, assets, options, sink).map_err(|e| format!("{}: {e}", input.display()))
+    };
     if output == Path::new("-") {
         let mut stdout = std::io::stdout().lock();
-        foliwarp::render_to_with_options(&html, assets, options, &mut stdout)?;
+        render(&mut stdout)?;
         stdout.flush()?;
         return Ok(());
     }
-    let pdf = render_with_options(&html, assets, options).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut pdf = Vec::new();
+    render(&mut pdf)?;
     let mut dest = File::create_new(output).map_err(|e| format!("{}: {e}", output.display()))?;
     dest.write_all(&pdf)?;
     dest.flush()?;

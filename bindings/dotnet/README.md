@@ -18,12 +18,14 @@ Render trusted, self-contained HTML to PDF or PNG in your application. Foliwarp 
 
 **New in preview.7** — [Render each printed page as a PNG](#page-images) or stack all pages into one image. The PDF APIs remain available. Large PDFs can start writing during final assembly.
 
+**Upgrading from preview.7** — Check copy and search in mixed-direction documents. The writer can group several visual runs into one logical line for extraction. Some readers select that line as one unit. Test with your fonts and preferred PDF reader. The .NET methods still use the existing buffered and streaming contracts.
+
 **Upgrading from preview.6** — Compare page breaks in long tables, nested columns and documents with running headers. Supply the same font files across machines. On Windows x64, renderers can share read-only pages of uncompressed system fonts. Restart the process or recycle its IIS application pool after updating installed fonts.
 
-## Install preview.7 from NuGet.org
+## Install preview.8
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.7
+dotnet add package Foliwarp --version 0.1.1-preview.8
 ```
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
@@ -162,7 +164,7 @@ The default of 96 DPI gives one pixel for each CSS pixel. For the paged-media co
 
 The invoice endpoint above writes directly to the response. Use `Results.File(renderer.Render(html), "application/pdf")` when you need the complete PDF as a managed byte array.
 
-Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native call runs synchronously through layout and paint. In preview.7, delivery starts during PDF assembly for larger documents. The wrapper uses one asynchronous write at a time, up to 64 KiB per write. A slow reader can cause the unsent remainder to queue in pooled memory. Allow for that memory when choosing a concurrency limit.
+Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native call runs synchronously through layout and paint. Delivery starts during PDF assembly for larger documents. The wrapper uses one asynchronous write at a time, up to 64 KiB per write. A slow reader can cause the unsent remainder to queue in pooled memory. Allow for that memory when choosing a concurrency limit.
 
 The caller owns flushing and closing. Cancellation is checked before rendering and between writes. It cannot interrupt layout or paint. An interrupted response may contain a partial PDF.
 

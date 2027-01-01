@@ -145,9 +145,41 @@ fn plain_tables_css() -> &'static str {
     &CSS
 }
 
+// This is a subset of the built-in HTML stylesheet, never author CSS.
+// Every removed selector requires one of the elements checked below.
+// Keep the original order and use the complete UA before resolving any
+// document containing those elements. If the sheet changes, fail open.
+fn print_defaults_css() -> &'static str {
+    static CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut css = plain_tables_css().to_owned();
+        for (start, end) in [
+            ("/* https://html.spec.whatwg.org/#bidi-rendering */", "/* To ensure http://"),
+            ("/* lists */", "/* leafs */"),
+            ("/* <dialog> element styles */", "/* Shadow DOM v1"),
+        ] {
+            let Some((from, to)) = css.find(start).zip(css.find(end)) else {
+                return plain_tables_css().to_owned();
+            };
+            if from >= to { return plain_tables_css().to_owned(); }
+            css.replace_range(from..to, "");
+        }
+        css
+    });
+    &CSS
+}
+
+fn needs_extended_defaults(name: &markup5ever::LocalName) -> bool {
+    matches!(*name, local_name!("input") | local_name!("select") | local_name!("textarea")
+        | local_name!("button") | local_name!("ul") | local_name!("ol")
+        | local_name!("li") | local_name!("dir") | local_name!("menu") | local_name!("dl")
+        | local_name!("dialog") | local_name!("marquee") | local_name!("ruby")
+        | local_name!("rb") | local_name!("rt") | local_name!("rtc"))
+}
+
 /// The built-in sheet as parsed for a base URL, for the next print document
 /// on this thread. The lock is free once the lease has ended.
 struct CachedUa {
+    shared_defaults: bool,
     url: DocumentUrl,
     lock: SharedRwLock,
     plain: DocumentStyleSheet,
@@ -287,10 +319,12 @@ pub struct BaseDocument {
     pub(crate) animations: DocumentAnimationSet,
     /// Stylo shared lock
     pub(crate) guard: SharedRwLock,
+    pub(crate) ua_guard: SharedRwLock,
     // Prevent reuse of this sheet's style lock while a document is live.
     ua_lease: Option<Arc<()>>,
     /// The built-in sheet lacks the rules for table attributes.
     plain_tables: bool,
+    compact_defaults: bool,
     /// Stylo invalidation map. We insert into this map prior to mutating nodes.
     pub(crate) snapshots: SnapshotMap,
 
@@ -543,9 +577,13 @@ impl BaseDocument {
                 slot.as_ref().is_none_or(|entry| entry.lease.strong_count() == 0)))
         }).flatten();
         let lease = index.map(|_| Arc::new(()));
+        // Only the fixed print URL may use process-wide built-ins. Author
+        // styles and documents with a custom base keep their own lock.
+        let shared_defaults = cfg!(feature = "headless-pdf") && config.reuse_print_styles
+            && config.ua_stylesheets.is_none() && base_url.as_str() == "file:///";
         let cached = index.and_then(|i| PRINT_UA.with_borrow(|slots| {
             let ua = slots[i].as_ref()?;
-            (ua.url.as_str() == base_url.as_str())
+            (ua.shared_defaults == shared_defaults && ua.url.as_str() == base_url.as_str())
                 .then(|| (ua.lock.clone(), ua.plain.clone(), ua.full.clone(), ua.styles.clone()))
         }));
         let (guard, plain, full, styles) = match cached {
@@ -569,7 +607,15 @@ impl BaseDocument {
             table_limit_error: None,
             ua_lease: lease,
             plain_tables: false,
+            compact_defaults: shared_defaults,
             id,
+            ua_guard: if shared_defaults {
+                static BUILTIN: std::sync::LazyLock<SharedRwLock> =
+                    std::sync::LazyLock::new(SharedRwLock::new);
+                BUILTIN.clone()
+            } else {
+                guard.clone()
+            },
             guard,
             nodes,
             stylist,
@@ -611,10 +657,11 @@ impl BaseDocument {
                 }
             }
             None => {
-                let sheet = plain.unwrap_or_else(|| doc.make_stylesheet(plain_tables_css(), Origin::UserAgent));
+                let sheet = plain.unwrap_or_else(|| doc.default_sheet(false, shared_defaults));
                 if let (Some(i), Some(lease)) = (index, doc.ua_lease.as_ref()) {
                     PRINT_UA.with_borrow_mut(|slot| {
                         slot[i] = Some(CachedUa {
+                            shared_defaults,
                             url: doc.url.clone(),
                             lock: doc.guard.clone(),
                             plain: sheet.clone(),
@@ -626,7 +673,7 @@ impl BaseDocument {
                 }
                 doc.plain_tables = true;
                 doc.ua_stylesheets.push((DEFAULT_CSS.into(), sheet.clone()));
-                doc.stylist.append_stylesheet(sheet, &doc.guard.read());
+                doc.stylist.append_stylesheet(sheet, &doc.ua_guard.read());
             }
         }
 
@@ -837,6 +884,11 @@ impl BaseDocument {
     }
 
     pub fn create_node(&mut self, node_data: NodeData) -> usize {
+        if self.compact_defaults && let NodeData::Element(el) = &node_data
+            && needs_extended_defaults(&el.name.local)
+        {
+            self.restore_defaults(false);
+        }
         let slab_ptr = self.nodes.as_mut() as *mut Slab<Node>;
         let guard = self.guard.clone();
 
@@ -998,7 +1050,7 @@ impl BaseDocument {
     pub fn remove_user_agent_stylesheet(&mut self, contents: &str) {
         if let Some(index) = self.ua_stylesheets.iter().position(|(css, _)| css == contents) {
             let (_, sheet) = self.ua_stylesheets.remove(index);
-            self.stylist.remove_stylesheet(sheet, &self.guard.read());
+            self.stylist.remove_stylesheet(sheet, &self.ua_guard.read());
         }
     }
 
@@ -1008,7 +1060,7 @@ impl BaseDocument {
             Some(entry) => entry.1 = sheet.clone(),
             None => self.ua_stylesheets.push((css.to_owned().into(), sheet.clone())),
         }
-        self.stylist.append_stylesheet(sheet, &self.guard.read());
+        self.stylist.append_stylesheet(sheet, &self.ua_guard.read());
     }
 
     /// Bring in the rules of the built-in sheet that were left out if an
@@ -1019,40 +1071,84 @@ impl BaseDocument {
         {
             return;
         }
-        self.plain_tables = false;
+        self.restore_defaults(true);
+    }
+
+    fn restore_defaults(&mut self, table_attributes: bool) {
+        self.compact_defaults = false;
+        self.plain_tables = !table_attributes;
         let Some(index) = self.ua_stylesheets.iter().position(|(css, _)| css == DEFAULT_CSS) else { return };
         // Slots of other documents and threads have a different lease.
         let own = |slot: &CachedUa| self.ua_lease.as_ref().is_some_and(|lease| {
             std::ptr::eq(slot.lease.as_ptr(), Arc::as_ptr(lease))
         });
+        let full = if table_attributes {
+            self.table_attribute_sheet(own)
+        } else {
+            self.default_sheet(false, true)
+        };
+        let plain = std::mem::replace(&mut self.ua_stylesheets[index].1, full.clone());
+        let guard = self.ua_guard.read();
+        self.stylist.insert_stylesheet_before(full, plain.clone(), &guard);
+        self.stylist.remove_stylesheet(plain, &guard);
+    }
+
+    fn table_attribute_sheet(&self, own: impl Fn(&CachedUa) -> bool + Copy) -> DocumentStyleSheet {
         let cached = PRINT_UA.with_borrow(|slots| {
             slots.iter().flatten().find(|slot| own(slot)).and_then(|slot| slot.full.clone())
         });
-        let full = cached.unwrap_or_else(|| {
-            let full = self.make_stylesheet(DEFAULT_CSS, Origin::UserAgent);
+        cached.unwrap_or_else(|| {
+            let shared_defaults = PRINT_UA.with_borrow(|slots| {
+                slots.iter().flatten().any(|slot| own(slot) && slot.shared_defaults)
+            });
+            let full = self.default_sheet(true, shared_defaults);
             PRINT_UA.with_borrow_mut(|slots| {
                 if let Some(slot) = slots.iter_mut().flatten().find(|slot| own(slot)) {
                     slot.full = Some(full.clone());
                 }
             });
             full
-        });
-        let plain = std::mem::replace(&mut self.ua_stylesheets[index].1, full.clone());
-        let guard = self.guard.read();
-        self.stylist.insert_stylesheet_before(full, plain.clone(), &guard);
-        self.stylist.remove_stylesheet(plain, &guard);
+        })
+    }
+
+    fn default_sheet(&self, full: bool, shared: bool) -> DocumentStyleSheet {
+        let css = if full { DEFAULT_CSS } else { plain_tables_css() };
+        if !shared {
+            return self.make_stylesheet(css, Origin::UserAgent);
+        }
+        // Never use the author lock or retain a document loader. These
+        // two immutable sheets have no imports or paper-size rewrites.
+        static PLAIN: std::sync::OnceLock<DocumentStyleSheet> = std::sync::OnceLock::new();
+        static FULL: std::sync::OnceLock<DocumentStyleSheet> = std::sync::OnceLock::new();
+        static COMPACT: std::sync::OnceLock<DocumentStyleSheet> = std::sync::OnceLock::new();
+        let slot = if full { &FULL } else if self.compact_defaults { &COMPACT } else { &PLAIN };
+        let css = if self.compact_defaults { print_defaults_css() } else { css };
+        slot.get_or_init(|| {
+            DocumentStyleSheet(ServoArc::new(Stylesheet::from_str(
+                css,
+                self.url.url_extra_data(),
+                Origin::UserAgent,
+                ServoArc::new(self.ua_guard.wrap(MediaList::empty())),
+                self.ua_guard.clone(),
+                None,
+                None,
+                QuirksMode::NoQuirks,
+                AllowImportRules::No,
+            )))
+        }).clone()
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
         let css = synthesis_style_css(css.as_ref());
         #[cfg(feature = "headless-pdf")]
         let css = crate::print_media::resolve(self, &css);
+        let lock = if origin == Origin::UserAgent { &self.ua_guard } else { &self.guard };
         let data = Stylesheet::from_str(
             &css,
             self.url.url_extra_data(),
             origin,
-            ServoArc::new(self.guard.wrap(MediaList::empty())),
-            self.guard.clone(),
+            ServoArc::new(lock.wrap(MediaList::empty())),
+            lock.clone(),
             Some(&StylesheetLoader(self.id, self.net_provider.clone())),
             None,
             QuirksMode::NoQuirks,
@@ -1533,7 +1629,7 @@ impl BaseDocument {
             let guard = &self.guard;
             let guards = StylesheetGuards {
                 author: &guard.read(),
-                ua_or_user: &guard.read(),
+                ua_or_user: &self.ua_guard.read(),
             };
             self.stylist.set_device(device, &guards)
         };
@@ -2091,6 +2187,58 @@ pub(crate) fn exchanged_digits(old: &str, new: &str) -> Option<usize> {
 mod table_attribute_tests {
     use super::*;
     use crate::{Attribute, qual_name};
+
+    #[cfg(feature = "headless-pdf")]
+    #[test]
+    fn print_defaults_restore_before_styling_and_do_not_leak() {
+        let build = || BaseDocument::new(DocumentConfig {
+            base_url: Some("file:///".to_owned()),
+            reuse_print_styles: true,
+            ..Default::default()
+        });
+        assert!(print_defaults_css().len() < plain_tables_css().len());
+        for tag in ["input", "button", "select", "textarea", "li", "ul", "ol",
+                    "dir", "menu", "dl", "dialog", "marquee", "rb", "rtc", "rt", "ruby"] {
+            let mut doc = build();
+            doc.mutate().create_element(qual_name!("div", html), vec![]);
+            assert!(doc.compact_defaults);
+            let mut name = qual_name!("div", html);
+            name.local = tag.into();
+            doc.mutate().create_element(name, vec![]);
+            assert!(!doc.compact_defaults && doc.plain_tables);
+            assert!(ServoArc::ptr_eq(&doc.ua_stylesheets[0].1.0, &doc.default_sheet(false, true).0));
+            doc.style_table_attribute(&qual_name!("rules", html));
+            assert!(!doc.plain_tables);
+            assert!(ServoArc::ptr_eq(&doc.ua_stylesheets[0].1.0, &doc.default_sheet(true, true).0));
+        }
+        let mut doc = build();
+        doc.style_table_attribute(&qual_name!("rules", html));
+        doc.mutate().create_element(qual_name!("input", html), vec![]);
+        assert!(!doc.compact_defaults && !doc.plain_tables);
+    }
+
+    #[cfg(feature = "headless-pdf")]
+    #[test]
+    fn only_print_defaults_are_shared_across_workers() {
+        let build = |url: &str| BaseDocument::new(DocumentConfig {
+            base_url: Some(url.to_owned()),
+            reuse_print_styles: true,
+            ..Default::default()
+        });
+        let doc = build("file:///");
+        for css in [plain_tables_css(), DEFAULT_CSS] {
+            assert!(!css.contains("@import"));
+            assert_eq!(synthesis_style_css(css), css);
+            assert_eq!(crate::print_media::resolve(&doc, css), css);
+        }
+        let other = std::thread::spawn(move || {
+            let doc = build("file:///");
+            doc.ua_stylesheets[0].1.clone()
+        }).join().unwrap();
+        assert!(ServoArc::ptr_eq(&doc.ua_stylesheets[0].1.0, &other.0));
+        let custom = build("file:///other/");
+        assert!(!ServoArc::ptr_eq(&custom.ua_stylesheets[0].1.0, &other.0));
+    }
 
     #[test]
     fn plain_sheet_lacks_table_attributes_only() {

@@ -1,7 +1,7 @@
 'use strict'
 const path = require('node:path')
 // Match the pinned native build without importing two JSON manifests.
-const version = '0.1.1-preview.7'
+const version = '0.1.1-preview.8'
 const id = 'foliwarp-' + process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
 let create
 try {

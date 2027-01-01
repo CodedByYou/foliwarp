@@ -1,9 +1,13 @@
 [package]
 name = "foliwarp-native"
-version = "0.1.1-preview.3"
+version = "0.1.1-preview.8"
 edition = "2024"
 license = "MIT"
 publish = false
+
+[features]
+# Coalesce identical file fonts across live native renderer handles.
+shared-file-fonts = []
 
 [lib]
 crate-type = ["cdylib"]

@@ -40,6 +40,7 @@ pub(crate) struct ChunkContainer {
     pub(crate) shading_functions: Vec<DChunk>,
     pub(crate) patterns: Vec<DChunk>,
     pub(crate) pages: Vec<Option<crate::page::PageChunks>>,
+    pub(crate) progressive: Option<Box<Progressive>>,
     pub(crate) images: Vec<Deferred<KrillaResult<Chunk>>>,
     pub(crate) embedded_files: Vec<DChunk>,
     pub(crate) embedded_pdfs: Vec<Deferred<KrillaResult<EmbeddedPdfChunk>>>,
@@ -47,27 +48,116 @@ pub(crate) struct ChunkContainer {
     pub(crate) metadata: Option<Metadata>,
 }
 
+// Page content can be written before we know the number of fonts, links
+// or page dictionaries. Reserve a final ID on first reference, including
+// forward references from forms. Keep the same Pdf across drains so that
+// cross-reference offsets include every byte already sent to the caller.
+pub(crate) struct Progressive {
+    pdf: Pdf,
+    hash: SipHasher13,
+    next: Ref,
+    ids: Vec<Option<Ref>>,
+    cursor: usize,
+    sent: bool,
+}
+
+impl Progressive {
+    fn append(&mut self, chunk: &Chunk) {
+        let Self { pdf, ids, next, .. } = self;
+        chunk.renumber_into(pdf, |old| {
+            let i = old.get() as usize;
+            if i >= ids.len() {
+                ids.resize(i + 1, None);
+            }
+            *ids[i].get_or_insert_with(|| next.bump())
+        });
+    }
+}
+
+fn packable(settings: &crate::SerializeSettings) -> bool {
+    cfg!(feature = "chrome-print")
+        && settings.pdf_version() >= PdfVersion::Pdf15
+        && settings.compress_content_streams && !settings.ascii_compatible
+        && matches!(settings.validator(), crate::configure::Validator::None)
+}
+
 impl ChunkContainer {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    pub(crate) fn publish(
+        &mut self,
+        settings: &crate::SerializeSettings,
+        mut lane: Option<&mut crate::page::Compressor>,
+        pending: &mut [(usize, Ref, crate::page::InternalPage)],
+        sink: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        if !packable(settings) || settings.record {
+            return Ok(());
+        }
+        let state = self.progressive.get_or_insert_with(|| {
+            let mut pdf = Pdf::with_capacity(128 * 1024);
+            settings.pdf_version().set_version(&mut pdf);
+            Box::new(Progressive {
+                pdf, next: Ref::new(1), ids: Vec::new(), cursor: 0,
+                hash: SipHasher13::new(), sent: false,
+            })
+        });
+        // Stay one page behind even when a worker is unavailable. Which
+        // objects receive IDs first must not depend on thread scheduling.
+        let end = self.pages.len().saturating_sub(1);
+        while state.cursor < end {
+            let index = state.cursor;
+            state.cursor += 1;
+            // Links defer the page dictionary until destinations resolve.
+            // Their content streams are already independent of that work.
+            let stream = match &mut self.pages[index] {
+                Some(page) => page.stream.take(),
+                None => {
+                    let slot = pending.binary_search_by_key(&index, |p| p.0)
+                        .expect("missing deferred page");
+                    pending[slot].2.stream_chunk.take()
+                }
+            };
+            let Some(stream) = stream else { continue };
+            state.append(stream.wait());
+            if let Some(worker) = lane.as_deref_mut() {
+                worker.recycle_stream(stream);
+            }
+            // First publication includes a real object, never just the header.
+            if !state.sent || state.pdf.len() >= 64 * 1024 {
+                state.hash.write(state.pdf.as_bytes());
+                state.pdf.drain_to(sink)?;
+                state.sent = true;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(mut self, sc: &mut SerializeContext, sink: Option<&mut dyn std::io::Write>) -> KrillaResult<Pdf> {
-        let mut remapped_ref = Ref::new(1);
+        let progressive = self.progressive.take();
+        if progressive.is_some() && sink.is_none() {
+            return Err(crate::error::KrillaError::Output(
+                std::io::ErrorKind::InvalidInput, "progressive documents require finish_into".into(),
+            ));
+        }
+        let (mut remapped_ref, mut ids, prefix) = match progressive {
+            Some(state) => {
+                let Progressive { next, ids, pdf, hash, .. } = *state;
+                (next, ids, Some((pdf, hash)))
+            }
+            None => (Ref::new(1), Vec::new(), None),
+        };
         // Our source IDs are allocated consecutively. A missing slot still
         // detects a dangling reference, without hashing every link in a tag tree.
-        let mut ids = vec![None; sc.cur_ref.get() as usize];
+        ids.resize(sc.cur_ref.get() as usize, None);
 
         // Allows us to estimate the capacity we will need for the new PDF.
         let mut chunks_byte_len = 0;
 
-        // This traverses the chunks in the order that we will write them to the PDF and assigns new
-        // references as we go. This gives us the advantage that the PDF will be numbered with
-        // monotonically increasing numbers, which, while it is not a strict requirement for a valid
-        // PDF, makes it a lot cleaner and might make implementing features like object streams
-        // easier down the road.
-        //
-        // It also allows us to estimate the capacity we will need for the new PDF.
+        // Resolve the remaining objects in serialization order. Forward
+        // references issued while painting retain their original numbers.
         self.visit_chunks(sc, false, &mut |chunk| {
             for object_ref in chunk.refs() {
                 let index = object_ref.get() as usize;
@@ -75,8 +165,8 @@ impl ChunkContainer {
                 if index >= ids.len() {
                     ids.resize(index + 1, None);
                 }
-                let existing = ids[index].replace(remapped_ref.bump());
-                debug_assert!(existing.is_none());
+                debug_assert!(prefix.is_some() || ids[index].is_none());
+                ids[index].get_or_insert_with(|| remapped_ref.bump());
             }
             chunks_byte_len += chunk.len();
         })?;
@@ -89,30 +179,22 @@ impl ChunkContainer {
         // Pack only fully resolved, binary print jobs. Small files benefit too,
         // especially when they include multiple font descriptors.
         let settings = sc.serialize_settings();
-        let pack = cfg!(feature = "chrome-print")
-            && settings.pdf_version() >= PdfVersion::Pdf15
-            && settings.compress_content_streams && !settings.ascii_compatible
-            && matches!(settings.validator(), crate::configure::Validator::None);
+        let pack = packable(&settings);
         let capacity = (chunks_byte_len as f32 * 1.1 + 200.0) as usize;
         const BATCH: usize = 64 * 1024;
         // The streaming workspace needs room for the next object across a
         // batch boundary. When the whole estimate fits, write it once and
         // hash it directly without a sizing pass or a larger workspace.
         const WORKSPACE: usize = 2 * BATCH;
-        let mut sink = sink.filter(|_| capacity > WORKSPACE);
-        let mut pdf = Pdf::with_capacity(if sink.is_some() { WORKSPACE } else { capacity });
-        sc.serialize_settings().pdf_version().set_version(&mut pdf);
-
-        if sc.serialize_settings().ascii_compatible
-            && !sc.serialize_settings().validator().requires_binary_header()
-        {
-            pdf.set_binary_marker(b"AAAA")
-        }
-
-        // Stable IDs hash the length *before* the bytes. Renumbering may
-        // change digit counts. Count the remapped prefix and serialize only
-        // the optional Info dictionary into scratch storage.
-        let mut hash = SipHasher13::new();
+        let mut sink = sink.filter(|_| prefix.is_some() || capacity > WORKSPACE);
+        let (mut pdf, mut hash) = prefix.unwrap_or_else(|| {
+            let mut pdf = Pdf::with_capacity(if sink.is_some() { WORKSPACE } else { capacity });
+            settings.pdf_version().set_version(&mut pdf);
+            if settings.ascii_compatible && !settings.validator().requires_binary_header() {
+                pdf.set_binary_marker(b"AAAA")
+            }
+            (pdf, SipHasher13::new())
+        });
         if pack {
             // The packed byte length depends on compression. Hash exactly
             // the bytes emitted in either mode, without compressing twice.
@@ -411,7 +493,7 @@ impl ChunkContainer {
     fn visit_chunks(
         &mut self,
         sc: &mut SerializeContext,
-        consume_pages: bool,
+        consume: bool,
         f: &mut impl FnMut(&Chunk),
     ) -> KrillaResult<()> {
         self.page_tree.visit(sc, f)?;
@@ -435,12 +517,20 @@ impl ChunkContainer {
             let page = slot.as_ref().expect("page dictionaries resolved before remapping");
             f(&page.dictionary);
             if let Some(stream) = &page.stream { f(stream.wait()); }
-            if consume_pages {
+            if consume {
                 // Release each input after writing it. Keep the count for XMP.
                 *slot = None;
             }
         }
-        self.images.visit(sc, f)?;
+        // The sizing and reference passes must see every object. Once the
+        // final writer has consumed an image, its encoded bytes can go.
+        if consume {
+            for image in self.images.drain(..) {
+                image.visit(sc, f)?;
+            }
+        } else {
+            self.images.visit(sc, f)?;
+        }
         self.embedded_files.visit(sc, f)?;
         self.embedded_pdfs.visit(sc, f)?;
         Ok(())
