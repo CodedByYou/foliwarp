@@ -232,7 +232,7 @@ impl Engine {
 
     fn can_stream_rows(&self) -> bool {
         !self.config.effective_tagging() && self.base_path.is_none()
-            && self.assets.as_ref().is_none_or(|a| a.combined_css().is_empty())
+            && self.assets.as_ref().is_none_or(|a| a.combined_css_is_empty())
     }
 
     /// Probe a stable, seekable table. Declining never writes to the sink.
@@ -355,15 +355,15 @@ impl Engine {
         self.config.validate()?;
 
         let rewritten = html.contains("::marker")
-            .then(|| crate::blitz_adapter::rewrite_marker_content_url_in_html(html));
+            .then(|| crate::blitz_adapter::rewrite_marker_content_url_in_html_cow(html));
         let html = rewritten.as_deref().unwrap_or(html);
 
         let combined_css = self
             .assets
             .as_ref()
-            .map(|a| a.combined_css())
-            .unwrap_or_default();
-        let combined_css = crate::blitz_adapter::rewrite_marker_content_url(&combined_css);
+            .map(|a| a.combined_css_cow())
+            .unwrap_or(std::borrow::Cow::Borrowed(""));
+        let combined_css = crate::blitz_adapter::rewrite_marker_content_url_cow(&combined_css);
 
         let mut gcpm = crate::gcpm::parser::parse_gcpm(&combined_css);
         let css_to_inject = gcpm.cleaned_css.clone();

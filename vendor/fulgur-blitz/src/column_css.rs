@@ -583,6 +583,23 @@ pub(crate) fn parse_declaration_block(css: &str) -> ColumnStyleProps {
     parse_print_props(css)
 }
 
+/// Conservative stylesheet prefilter. Unlike [`has_print_property`], this
+/// also admits `padding` and `display`, which the sheet parser records even
+/// though the inline-style fast path currently ignores padding-only blocks.
+pub(crate) fn stylesheet_may_have_print_props(css: &str) -> bool {
+    if has_print_property(css) {
+        return true;
+    }
+    css.as_bytes().iter().enumerate().any(|(i, &byte)| {
+        let prefix: &[u8] = match byte.to_ascii_lowercase() {
+            b'p' => b"padding",
+            b'd' => b"display",
+            _ => return false,
+        };
+        css.as_bytes()[i..].get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+}
+
 fn has_print_property(css: &str) -> bool {
     // Stylo already handled ordinary inline CSS. Only tokenize
     // again for the print side table when one of its property
@@ -1347,6 +1364,15 @@ mod tests {
     use super::*;
 
     // -------- declaration parsing --------
+
+    #[test]
+    fn stylesheet_prefilter_keeps_padding_and_display() {
+        assert!(!stylesheet_may_have_print_props("p { color: red; margin: 0; }"));
+        assert!(stylesheet_may_have_print_props("div { padding: 4px !important; }"));
+        assert!(stylesheet_may_have_print_props("div { display: -webkit-box; }"));
+        assert!(stylesheet_may_have_print_props("tr { break-inside: avoid; }"));
+        assert!(stylesheet_may_have_print_props("@page { margin: 10mm; }"));
+    }
 
     #[test]
     fn parses_column_rule_longhand_triplet() {

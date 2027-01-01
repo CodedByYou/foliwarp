@@ -482,7 +482,28 @@ impl AssetBundle {
 
     /// Build combined CSS from all added stylesheets.
     pub fn combined_css(&self) -> String {
-        self.css.join("\n")
+        self.combined_css_cow().into_owned()
+    }
+
+    /// Borrow combined CSS when a single stylesheet can be reused as-is.
+    /// Multiple sheets still allocate the joined string that [`Self::combined_css`]
+    /// has always produced.
+    pub fn combined_css_cow(&self) -> std::borrow::Cow<'_, str> {
+        match self.css.as_slice() {
+            [] => std::borrow::Cow::Borrowed(""),
+            [only] => std::borrow::Cow::Borrowed(only),
+            _ => std::borrow::Cow::Owned(self.css.join("\n")),
+        }
+    }
+
+    /// True when [`Self::combined_css`] would return an empty string.
+    /// Two or more empty sheets join to newline separators, so they are not empty.
+    pub fn combined_css_is_empty(&self) -> bool {
+        match self.css.as_slice() {
+            [] => true,
+            [only] => only.is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -1821,6 +1842,38 @@ mod tests {
         let mut bundle = AssetBundle::new();
         bundle.add_css("body { color: blue; }");
         assert_eq!(bundle.combined_css(), "body { color: blue; }");
+    }
+
+    #[test]
+    fn combined_css_cow_borrows_zero_or_one_sheet() {
+        let empty = AssetBundle::new();
+        assert!(matches!(
+            empty.combined_css_cow(),
+            std::borrow::Cow::Borrowed("")
+        ));
+        assert!(empty.combined_css_is_empty());
+
+        let mut one = AssetBundle::new();
+        one.add_css("body { color: blue; }");
+        assert!(matches!(
+            one.combined_css_cow(),
+            std::borrow::Cow::Borrowed("body { color: blue; }")
+        ));
+        assert!(!one.combined_css_is_empty());
+
+        let mut blank = AssetBundle::new();
+        blank.css.push(String::new());
+        assert!(blank.combined_css_is_empty());
+
+        let mut two_blank = AssetBundle::new();
+        two_blank.css.push(String::new());
+        two_blank.css.push(String::new());
+        assert_eq!(two_blank.combined_css(), "\n");
+        assert!(!two_blank.combined_css_is_empty());
+        assert!(matches!(
+            two_blank.combined_css_cow(),
+            std::borrow::Cow::Owned(_)
+        ));
     }
 
     // --- Default impl ---

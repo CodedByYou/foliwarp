@@ -1700,7 +1700,11 @@ pub(crate) fn extract_column_style_table(
     // 2. Parse the aggregate as a stylesheet. `parse_stylesheet` silently
     //    drops malformed rules / unsupported selectors — matches the
     //    project-wide "no panic on bad CSS" invariant.
-    let rules = COLUMN_PARSER.with_borrow_mut(|p| p.parse(&css, |s| crate::column_css::parse_stylesheet(s).into()));
+    let rules = if crate::column_css::stylesheet_may_have_print_props(&css) {
+        COLUMN_PARSER.with_borrow_mut(|p| p.parse(&css, |s| crate::column_css::parse_stylesheet(s).into()))
+    } else {
+        std::rc::Rc::from([])
+    };
 
     // 3. Build the side-table (cascade: stylesheets folded in source order,
     //    inline `style` attributes applied last, per-node).
@@ -4529,8 +4533,45 @@ fn op_to_matrix(
     }
 }
 
-/// Rewrite `::marker { content: url(...) }` rules into `list-style-image` equivalents.
-///
+/// Advance `i` by one Unicode scalar, matching the old `Vec<char>` scanner.
+fn skip_char(css: &str, i: &mut usize) {
+    let bytes = css.as_bytes();
+    if *i >= bytes.len() {
+        *i = bytes.len();
+        return;
+    }
+    // CSS source is overwhelmingly ASCII. Only decode a scalar when needed.
+    if bytes[*i] < 0x80 {
+        *i += 1;
+    } else if let Some(ch) = css[*i..].chars().next() {
+        *i += ch.len_utf8();
+    } else {
+        *i = bytes.len();
+    }
+}
+
+fn find_ignore_ascii_case(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || from > hay.len() || hay.len() - from < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last = hay.len() - needle.len();
+    let mut i = from;
+    while i <= last {
+        let byte = hay[i];
+        if (byte == first || byte == first_upper)
+            && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Blitz 0.2.4 does not expose `::marker` pseudo-element computed styles, so we
 /// rewrite the CSS text to convert `::marker { content: url(...) }` into
 /// `list-style-image: url(...)` on the parent selector, which Blitz already supports.
@@ -4538,8 +4579,21 @@ fn op_to_matrix(
 /// The original rule is preserved verbatim (for forward-compat); the rewritten rule
 /// is appended immediately after it.
 pub fn rewrite_marker_content_url(css: &str) -> String {
-    let chars: Vec<char> = css.chars().collect();
-    let len = chars.len();
+    rewrite_marker_content_url_cow(css).into_owned()
+}
+
+/// Same rewrite as [`rewrite_marker_content_url`], borrowing `css` when no
+/// `::marker { content: url(...) }` rule needs a generated companion.
+pub(crate) fn rewrite_marker_content_url_cow(css: &str) -> std::borrow::Cow<'_, str> {
+    // Selectors match `::marker` case-sensitively, so a miss here cannot
+    // produce a rewrite. Borrow the original instead of copying it.
+    if !css.contains("::marker") {
+        return std::borrow::Cow::Borrowed(css);
+    }
+    // CSS delimiters are ASCII. Scanning UTF-8 bytes and slicing only at
+    // those delimiters stays on char boundaries and avoids a `Vec<char>`.
+    let bytes = css.as_bytes();
+    let len = bytes.len();
 
     // We'll collect "rewrites" — each is an extra CSS text string.
     // After scanning we append them all at the end of the CSS text.
@@ -4556,48 +4610,53 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
 
     let mut i = 0;
     while i < len {
-        let ch = chars[i];
+        let ch = bytes[i];
 
         // Skip string literals so we don't match ::marker inside them.
-        if ch == '"' || ch == '\'' {
+        if ch == b'"' || ch == b'\'' {
             let quote = ch;
             i += 1;
-            while i < len && chars[i] != quote {
-                if chars[i] == '\\' {
-                    i += 1; // skip escaped char
+            while i < len && bytes[i] != quote {
+                if bytes[i] == b'\\' {
+                    i += 1; // skip escaped scalar
+                    if i < len {
+                        skip_char(css, &mut i);
+                    }
+                } else {
+                    skip_char(css, &mut i);
                 }
-                i += 1;
             }
-            i += 1; // skip closing quote
+            if i < len {
+                i += 1; // skip closing quote
+            }
             continue;
         }
 
         // Skip CSS comments.
-        if ch == '/' && i + 1 < len && chars[i + 1] == '*' {
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                skip_char(css, &mut i);
             }
-            i += 2; // skip */
+            i = (i + 2).min(len); // skip */
             continue;
         }
 
         // Detect at-rule start: @something ... { OR @charset/import ... ;
-        if ch == '@' {
+        if ch == b'@' {
             let at_start = i;
             // Scan to the first `{` or `;` — whichever comes first.
-            while i < len && chars[i] != '{' && chars[i] != ';' {
-                i += 1;
+            while i < len && bytes[i] != b'{' && bytes[i] != b';' {
+                skip_char(css, &mut i);
             }
             if i < len {
-                if chars[i] == ';' {
+                if bytes[i] == b';' {
                     // Statement at-rule (@charset, @import, etc.) — skip it
                     // without pushing onto at_stack.
                     i += 1; // skip ;
                 } else {
                     // Block at-rule — push header and open brace.
-                    let header: String = chars[at_start..i].iter().collect();
-                    at_stack.push((brace_depth, header.trim_end().to_string()));
+                    at_stack.push((brace_depth, css[at_start..i].trim_end().to_string()));
                     brace_depth += 1;
                     i += 1; // skip {
                 }
@@ -4606,7 +4665,7 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
         }
 
         // Detect closing brace — could close an at-rule or a rule block.
-        if ch == '}' {
+        if ch == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
             // If the top at-rule was opened at the current depth, pop it.
             if let Some(&(depth, _)) = at_stack.last() {
@@ -4623,23 +4682,24 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
         let selector_start = i;
         let mut found_brace = false;
         while i < len {
-            if chars[i] == '{' {
+            if bytes[i] == b'{' {
                 found_brace = true;
                 break;
             }
             // If we hit } or ; outside a block, this isn't a rule.
-            if chars[i] == '}' || chars[i] == ';' {
+            if bytes[i] == b'}' || bytes[i] == b';' {
                 break;
             }
-            i += 1;
+            skip_char(css, &mut i);
         }
         if !found_brace {
-            i += 1;
+            if i < len {
+                skip_char(css, &mut i);
+            }
             continue;
         }
 
-        let selector: String = chars[selector_start..i].iter().collect();
-        let selector = selector.trim();
+        let selector = css[selector_start..i].trim();
         brace_depth += 1;
         i += 1; // skip {
 
@@ -4647,32 +4707,51 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
         let block_start = i;
         let mut depth = 1u32;
         while i < len && depth > 0 {
-            match chars[i] {
-                '{' => {
+            match bytes[i] {
+                b'{' => {
                     depth += 1;
                     brace_depth += 1;
+                    i += 1;
                 }
-                '}' => {
+                b'}' => {
                     depth -= 1;
                     brace_depth = brace_depth.saturating_sub(1);
-                }
-                '"' | '\'' => {
-                    let q = chars[i];
                     i += 1;
-                    while i < len && chars[i] != q {
-                        if chars[i] == '\\' {
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < len && bytes[i] != q {
+                        if bytes[i] == b'\\' {
                             i += 1;
+                            if i < len {
+                                skip_char(css, &mut i);
+                            }
+                        } else {
+                            skip_char(css, &mut i);
                         }
+                    }
+                    // Skip the closing quote, matching the old scanner's
+                    // unconditional step after the string arm.
+                    if i < len {
                         i += 1;
                     }
                 }
-                _ => {}
+                _ => skip_char(css, &mut i),
             }
-            i += 1;
         }
-        // i now points just past the closing }
-        let block_end = i - 1; // index of the closing }
-        let declarations: String = chars[block_start..block_end].iter().collect();
+        // i now points just past the closing }. An unclosed block drops the
+        // last scalar, matching the old `chars[block_start..i-1]` slice.
+        let block_end = if i > 0 && bytes[i - 1] == b'}' {
+            i - 1
+        } else {
+            css[..i]
+                .char_indices()
+                .next_back()
+                .map(|(at, _)| at)
+                .unwrap_or(block_start)
+        };
+        let declarations = &css[block_start..block_end];
 
         // Check if selector contains ::marker
         if !selector.contains("::marker") {
@@ -4704,7 +4783,7 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
     }
 
     if rewrites.is_empty() {
-        return css.to_string();
+        return std::borrow::Cow::Borrowed(css);
     }
 
     // Append all generated rules at the end of the CSS text so they are
@@ -4714,7 +4793,7 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
         result.push_str(&extra);
     }
 
-    result
+    std::borrow::Cow::Owned(result)
 }
 
 /// Rewrite `::marker { content: url(...) }` inside `<style>` blocks in HTML.
@@ -4723,54 +4802,64 @@ pub fn rewrite_marker_content_url(css: &str) -> String {
 /// [`rewrite_marker_content_url`] to each one's contents. Non-style
 /// content is passed through unchanged.
 pub fn rewrite_marker_content_url_in_html(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
+    rewrite_marker_content_url_in_html_cow(html).into_owned()
+}
+
+/// Same rewrite as [`rewrite_marker_content_url_in_html`], borrowing `html`
+/// when no `<style>` block produces a generated `list-style-image` rule.
+pub(crate) fn rewrite_marker_content_url_in_html_cow(html: &str) -> std::borrow::Cow<'_, str> {
     // Quick check: bail early if no <style tag at all.
-    if !lower.contains("<style") {
-        return html.to_string();
+    if find_ignore_ascii_case(html, "<style", 0).is_none() {
+        return std::borrow::Cow::Borrowed(html);
     }
 
-    let mut result = String::with_capacity(html.len());
+    let mut result: Option<String> = None;
+    let mut copied = 0;
     let mut cursor = 0;
 
     loop {
         // Find <style (case-insensitive) from cursor.
-        let search = lower[cursor..].find("<style");
-        let Some(rel_start) = search else {
-            // No more <style tags; copy remainder.
-            result.push_str(&html[cursor..]);
+        let Some(tag_start) = find_ignore_ascii_case(html, "<style", cursor) else {
             break;
         };
-        let tag_start = cursor + rel_start;
 
         // Find the end of the opening tag `>`.
         let Some(rel_gt) = html[tag_start..].find('>') else {
-            // Malformed — no closing `>`; copy remainder as-is.
-            result.push_str(&html[cursor..]);
+            // Malformed — no closing `>`; keep the original remainder.
             break;
         };
         let content_start = tag_start + rel_gt + 1;
 
         // Find </style (case-insensitive).
-        let Some(rel_end) = lower[content_start..].find("</style") else {
-            // No closing tag; copy remainder as-is.
-            result.push_str(&html[cursor..]);
+        let Some(content_end) = find_ignore_ascii_case(html, "</style", content_start) else {
+            // No closing tag; keep the original remainder.
             break;
         };
-        let content_end = content_start + rel_end;
 
-        // Copy everything before the CSS content (including the <style> tag).
-        result.push_str(&html[cursor..content_start]);
-
-        // Rewrite the CSS content.
         let css_content = &html[content_start..content_end];
-        let rewritten = rewrite_marker_content_url(css_content);
-        result.push_str(&rewritten);
+        // A generated companion rule needs a `::marker` selector in this sheet.
+        if !css_content.contains("::marker") {
+            cursor = content_end;
+            continue;
+        }
+        if let std::borrow::Cow::Owned(rewritten) = rewrite_marker_content_url_cow(css_content) {
+            let out = result.get_or_insert_with(|| String::with_capacity(html.len()));
+            out.push_str(&html[copied..content_start]);
+            out.push_str(&rewritten);
+            copied = content_end;
+        }
 
         // Advance cursor past the CSS content.
         cursor = content_end;
     }
 
-    result
+    match result {
+        Some(mut out) => {
+            out.push_str(&html[copied..]);
+            std::borrow::Cow::Owned(out)
+        }
+        None => std::borrow::Cow::Borrowed(html),
+    }
 }
 
 /// Extract the URL from a `content: url(...)` declaration, if present.
@@ -9426,6 +9515,20 @@ mod marker_rewrite_tests {
         let css = "p { color: red; }";
         let result = rewrite_marker_content_url(css);
         assert_eq!(result, css);
+        assert!(matches!(
+            rewrite_marker_content_url_cow(css),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn test_rewrite_marker_content_url_utf8_selector_and_string() {
+        let css = "li.café::marker { content: url(\"★.png\"); } /* ::marker */";
+        let result = rewrite_marker_content_url(css);
+        assert!(result.starts_with(css));
+        assert!(result.contains("li.café{list-style-image:url(\"★.png\")}"));
+        let quoted = r#"p::before { content: "::marker"; }"#;
+        assert_eq!(rewrite_marker_content_url(quoted), quoted);
     }
 
     #[test]
@@ -9518,6 +9621,20 @@ li::marker { content: url("star.png"); }
         let html = "<html><body><p>Hello</p></body></html>";
         let result = rewrite_marker_content_url_in_html(html);
         assert_eq!(result, html);
+        assert!(matches!(
+            rewrite_marker_content_url_in_html_cow(html),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn test_rewrite_marker_content_url_in_html_borrows_when_marker_is_plain_text() {
+        let html = "<html><body><p>see ::marker in text</p><style>p { color: red; }</style></body></html>";
+        assert_eq!(rewrite_marker_content_url_in_html(html), html);
+        assert!(matches!(
+            rewrite_marker_content_url_in_html_cow(html),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
