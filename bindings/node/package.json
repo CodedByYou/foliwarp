@@ -1,6 +1,6 @@
 {
   "name": "foliwarp",
-  "version": "0.1.1-preview.8",
+  "version": "0.1.1-preview.9",
   "description": "In-process HTML and print CSS to PDF and PNG for Node.js",
   "author": "CodedByYou",
   "repository": {
@@ -16,13 +16,15 @@
     "index.cjs",
     "index.d.ts",
     "LICENSE",
-    "README.md",
-    "prebuilds",
-    "THIRD_PARTY.md",
-    "licenses",
-    "vendor"
+    "README.md"
   ],
   "engines": {
     "node": ">=22"
+  },
+  "optionalDependencies": {
+    "@codedbyyou/foliwarp-darwin-arm64": "0.1.1-preview.8",
+    "@codedbyyou/foliwarp-linux-arm64-gnu": "0.1.1-preview.8",
+    "@codedbyyou/foliwarp-linux-x64-gnu": "0.1.1-preview.8",
+    "@codedbyyou/foliwarp-win32-x64": "0.1.1-preview.8"
   }
 }

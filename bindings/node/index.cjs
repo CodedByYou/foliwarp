@@ -2,23 +2,22 @@
 const path = require('node:path')
 // Match the pinned native build without importing two JSON manifests.
 const version = '0.1.1-preview.8'
-const id = 'foliwarp-' + process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
+const id = process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
 let create
 try {
   switch (id) {
-    case 'foliwarp-win32-x64':
-    case 'foliwarp-darwin-arm64':
-    case 'foliwarp-linux-x64-gnu':
-    case 'foliwarp-linux-arm64-gnu':
-      create = require(path.join(__dirname, 'prebuilds', id.slice('foliwarp-'.length), 'foliwarp.node'))
-      if (create.version !== version) throw new Error('Mismatched Foliwarp prebuild')
-      break
-    default:
-      throw new Error('Unsupported platform')
+    case 'win32-x64': create = require('@codedbyyou/foliwarp-win32-x64'); break
+    case 'darwin-arm64': create = require('@codedbyyou/foliwarp-darwin-arm64'); break
+    case 'linux-x64-gnu': create = require('@codedbyyou/foliwarp-linux-x64-gnu'); break
+    case 'linux-arm64-gnu': create = require('@codedbyyou/foliwarp-linux-arm64-gnu'); break
+    default: throw new Error('Unsupported platform')
   }
+  if (create.version !== version) throw new Error('Mismatched Foliwarp prebuild')
 } catch (cause) {
-  throw new Error('Cannot load ' + id + '@' + version +
-    '. Check the native library requirements. ' + cause.message, { cause })
+  const hint = cause.code === 'MODULE_NOT_FOUND'
+    ? 'Run npm install --include=optional on the target platform. Linux requires glibc.'
+    : 'Check the native library requirements.'
+  throw new Error('Cannot load Foliwarp ' + id + '@' + version + '. ' + hint + ' ' + cause.message, { cause })
 }
 
 function paged(options) {

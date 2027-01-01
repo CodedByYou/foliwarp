@@ -1,6 +1,17 @@
 'use strict'
 const assert = require('node:assert/strict')
 const { FoliwarpRenderer } = require('foliwarp')
+// An offline install of the two local tarballs must exercise the same loader
+// as a registry install. Never ship a second copy inside the JS package.
+const fs = require('node:fs')
+const path = require('node:path')
+const wrapper = path.dirname(require.resolve('foliwarp'))
+const manifest = require('foliwarp/package.json')
+const target = process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
+const native = '@codedbyyou/foliwarp-' + target
+assert.equal(fs.existsSync(path.join(wrapper, 'prebuilds')), false)
+const fromWrapper = require('node:module').createRequire(require.resolve('foliwarp'))
+assert.equal(fromWrapper(native).version, manifest.optionalDependencies[native])
 const { cases } = require('./input.cjs')
 const { execFileSync } = require('node:child_process')
 const { resolve } = require('node:path')

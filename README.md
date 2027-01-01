@@ -10,13 +10,15 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 [Watch Five Pixels (MP4)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4) · [Subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.srt) · [Example invoice](examples/invoice.html)
 
-## Install preview.8
+## Install
 
-[**npm**](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8) · [Node.js 22+ and TypeScript examples](bindings/node/README.md)
+[**npm**](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.9) · [Node.js 22+ and TypeScript examples](bindings/node/README.md)
 
 ```sh
-npm install foliwarp@0.1.1-preview.8
+npm install foliwarp@0.1.1-preview.9
 ```
+
+npm preview.9 installs only the native build for your platform. It uses the same renderer as preview.8. Keep optional dependencies enabled.
 
 [**NuGet**](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.8) · [.NET 8, .NET 10 and .NET Framework 4.8 examples](bindings/dotnet/README.md)
 
@@ -24,7 +26,7 @@ npm install foliwarp@0.1.1-preview.8
 dotnet add package Foliwarp --version 0.1.1-preview.8
 ```
 
-In Visual Studio, enable **Include prerelease** and search for **Foliwarp**. Both packages include native builds for Windows x64, macOS on Apple silicon and GNU/Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64. [Release notes](docs/preview-8.md)
+In Visual Studio, enable **Include prerelease** and search for **Foliwarp**. Both packages support native builds for Windows x64, macOS on Apple silicon and GNU/Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64. [Release notes](docs/preview-8.md)
 
 ## HTML to PDF against Chrome 159
 
