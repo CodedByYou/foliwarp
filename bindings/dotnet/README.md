@@ -18,17 +18,26 @@ Render trusted, self-contained HTML to PDF or PNG in your application. Foliwarp 
 
 **Page previews** — [Render each printed page as a PNG](#page-images) or stack all pages into one image. The PDF APIs remain available. Large PDFs can start writing during final assembly.
 
-**New in preview.8** — .NET 8 and .NET 10 now support GNU/Linux x64 and ARM64. Arabic ligatures retain source order, including standalone lam-alef. The streaming APIs keep their existing behavior.
+**New in preview.9** — Foliwarp rejects HTML deeper than 64 elements before recursive layout. The count includes implicit `html` and `body` elements. Sibling rows do not increase depth. If rendering raises an HTML nesting error, correct the input and reuse the renderer.
 
 **Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
 
 **Upgrading from preview.6** — Compare page breaks in long tables, nested columns and documents with running headers. Supply the same font files across machines. On Windows x64, renderers can share read-only pages of uncompressed system fonts. Restart the process or recycle its IIS application pool after updating installed fonts.
 
-## Install preview.8
+## Install preview.9
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.8
+dotnet add package Foliwarp --version 0.1.1-preview.9
 ```
+
+Install **one** package per application. The command above supports all four platforms. For a smaller download on a single platform, replace `Foliwarp` in that command with the matching package below. The namespace and API stay the same.
+
+| Deployment target | Single-platform package |
+| --- | --- |
+| Windows x64 | `Foliwarp.win-x64` |
+| Apple silicon | `Foliwarp.osx-arm64` |
+| GNU/Linux x64 | `Foliwarp.linux-x64` |
+| GNU/Linux ARM64 | `Foliwarp.linux-arm64` |
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
 

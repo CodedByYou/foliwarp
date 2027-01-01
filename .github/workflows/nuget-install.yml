@@ -6,11 +6,16 @@ permissions:
 
 jobs:
   windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        id: [Foliwarp, Foliwarp.win-x64]
     runs-on: windows-2022
     timeout-minutes: 12
     env:
       NUGET_PACKAGES: ${{ github.workspace }}\.nuget-test\packages
       NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}\.nuget-test\http
+      FOLIWARP_TEST_NESTING: "1"
       FEED: https://api.nuget.org/v3/index.json
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +26,13 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+      - name: Select the package under test
+        shell: pwsh
+        run: |
+          Get-ChildItem bindings/dotnet/*Smoke/*.csproj | ForEach-Object {
+            $project = Get-Content $_.FullName -Raw
+            $project.Replace('Include="Foliwarp"', 'Include="${{ matrix.id }}"') | Set-Content $_.FullName
+          }
       - name: Restore with Visual Studio MSBuild and run .NET Framework 4.8 x64
         shell: pwsh
         working-directory: bindings/dotnet/FrameworkSmoke
@@ -51,7 +63,9 @@ jobs:
         shell: pwsh
         run: |
           $env:NUGET_PACKAGES += '-stream'
-          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.8
+          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.9
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "bindings/dotnet/StreamSmoke/bin/Release/net48/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($tfm in 'net8.0','net10.0') {
             dotnet "bindings/dotnet/StreamSmoke/bin/Release/$tfm/StreamSmoke.dll" "$env:WINDIR/Fonts/arial.ttf"
@@ -60,7 +74,7 @@ jobs:
       - name: Render PNGs with the installed package
         shell: pwsh
         run: |
-          dotnet build bindings/dotnet/ImageSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.8
+          dotnet build bindings/dotnet/ImageSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.9
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($tfm in 'net48','net8.0','net10.0') {
             & "bindings/dotnet/ImageSmoke/bin/Release/$tfm/ImageSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
@@ -69,7 +83,49 @@ jobs:
       - name: Exercise the Python wrapper with the installed Windows DLL
         shell: pwsh
         run: |
-          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/foliwarp/0.1.1-preview.8/runtimes/win-x64/native/foliwarp_native.dll"
+          $id = '${{ matrix.id }}'.ToLowerInvariant()
+          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/$id/0.1.1-preview.9/runtimes/win-x64/native/foliwarp_native.dll"
           $env:FOLIWARP_FONT = "$env:WINDIR/Fonts/arial.ttf"
           python -m unittest discover -s bindings/python
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      FOLIWARP_TEST_NESTING: "1"
+      FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Install rendering dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fontconfig libfreetype6 fonts-dejavu-core
+      - name: Render with both packages from NuGet.org
+        run: |
+          for id in Foliwarp Foliwarp.linux-${{ matrix.arch }}; do
+            export NUGET_PACKAGES="$RUNNER_TEMP/packages-$id"
+            for app in ImageSmoke StreamSmoke; do
+              dir="bindings/dotnet/$app"
+              sed -i "s/;net48//g; s/Include=\"Foliwarp\"/Include=\"$id\"/" "$dir/$app.csproj"
+              dotnet build "$dir" -c Release --source https://api.nuget.org/v3/index.json -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.9
+              for tfm in net8.0 net10.0; do
+                dotnet "$dir/bin/Release/$tfm/$app.dll" "$FONT"
+              done
+            done
+          done

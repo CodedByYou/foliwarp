@@ -20,13 +20,13 @@ npm install foliwarp@0.1.1-preview.9
 
 npm preview.9 installs only the native build for your platform. Keep optional dependencies enabled.
 
-[**NuGet**](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.8) · [.NET 8, .NET 10 and .NET Framework 4.8 examples](bindings/dotnet/README.md)
+[**NuGet**](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) · [.NET 8, .NET 10 and .NET Framework 4.8 examples](bindings/dotnet/README.md)
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.8
+dotnet add package Foliwarp --version 0.1.1-preview.9
 ```
 
-In Visual Studio, enable **Include prerelease** and search for **Foliwarp**. Both packages support native builds for Windows x64, macOS on Apple silicon and GNU/Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64. [Release notes](docs/preview-8.md)
+In Visual Studio, enable **Include prerelease** and search for **Foliwarp**. Both packages support native builds for Windows x64, macOS on Apple silicon and GNU/Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64. For a smaller NuGet download, install just one of `Foliwarp.win-x64`, `Foliwarp.osx-arm64`, `Foliwarp.linux-x64` or `Foliwarp.linux-arm64` in place of `Foliwarp`.
 
 ## HTML to PDF against Chrome 159
 
@@ -155,7 +155,7 @@ See [Memory ownership and lifecycle](docs/memory-ownership.md) for renderer life
 ## Writing templates
 
 - Use trusted, self-contained UTF-8 HTML up to 15 MiB, including embedded assets. Render any JavaScript-driven content to static HTML first.
-- The source build rejects documents deeper than 64 nested HTML elements, including implicit `html` and `body` elements. This limit applies to the parsed tree. Sibling rows do not add depth. Published preview.8 lacks this safeguard.
+- Preview.9 rejects documents deeper than 64 nested HTML elements, including implicit `html` and `body` elements. This limit applies to the parsed tree. Sibling rows do not add depth. Preview.8 lacks this safeguard.
 - Put CSS in a `<style>` block. Set paper size and margins with `@page` and use `break-inside: avoid` for groups such as a signature and its label.
 - Supply the fonts used by your design. A different font can change line breaks and pagination. For inline images, use double-quoted sources such as `<img src="data:image/png;base64,…">`.
 - Check your own templates before deploying. This is an early release tested on Apple silicon. CSS support and complex page breaks are still evolving.
