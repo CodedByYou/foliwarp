@@ -80,9 +80,22 @@ jobs:
             & "bindings/dotnet/ImageSmoke/bin/Release/$tfm/ImageSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Install Poppler for page and text checks
+        shell: pwsh
+        run: |
+          choco install poppler -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The runner also carries Xpdf, whose CLI cannot read this stdin form.
+          $poppler = Get-ChildItem "$env:ChocolateyInstall/lib/poppler/tools" -Recurse -Filter pdftotext.exe | Select-Object -First 1
+          if (!$poppler) { throw 'Missing Poppler executable' }
+          "POPPLER_BIN=$($poppler.DirectoryName)" >> $env:GITHUB_ENV
+          & $poppler.FullName -v
       - name: Exercise the Python wrapper with the installed Windows DLL
         shell: pwsh
         run: |
+          $env:PATH = "$env:POPPLER_BIN;$env:PATH"
+          python -m pip install --only-binary=:all: PyMuPDF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $id = '${{ matrix.id }}'.ToLowerInvariant()
           $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/$id/0.1.1-preview.9/runtimes/win-x64/native/foliwarp_native.dll"
           $env:FOLIWARP_FONT = "$env:WINDIR/Fonts/arial.ttf"
