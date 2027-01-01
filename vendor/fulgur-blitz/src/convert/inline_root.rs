@@ -1038,27 +1038,9 @@ pub(crate) fn extract_into(
                         }
                     }
                     if !glyphs.is_empty() {
-                        let mut run_text = Arc::clone(&text);
-                        // Detached marks can share a cluster with their base.
-                        // The writer replaces these runs from the original
-                        // source. Unicode Alphabetic also includes vowel marks,
-                        // so reversing their scalars here would corrupt them.
-                        if run.is_rtl() && !glyphs.windows(2).any(|w| w[0].text_range == w[1].text_range) {
-                            // A ligature maps several characters to a single PDF
-                            // glyph. Readers reverse the whole visual RTL span.
-                            let mut visual = None;
-                            for glyph in &glyphs {
-                                let r = glyph.text_range.clone();
-                                let s = &text[r.clone()];
-                                if s.chars().nth(1).is_some() && s.chars().all(|c| c.is_alphabetic()) {
-                                    visual.get_or_insert_with(|| text.to_string())
-                                        .replace_range(r, &s.chars().rev().collect::<String>());
-                                }
-                            }
-                            if let Some(mapped) = visual {
-                                run_text = Arc::from(mapped);
-                            }
-                        }
+                        // A cluster always names the original UTF-8 slice. RTL changes
+                        // visual glyph order, never the scalars inside a ligature.
+                        let run_text = Arc::clone(&text);
                         let mut run_x = glyph_run.offset() + line_dx + shifts.get(run.index()).copied().unwrap_or(0.0);
                         if !rtl_sheet && !run.is_rtl() && !node.flags.has_sideways_text() {
                             // Adjacent style fragments in the same shaped

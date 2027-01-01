@@ -1100,6 +1100,25 @@ pub(crate) fn tabular_figures(bytes: &Arc<FontProgram>, index: u32) -> Option<st
 // when the runs form a partition of one source. Never bridge an omitted
 // cluster, an independent link or a line/page boundary.
 fn reordered_line(items: &[LineItem]) -> Option<&str> {
+    // A one-glyph ligature has no second cluster to establish direction.
+    // PDFium otherwise reverses the scalars in its ToUnicode entry. Use
+    // the same logical span as a longer RTL line, only for a proven RTL
+    // sequence with a single source and no independent link or decoration.
+    if let [LineItem::Text(run)] = items {
+        let [glyph] = run.glyphs.as_slice() else { return None };
+        if glyph.text_range.len() < 2 || run.link.is_some()
+            || !matches!(run.decoration.paint, InlinePaint::None)
+            || !run.decoration.line.is_none() || run.color[3] != 255
+            || run.font_size.to_f32() <= 0. || run.synthetic_italic
+        {
+            return None;
+        }
+        let cluster = run.text.get(glyph.text_range.clone())?;
+        let mut chars = cluster.chars();
+        use unicode_bidi::{bidi_class, BidiClass};
+        return (matches!(bidi_class(chars.next()?), BidiClass::AL | BidiClass::R)
+            && chars.next().is_some()).then_some(cluster);
+    }
     let [LineItem::Text(first), .., LineItem::Text(last)] = items else { return None };
     let start = last.glyphs.last()?.text_range.start;
     if first.glyphs.first()?.text_range.start <= start {

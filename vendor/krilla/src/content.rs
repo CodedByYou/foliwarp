@@ -158,17 +158,14 @@ fn descending_cluster_text<'a>(glyphs: &[impl Glyph], text: &'a str) -> Option<&
     if previous.is_empty() || previous.start <= glyphs.last()?.text_range().start {
         return None;
     }
-    let mut shared = false;
     for glyph in &glyphs[1..] {
         let next = glyph.text_range();
-        if next == previous {
-            shared = true;
-        } else if next.is_empty() || next.end != previous.start {
+        if next != previous && (next.is_empty() || next.end != previous.start) {
             return None;
         }
         previous = next;
     }
-    if shared { text.get(previous.start..end) } else { None }
+    text.get(previous.start..end)
 }
 
 fn known_cids(fonts: &FontContainer, glyphs: &[impl Glyph], text: &str, cids: &mut [u16]) -> bool {
@@ -4807,7 +4804,7 @@ impl ContentBuilder {
                 } else if do_text_span {
                     // Separate into distinct glyph runs that either are encoded using actual text, or are
                     // not.
-                    let source = if cfg!(feature = "chrome-print") && !reversed && sb.logical_runs == 0 {
+                    let source = if cfg!(feature = "chrome-print") && sb.logical_runs == 0 {
                         descending_cluster_text(glyphs, text)
                     } else {
                         None
@@ -4849,7 +4846,7 @@ impl ContentBuilder {
                             context_color,
                             text,
                             font_size,
-                            reversed,
+                            reversed && source.is_none(),
                         )
                     }
                     if source.is_some() { sb.content.end_marked_content(); }

@@ -106,12 +106,23 @@ fn visual_runs_share_logical_text_only_within_one_line() {
         surface.draw_glyphs(
             Point::from_xy(55., 88.),
             &[glyph(6, 2..4), glyph(7, 0..2)],
-            font, "تب", 12., false,
+            font.clone(), "تب", 12., false,
+        );
+        // This run skips the middle character. It must not claim that
+        // character or inherit the previous line's replacement span.
+        surface.draw_glyphs(
+            Point::from_xy(55., 112.),
+            &[glyph(6, 4..6), glyph(7, 0..2)],
+            font, "تنب", 12., false,
         );
     }
     let pdf = pdf.finish().unwrap();
     let ops = String::from_utf8_lossy(&pdf);
-    assert_eq!(ops.matches("/ActualText").count(), 2);
+    // The contiguous third run now gets its own source, including when
+    // the font shapes every cluster as a single glyph.
+    assert_eq!(ops.matches("/ActualText").count(), 3);
+    assert_eq!(ops.matches("/ActualText <FEFF062A0628>").count(), 1);
+    assert!(!ops.contains("/ActualText <FEFF062A06460628>"));
     assert!(ops.contains("/ActualText <FEFF06280646002000310032>"));
     assert!(ops.contains("/ActualText <FEFF06280646002006610662>"));
     assert_eq!(ops.matches("/ReversedChars").count(), 1);
