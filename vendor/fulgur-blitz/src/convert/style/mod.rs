@@ -54,8 +54,10 @@ pub(super) fn extract_block_style(node: &Node, assets: Option<&AssetBundle>) -> 
             assets,
         };
 
-        // Borders (color, radii, styles)
-        border::apply_to(&mut style, &ctx);
+        if node.collapsed_borders.is_none() {
+            border::apply_edges(&mut style, &ctx);
+        }
+        border::apply_radii(&mut style, &ctx);
 
         // Box shadows
         shadow::apply_to(&mut style, &ctx);

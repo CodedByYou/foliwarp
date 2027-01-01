@@ -192,7 +192,7 @@ pub(crate) trait PdfFont {
         text: String,
         location: Option<crate::surface::Location>,
     );
-    fn get_gid(&self, glyph: ColoredGlyph) -> Option<PDFGlyph>;
+    fn get_gid(&self, glyph: ColoredGlyph, text: &str) -> Option<PDFGlyph>;
     fn force_fill(&self) -> bool;
 }
 
@@ -227,7 +227,7 @@ impl PdfFont for Type3Font {
         }
     }
 
-    fn get_gid(&self, glyph: ColoredGlyph) -> Option<PDFGlyph> {
+    fn get_gid(&self, glyph: ColoredGlyph, _text: &str) -> Option<PDFGlyph> {
         self.get_gid(&glyph.to_owned()).map(PDFGlyph::Type3)
     }
 
@@ -268,8 +268,8 @@ impl PdfFont for CIDFont {
         }
     }
 
-    fn get_gid(&self, glyph: ColoredGlyph) -> Option<PDFGlyph> {
-        self.get_cid(glyph.glyph_id).map(PDFGlyph::Cid)
+    fn get_gid(&self, glyph: ColoredGlyph, text: &str) -> Option<PDFGlyph> {
+        self.text_cid(glyph.glyph_id, text).map(PDFGlyph::Cid)
     }
 
     fn force_fill(&self) -> bool {

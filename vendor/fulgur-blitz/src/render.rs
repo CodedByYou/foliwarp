@@ -78,7 +78,7 @@ pub fn render_v2(
     let doc = paint_v2(
         config, geometry, PaintSource::Borrowed(drawables), gcpm, running_store,
         assets, font_data, system_fonts, string_set_by_node, html_title,
-        serialize_settings, anchor_map, implicit_href_by_page, None,
+        serialize_settings, anchor_map, implicit_href_by_page, None, None,
     )?;
     doc.finish().map_err(|e| Error::PdfGeneration(format!("{e:?}")))
 }
@@ -113,6 +113,7 @@ pub(crate) fn paint_v2(
     anchor_map: Option<&AnchorMap>,
     implicit_href_by_page: &BTreeMap<usize, String>,
     mut stream: Option<&mut crate::row_stream::Rows<'_>>,
+    mut output: Option<&mut dyn std::io::Write>,
 ) -> Result<krilla::Document> {
     let drawables = source.get();
     let record = serialize_settings.record;
@@ -239,7 +240,6 @@ pub(crate) fn paint_v2(
         system_fonts,
         geometry,
         string_set_by_node,
-        page_count,
         implicit_href_by_page,
     );
 
@@ -430,7 +430,16 @@ pub(crate) fn paint_v2(
                 ).ok_or_else(|| Error::PdfGeneration("Invalid print area".into()))?;
                 push_print_clip(&mut surface, rect)?;
             }
-            let native_paint = chrome_sheet || drawables.images.is_empty()
+            // A custom sheet with an exact device extent and integral CSS
+            // margins needs no paper-size adjustment. Keep text in CSS units
+            // until the print transform, including on continuation sheets.
+            let exact_sheet = !chrome_sheet && cfg!(feature = "chrome-print")
+                && (resolved_margin.left != 0. || resolved_margin.top != 0.)
+                && [width, height].into_iter().all(|pt| pt.fract() == 0.
+                    && (pt * 300. / 72.).fract() == 0.)
+                && [resolved_margin.left, resolved_margin.top, resolved_margin.right, resolved_margin.bottom]
+                    .into_iter().all(|pt| (pt / 0.75).fract() == 0.);
+            let native_paint = chrome_sheet || exact_sheet || drawables.images.is_empty()
                 && (drawables.body_line_overhang || drawables.body_end_child.is_some()
                     || drawables.body_id.is_some_and(|id| drawables.paragraphs.contains_key(&id)
                         && (page_count > 1 || drawables.block_styles.contains_key(&id))));
@@ -809,6 +818,9 @@ pub(crate) fn paint_v2(
             link_annot_ids.entry(ptr).or_default().push(id);
         }
         drop(page);
+        if page_count > 1 && let Some(sink) = output.as_deref_mut() {
+            document.publish_ready(sink).map_err(Error::Io)?;
+        }
         if reclaim_lines && page_idx + 1 < page_count
             && let PaintSource::Final(d) = &mut source
         {
@@ -4727,7 +4739,7 @@ pub(crate) struct MarginBoxRenderer<'a> {
     pub font_data: &'a [Arc<fulgur_core::asset::RegisteredFont>],
     pub system_fonts: bool,
     assets: Option<&'a crate::asset::AssetBundle>,
-    pub margin_css: String,
+    pub margin_css: std::borrow::Cow<'a, str>,
     cascade: blitz_dom::MarginCascade,
     pub string_set_states: Vec<BTreeMap<String, crate::pagination_layout::StringSetPageState>>,
     pub running_states: Vec<BTreeMap<String, crate::pagination_layout::PageRunningState>>,
@@ -4757,11 +4769,13 @@ impl<'a> MarginBoxRenderer<'a> {
         system_fonts: bool,
         pagination_geometry: &crate::pagination_layout::PaginationGeometryTable,
         string_set_by_node: &HashMap<usize, Vec<(String, String)>>,
-        total_pages: usize,
         implicit_href_by_page: &'a BTreeMap<usize, String>,
     ) -> Self {
-        let string_set_states = if gcpm.string_set_mappings.is_empty() {
-            vec![BTreeMap::new(); total_pages]
+        // Without margin rules there is no consumer for either history.
+        // Absent entries have the same meaning as an empty map on every page.
+        let no_boxes = gcpm.margin_boxes.is_empty();
+        let string_set_states = if no_boxes || gcpm.string_set_mappings.is_empty() {
+            Vec::new()
         } else {
             let by_node_btree: BTreeMap<usize, Vec<(String, String)>> = string_set_by_node
                 .iter()
@@ -4769,8 +4783,8 @@ impl<'a> MarginBoxRenderer<'a> {
                 .collect();
             crate::pagination_layout::collect_string_set_states(pagination_geometry, &by_node_btree)
         };
-        let running_states = if gcpm.running_mappings.is_empty() {
-            vec![BTreeMap::new(); total_pages]
+        let running_states = if no_boxes || gcpm.running_mappings.is_empty() {
+            Vec::new()
         } else {
             crate::pagination_layout::collect_running_element_states(
                 pagination_geometry,
@@ -4784,7 +4798,11 @@ impl<'a> MarginBoxRenderer<'a> {
             system_fonts,
             assets: None,
             cascade: Default::default(),
-            margin_css: strip_display_none(&gcpm.cleaned_css),
+            margin_css: if no_boxes {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                strip_display_none(&gcpm.cleaned_css)
+            },
             string_set_states,
             running_states,
             counters: counter::Counters::default(),
@@ -4845,6 +4863,9 @@ impl<'a> MarginBoxRenderer<'a> {
         content_width: f32,
         anchor_map: Option<&AnchorMap>,
     ) -> bool {
+        if self.gcpm.margin_boxes.is_empty() {
+            return false;
+        }
         // Resolve effective boxes: pick the most specific matching rule
         // per position. Pseudo-class selectors (`:first`, `:left`,
         // `:right`) override the default `@page` rule.
@@ -4894,12 +4915,14 @@ impl<'a> MarginBoxRenderer<'a> {
                 })
         };
         let mut resolved_htmls: BTreeMap<MarginBoxPosition, String> = BTreeMap::new();
+        let empty_strings = BTreeMap::new();
+        let strings = self.string_set_states.get(page_idx).unwrap_or(&empty_strings);
         for (&pos, rule) in &effective_boxes {
             let content_html = resolve_content_to_html_with_anchor(
                 &rule.content,
                 self.running_store,
                 &self.running_states,
-                &self.string_set_states[page_idx],
+                strings,
                 page_num,
                 total_pages,
                 page_idx,
@@ -5323,8 +5346,19 @@ fn escape_attr(s: &str) -> String {
 
 /// Strip `display: none` declarations from CSS.
 /// Used to build margin-box CSS where running elements need to be visible.
-fn strip_display_none(css: &str) -> String {
-    css.replace("display: none", "").replace("display:none", "")
+fn strip_display_none(css: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    // Keep the original order. The first deletion can expose a second match.
+    let css = if css.contains("display: none") {
+        Cow::Owned(css.replace("display: none", ""))
+    } else {
+        Cow::Borrowed(css)
+    };
+    if css.contains("display:none") {
+        Cow::Owned(css.replace("display:none", ""))
+    } else {
+        css
+    }
 }
 
 /// Build a hierarchical [`TagTree`] from [`TagCollector`] entries and
@@ -7208,7 +7242,6 @@ mod tests {
             false,
             &geom,
             &HashMap::new(),
-            1,
             &implicit,
         );
     }
@@ -7234,7 +7267,6 @@ mod tests {
             false,
             &geom,
             &HashMap::new(),
-            1,
             &implicit,
         );
     }

@@ -29,6 +29,8 @@ use read_fonts::types::NameId;
 #[cfg(feature = "std")]
 use std::sync::{Mutex, atomic::Ordering};
 
+type RegisteredFamilies = HashMap<FamilyId, (FamilyName, Vec<FontInfo>)>;
+
 type FamilyMap = HashMap<FamilyId, Option<FamilyInfo>>;
 
 /// Options for a [font collection](Collection).
@@ -183,6 +185,30 @@ impl Collection {
         Query::new(self, source_cache)
     }
 
+    /// Construct an unshared catalog in one pass. Each family is finalized
+    /// only after all files have contributed their faces, in source order.
+    /// Report single-face inputs separately for generic-family selection.
+    pub fn from_blobs(
+        system_fonts: bool,
+        sources: impl IntoIterator<Item = Blob<u8>>,
+        mut single: impl FnMut(FamilyId, &FontInfo, &[u8]),
+    ) -> Self {
+        let mut collection = Self::new(CollectionOptions { shared: false, system_fonts });
+        let data = Arc::make_mut(&mut collection.inner.data);
+        let mut families = RegisteredFamilies::new();
+        for blob in sources {
+            if let Some(id) = data.collect_faces(&blob, None, &mut families) {
+                let face = families[&id].1.last().unwrap();
+                single(id, face, blob.as_ref());
+            }
+        }
+        data.families.reserve(families.len());
+        for (id, (name, faces)) in families {
+            data.families.insert(id, Some(FamilyInfo::new(name, faces)));
+        }
+        collection
+    }
+
     /// Registers all fonts that exist in the given data.
     ///
     /// Returns a list of pairs each containing the family identifier and fonts
@@ -228,7 +254,9 @@ impl Default for Collection {
 #[derive(Clone)]
 struct Inner {
     system: Option<System>,
-    data: CommonData,
+    // Registered faces and their indexes are immutable until a document
+    // registers its own fonts, changes fallback rules or discovers a face.
+    data: Arc<CommonData>,
     #[allow(unused)]
     shared: Option<Arc<Shared>>,
     #[allow(unused)]
@@ -243,7 +271,7 @@ impl Inner {
         let shared = options.shared.then(|| Arc::new(Shared::default()));
         Self {
             system,
-            data: CommonData::default(),
+            data: Arc::default(),
             shared,
             shared_version: 0,
             fallback_cache: Default::default(),
@@ -301,7 +329,7 @@ impl Inner {
                 #[cfg(target_os = "macos")]
                 let system = system.for_id(id);
                 let family = system.fonts.lock().unwrap().family(id);
-                self.data.families.insert(id, family.clone());
+                Arc::make_mut(&mut self.data).families.insert(id, family.clone());
                 family
             } else {
                 None
@@ -335,7 +363,7 @@ impl Inner {
         &mut self,
         family: GenericFamily,
         _primary: bool,
-    ) -> impl Iterator<Item = FamilyId> + '_ + Clone {
+    ) -> GenericFamilies<core::iter::Copied<core::slice::Iter<'_, FamilyId>>> {
         self.sync_shared();
         GenericFamilies {
             ours: self.data.generic_families.get(family).iter().copied(),
@@ -368,10 +396,10 @@ impl Inner {
                 .set(generic, families);
             shared.bump_version();
         } else {
-            self.data.generic_families.set(generic, families);
+            Arc::make_mut(&mut self.data).generic_families.set(generic, families);
         }
         #[cfg(not(feature = "std"))]
-        self.data.generic_families.set(generic, families);
+        Arc::make_mut(&mut self.data).generic_families.set(generic, families);
     }
 
     /// Appends the set of family identifiers to the given generic family.
@@ -391,10 +419,10 @@ impl Inner {
                 .append(generic, families);
             shared.bump_version();
         } else {
-            self.data.generic_families.append(generic, families);
+            Arc::make_mut(&mut self.data).generic_families.append(generic, families);
         }
         #[cfg(not(feature = "std"))]
-        self.data.generic_families.append(generic, families);
+        Arc::make_mut(&mut self.data).generic_families.append(generic, families);
     }
 
     /// Returns an iterator over the fallback families for the given
@@ -417,7 +445,7 @@ impl Inner {
                 #[allow(unused_mut)]
                 let mut system = system.fonts.lock().unwrap();
                 if let Some(family) = system.fallback(selector) {
-                    self.data.fallbacks.set(selector, core::iter::once(family));
+                    Arc::make_mut(&mut self.data).fallbacks.set(selector, core::iter::once(family));
                     self.fallback_cache.set(script, lang_key, &[family]);
                 }
             }
@@ -443,10 +471,10 @@ impl Inner {
             shared.bump_version();
             result
         } else {
-            self.data.fallbacks.set(key, families)
+            Arc::make_mut(&mut self.data).fallbacks.set(key, families)
         }
         #[cfg(not(feature = "std"))]
-        self.data.fallbacks.set(key, families)
+        Arc::make_mut(&mut self.data).fallbacks.set(key, families)
     }
 
     /// Appends the set of family identifiers to the given fallback key.
@@ -462,10 +490,10 @@ impl Inner {
             shared.bump_version();
             result
         } else {
-            self.data.fallbacks.append(key, families)
+            Arc::make_mut(&mut self.data).fallbacks.append(key, families)
         }
         #[cfg(not(feature = "std"))]
-        self.data.fallbacks.append(key, families)
+        Arc::make_mut(&mut self.data).fallbacks.append(key, families)
     }
 
     /// Registers all fonts that exist in the given data.
@@ -487,10 +515,10 @@ impl Inner {
             shared.bump_version();
             result
         } else {
-            self.data.register_fonts(data, info_override)
+            Arc::make_mut(&mut self.data).register_fonts(data, info_override)
         }
         #[cfg(not(feature = "std"))]
-        self.data.register_fonts(data, info_override)
+        Arc::make_mut(&mut self.data).register_fonts(data, info_override)
     }
 
     /// Unregisters the font with the given attributes from the given family.
@@ -513,12 +541,12 @@ impl Inner {
             shared.bump_version();
             result.is_some()
         } else {
-            self.data
+            Arc::make_mut(&mut self.data)
                 .unregister_font(family, width, style, weight)
                 .is_some()
         }
         #[cfg(not(feature = "std"))]
-        self.data
+        Arc::make_mut(&mut self.data)
             .unregister_font(family, width, style, weight)
             .is_some()
     }
@@ -531,10 +559,8 @@ impl Inner {
         if let Some(shared) = &self.shared {
             shared.data.lock().unwrap().clear();
             shared.bump_version();
-        } else {
-            self.data.clear();
         }
-        self.data.clear();
+        self.data = Arc::default();
     }
 
     fn sync_shared(&mut self) {
@@ -546,7 +572,7 @@ impl Inner {
                 // modifications to font collections are fairly rare.
                 // If this becomes a problem, do more fine grained tracking
                 // of changes.
-                self.data = shared.data.lock().unwrap().clone();
+                self.data = Arc::new(shared.data.lock().unwrap().clone());
                 self.shared_version = version;
                 self.fallback_cache.reset();
             }
@@ -731,7 +757,31 @@ impl CommonData {
         data: Blob<u8>,
         info_override: Option<FontInfoOverride<'_>>,
     ) -> Vec<(FamilyId, Vec<FontInfo>)> {
-        let mut families: HashMap<FamilyId, (FamilyName, Vec<FontInfo>)> = Default::default();
+        let mut families = RegisteredFamilies::new();
+        self.collect_faces(&data, info_override, &mut families);
+        for (id, (name, fonts)) in &families {
+            if let Some(Some(family)) = self.families.get_mut(id) {
+                let new_fonts = family.fonts().iter().chain(fonts).cloned();
+                *family = FamilyInfo::new(name.clone(), new_fonts);
+            } else {
+                let family = FamilyInfo::new(name.clone(), fonts.iter().cloned());
+                self.families.insert(*id, Some(family));
+            }
+        }
+        families
+            .into_iter()
+            .map(|(id, (_, fonts))| (id, fonts))
+            .collect()
+    }
+
+    fn collect_faces(
+        &mut self,
+        data: &Blob<u8>,
+        info_override: Option<FontInfoOverride<'_>>,
+        families: &mut RegisteredFamilies,
+    ) -> Option<FamilyId> {
+        let mut count = 0usize;
+        let mut last = None;
         let mut family_name = String::default();
         let data_id = SourceId::new();
         super::scan::scan_memory(data.as_ref(), |scanned_font| {
@@ -770,25 +820,15 @@ impl CommonData {
             }
 
             let name = self.family_names.get_or_insert(family_name);
+            count += 1;
+            last = Some(name.id());
             families
                 .entry(name.id())
-                .or_insert_with(|| (name, Default::default()))
+                .or_insert_with(|| (name, Vec::with_capacity(1)))
                 .1
                 .push(font);
         });
-        for (id, (name, fonts)) in &families {
-            if let Some(Some(family)) = self.families.get_mut(id) {
-                let new_fonts = family.fonts().iter().chain(fonts).cloned();
-                *family = FamilyInfo::new(name.clone(), new_fonts);
-            } else {
-                let family = FamilyInfo::new(name.clone(), fonts.iter().cloned());
-                self.families.insert(*id, Some(family));
-            }
-        }
-        families
-            .into_iter()
-            .map(|(id, (_, fonts))| (id, fonts))
-            .collect()
+        last.filter(|_| count == 1)
     }
 
     fn unregister_font(
@@ -830,5 +870,63 @@ impl Shared {
     #[cfg(feature = "std")]
     fn bump_version(&self) {
         self.version.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn batch_preserves_duplicate_face_order_and_skips_invalid_sources() {
+        let data = include_bytes!("../../../../tests/support/pairs.ttf");
+        let first = Blob::new(Arc::new(data.to_vec()));
+        let last = Blob::new(Arc::new(data.to_vec()));
+        let bad = Blob::new(Arc::new(Vec::<u8>::new()));
+        let sources = [first, bad, last];
+        let mut names = Vec::new();
+        let mut fonts = Collection::from_blobs(false, sources.iter().cloned(), |id, _, bytes| {
+            names.push(id);
+            assert_eq!(bytes, data);
+        });
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0], names[1]);
+        let got = fonts.family(names[0]).unwrap();
+        assert_eq!(got.fonts().len(), 2);
+        for (face, input) in got.fonts().iter().zip([&sources[0], &sources[2]]) {
+            let SourceKind::Memory(blob) = face.source().kind() else { panic!() };
+            assert_eq!(blob.id(), input.id());
+        }
+        assert_eq!(got.default_font_index(), 0);
+    }
+
+    #[test]
+    fn document_clone_detaches_only_on_write() {
+        let mut base = Collection::new(CollectionOptions { system_fonts: false, shared: false });
+        let family = FamilyId::new();
+        let mono = GenericFamily::Monospace;
+        base.set_generic_families(mono, core::iter::once(family));
+        let mut doc = base.clone();
+        assert_eq!(doc.generic_families(mono).next(), Some(family));
+        assert!(Arc::ptr_eq(&doc.inner.data, &base.inner.data));
+        let local = FamilyId::new();
+        doc.set_generic_families(mono, core::iter::once(local));
+        assert!(!Arc::ptr_eq(&doc.inner.data, &base.inner.data));
+        assert_eq!(doc.generic_families(mono).next(), Some(local));
+        doc.clear();
+        assert_eq!(doc.generic_families(mono).next(), None);
+        assert_eq!(base.generic_families(mono).next(), Some(family));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn explicitly_shared_collections_still_propagate_updates() {
+        let mut first = Collection::new(CollectionOptions { system_fonts: false, shared: true });
+        let mut second = first.clone();
+        let family = FamilyId::new();
+        first.set_generic_families(GenericFamily::Serif, core::iter::once(family));
+        assert_eq!(second.generic_families(GenericFamily::Serif).next(), Some(family));
+        second.clear();
+        assert_eq!(first.generic_families(GenericFamily::Serif).next(), None);
     }
 }

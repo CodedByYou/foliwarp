@@ -75,6 +75,36 @@ impl AssetBundle {
         Ok(bundle)
     }
 
+    /// Coalesce identical owned font programs across native renderer handles.
+    /// Call after file reads, decoding and budget checks. Slots are only a
+    /// hint: a matching path, file length or font name never proves identity.
+    #[doc(hidden)]
+    pub fn share_file_fonts(&mut self) {
+        use std::sync::{Arc, Mutex, Weak};
+        // Weak slots keep no program alive. Only handle construction touches
+        // them, never layout, shaping or rendering. Races may miss a reuse.
+        static SLOTS: [Mutex<Weak<super::RegisteredFont>>; 16] =
+            [const { Mutex::new(Weak::new()) }; 16];
+        for (font, slot) in self.fonts.iter_mut().zip(&SLOTS) {
+            // Do not fault in a mapped system collection to compare bytes.
+            #[cfg(all(windows, target_arch = "x86_64", feature = "mapped-system-fonts"))]
+            if font.is_mapped() {
+                continue;
+            }
+            if font.len() > 4 * 1024 * 1024 {
+                continue;
+            }
+            let previous = slot.lock().ok().and_then(|weak| weak.upgrade());
+            if let Some(previous) = previous
+                && previous.as_slice() == font.as_slice()
+            {
+                *font = previous;
+            } else if let Ok(mut weak) = slot.lock() {
+                *weak = Arc::downgrade(font);
+            }
+        }
+    }
+
     fn flush_fonts<P: AsRef<Path>>(
         &mut self,
         files: &mut Vec<(P, Vec<u8>)>,

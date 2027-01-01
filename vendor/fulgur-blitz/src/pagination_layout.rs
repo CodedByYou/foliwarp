@@ -2550,7 +2550,7 @@ fn has_forced_break_below(
     column_styles: Option<&crate::column_css::ColumnStyleTable>,
     depth: usize,
 ) -> bool {
-    if depth >= crate::MAX_DOM_DEPTH {
+    if depth >= crate::MAX_DOM_DEPTH || column_styles.is_none_or(|styles| styles.is_empty()) {
         return false;
     }
     let Some(node) = doc.get_node(node_id) else {
@@ -2562,10 +2562,10 @@ fn has_forced_break_below(
         // so it is not evidence that this subtree fragments. Counting it made
         // `header_band_is_repeatable` decline a perfectly repeatable header
         // over a declaration with no effect.
-        if doc
-            .get_node(child_id)
-            .is_some_and(crate::blitz_adapter::is_out_of_flow_node)
-        {
+        // A leaf text node cannot carry CSS break declarations.
+        if doc.get_node(child_id).is_some_and(|child| {
+            child.is_text_node() || crate::blitz_adapter::is_out_of_flow_node(child)
+        }) {
             continue;
         }
         if let Some(props) = column_styles.and_then(|t| t.get(&child_id))

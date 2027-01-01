@@ -16,8 +16,11 @@ use super::{
 
 #[derive(Clone)]
 enum Pending {
+    #[cfg(target_vendor = "apple")]
+    Symbol(char, bool),
     Named(alloc::boxed::Box<str>),
     Generic(GenericFamily),
+    SystemGeneric(GenericFamily, bool),
     Id(FamilyId),
 }
 
@@ -80,6 +83,25 @@ impl<'a> Query<'a> {
     /// Whether the document opted into browser font compatibility.
     pub fn web_fallback(&self) -> bool { self.web_fallback }
 
+    // CSS generics may have registered faces (e.g. a supplied monospace
+    // family). Consult them before instantiating a system catalog. A miss
+    // must resume at the same position in the CSS stack, before the next
+    // named family, including when the generic itself was pending.
+    fn append_generic(&mut self, generic: GenericFamily, primary: bool) {
+        self.collection.sync_shared();
+        let registered = self.collection.data.generic_families.get(generic);
+        if registered.is_empty() {
+            self.state.families.extend(
+                self.collection.query_generics(generic, primary).map(CachedFamily::new),
+            );
+        } else {
+            self.state.families.extend(registered.iter().copied().map(CachedFamily::new));
+            if self.collection.system.is_some() {
+                self.state.pending.push(Pending::SystemGeneric(generic, primary));
+            }
+        }
+    }
+
     /// Sets the ordered sequence of families to match against.
     pub fn set_families<'f, I>(&mut self, families: I)
     where
@@ -97,6 +119,8 @@ impl<'a> Query<'a> {
                     QueryFamily::Named(name) => Pending::Named(name.into()),
                     QueryFamily::Generic(generic) => Pending::Generic(generic),
                     QueryFamily::Id(id) => Pending::Id(id),
+                    #[cfg(target_vendor = "apple")]
+                    QueryFamily::Symbol(ch, text) => Pending::Symbol(ch, text),
                 });
                 continue;
             }
@@ -106,14 +130,16 @@ impl<'a> Query<'a> {
                         self.state.families.push(CachedFamily::new(id));
                     }
                 }
-                QueryFamily::Id(id) => {
-                    self.state.families.push(CachedFamily::new(id));
-                }
-                QueryFamily::Generic(generic) => {
-                    for id in self.collection.query_generics(generic, true) {
+                #[cfg(target_vendor = "apple")]
+                QueryFamily::Symbol(ch, text) => {
+                    if let Some(id) = self.symbol_family(ch, text) {
                         self.state.families.push(CachedFamily::new(id));
                     }
                 }
+                QueryFamily::Id(id) => {
+                    self.state.families.push(CachedFamily::new(id));
+                }
+                QueryFamily::Generic(generic) => self.append_generic(generic, true),
             }
         }
         // Pop in CSS order only after all earlier families miss a cluster.
@@ -121,9 +147,7 @@ impl<'a> Query<'a> {
         // Blink tries the configured standard family before last resort.
         // Do not fall through to other families for a missing glyph here.
         if self.web_fallback && self.state.families.is_empty() {
-            for id in self.collection.generic_families(crate::GenericFamily::Serif) {
-                self.state.families.push(CachedFamily::new(id));
-            }
+            self.append_generic(crate::GenericFamily::Serif, false);
         }
     }
 
@@ -167,10 +191,20 @@ impl<'a> Query<'a> {
                     }
                     // A coverage miss may require script or emoji fallback.
                     // Avoid building a primary-only catalog on the way there.
-                    Pending::Generic(generic) => families.extend(
-                        self.collection.generic_families(generic).map(CachedFamily::new),
-                    ),
+                    Pending::Generic(generic) => self.append_generic(generic, false),
+                    Pending::SystemGeneric(generic, primary) => {
+                        let system = self.collection.query_generics(generic, primary).system;
+                        if let Some(ids) = system {
+                            families.extend(ids.map(CachedFamily::new));
+                        }
+                    }
                     Pending::Id(id) => families.push(CachedFamily::new(id)),
+                    #[cfg(target_vendor = "apple")]
+                    Pending::Symbol(ch, text) => {
+                        if let Some(id) = self.symbol_family(ch, text) {
+                            self.state.families.push(CachedFamily::new(id));
+                        }
+                    }
                 }
                 continue;
             }
@@ -269,6 +303,10 @@ pub enum QueryStatus {
 /// take a variety of family types.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum QueryFamily<'a> {
+    /// Resolve a single symbol through CoreText only after earlier families
+    /// miss. The flag requests explicit text presentation (VS15).
+    #[cfg(target_vendor = "apple")]
+    Symbol(char, bool),
     /// A named font family.
     Named(&'a str),
     /// An identifier for a font family.
@@ -393,4 +431,60 @@ enum Entry<T> {
     Ok(T),
     Vacant,
     Error,
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn symbol_lookup_waits_for_author_fonts_and_precedes_emoji() {
+    let mut fonts = Collection::new(crate::CollectionOptions {
+        system_fonts: false,
+        ..Default::default()
+    });
+    let mut cache = SourceCache::default();
+    let mut query = fonts.query(&mut cache);
+    for text in [false, true] {
+        query.set_families([
+            QueryFamily::Id(FamilyId::new()),
+            QueryFamily::Symbol('↗', text),
+            QueryFamily::Generic(GenericFamily::Emoji),
+        ]);
+        // Pending families are popped in reverse storage order.
+        assert_eq!(query.state.families.len(), 1);
+        assert!(matches!(
+            query.state.pending.as_slice(),
+            [Pending::Generic(GenericFamily::Emoji), Pending::Symbol('↗', flag)] if *flag == text
+        ));
+    }
+}
+
+#[cfg(all(test, feature = "system"))]
+#[test]
+fn registered_generic_precedes_system_and_later_css_families() {
+    let mut fonts = Collection::new(crate::CollectionOptions {
+        system_fonts: true,
+        shared: false,
+    });
+    let first = FamilyId::new();
+    let second = FamilyId::new();
+    let next = FamilyId::new();
+    let mono = GenericFamily::Monospace;
+    fonts.set_generic_families(mono, [first, second].into_iter());
+    let mut cache = SourceCache::default();
+    let mut query = fonts.query(&mut cache);
+    query.set_families([QueryFamily::Generic(mono), QueryFamily::Id(next)]);
+    assert_eq!(query.state.families.len(), 2);
+    assert_eq!(query.state.families[0].id, first);
+    assert_eq!(query.state.families[1].id, second);
+    assert!(matches!(query.state.pending.as_slice(),
+        [Pending::Id(id), Pending::SystemGeneric(GenericFamily::Monospace, true)] if *id == next
+    ));
+    // The registered IDs are deliberately vacant. On a miss, walk the
+    // rest of the CSS stack once and retain it for subsequent clusters.
+    query.matches_with(|_| QueryStatus::Continue);
+    assert!(query.state.pending.is_empty());
+    assert_eq!(query.state.families.last().unwrap().id, next);
+    assert_eq!(query.state.families.iter().filter(|f| f.id == first).count(), 1);
+    let count = query.state.families.len();
+    query.matches_with(|_| QueryStatus::Continue);
+    assert_eq!(query.state.families.len(), count);
 }

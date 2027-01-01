@@ -78,9 +78,11 @@ public sealed class FoliwarpRenderer : IDisposable
         if (IntPtr.Size != 8)
             throw new PlatformNotSupportedException("Foliwarp requires an x64 process on Windows.");
 #else
-        if (!(OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64) &&
-            !(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64))
-            throw new PlatformNotSupportedException("Foliwarp requires macOS arm64 or Windows x64.");
+        var arch = RuntimeInformation.ProcessArchitecture;
+        if (!(OperatingSystem.IsMacOS() && arch == Architecture.Arm64) &&
+            !(OperatingSystem.IsWindows() && arch == Architecture.X64) &&
+            !(OperatingSystem.IsLinux() && arch is Architecture.X64 or Architecture.Arm64))
+            throw new PlatformNotSupportedException("Foliwarp requires macOS arm64, Windows x64 or GNU/Linux x64 or arm64.");
 #endif
         if (fw_abi_version() != 1)
             throw new InvalidOperationException("Unsupported Foliwarp native ABI.");

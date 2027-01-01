@@ -509,14 +509,26 @@ impl Image {
                 return Err(KrillaError::SixteenBitImage(self.clone(), location));
             }
 
-            let mut chunk = Chunk::new();
-
             let repr = self
                 .0
                 .inner
                 .wait()
                 .as_ref()
                 .map_err(|e| KrillaError::Image(self.clone(), location, e.clone()))?;
+
+            // The encoded payloads are already available. Reserve room for
+            // both streams before writing the first dictionary. A shared
+            // gradient mask is emitted only by its owner.
+            let payload = match repr {
+                Repr::Jpeg(jpeg) => jpeg.data.as_ref().len(),
+                Repr::Sampled(sampled) => {
+                    let mask = sampled.alpha_channel.as_ref()
+                        .filter(|_| matches!(soft_mask_id, Some((_, true))))
+                        .map_or(0, Vec::len);
+                    sampled.color_channel.len() + mask
+                }
+            };
+            let mut chunk = Chunk::with_capacity(payload + 1024);
 
             let alpha_mask = match repr {
                 Repr::Sampled(sampled) => sampled.alpha_channel.as_ref().map(|mask_data| {

@@ -19,6 +19,7 @@ const TAIL: usize = 48;
 pub(crate) struct Rows<'a> {
     pub workspace: Option<(HtmlDocument, f32)>,
     input: &'a str,
+    file: Option<file::Window<'a>>,
     cols: usize,
     pub needs_more_rows: bool,
     // A row whose text did not fit the preview's automatic columns.
@@ -91,7 +92,7 @@ impl SolidCell {
         {
             return None;
         }
-        let rule = if edges[0].1 {
+        let rule = if edges[0].1 && edges[0].0.to_f32() > 0. {
             if edges[0].0.to_f32() != 0.75
                 || style.border_styles[0] != crate::draw_primitives::BorderStyleValue::Solid
                 || style.border_colors[0][3] != 255
@@ -461,16 +462,17 @@ fn simple_rules(css: &str, row_paint: &mut bool) -> bool {
     open == 0 && input.trim().is_empty()
 }
 
-/// The validated source of one streamed table. A preview may be proposed
-/// several times. The rows are only read once.
+mod file;
+
+/// A validated row index. Each retry reuses its row boundaries and style IDs.
 pub struct Scan<'a> {
     row_paint: bool,
-    prefix: &'a str,
+    prefix: std::borrow::Cow<'a, str>,
     // The rows, and the same text up to the end of the document. The last
     // cell may end at the table's own end tag.
     body: &'a str,
     source: &'a str,
-    suffix: &'a str,
+    suffix: std::borrow::Cow<'a, str>,
     foot: bool,
     following: bool,
     cols: usize,
@@ -500,6 +502,16 @@ const fn typical(byte: u8) -> u8 {
     }
 }
 
+const BLANK: [char; 4] = [' ', '\n', '\t', '\r'];
+type Style<'s> = (&'s str, Vec<(&'s str, bool)>);
+
+struct Batch<'s> {
+    styles: Vec<Style<'s>>,
+    kinds: Vec<u8>,
+    ends: Vec<u32>,
+    trimmed: bool,
+}
+
 impl<'a> Scan<'a> {
     pub fn new(html: &'a str) -> Option<Self> {
         // The prefix is short, so a page without a table is turned away
@@ -517,6 +529,24 @@ impl<'a> Scan<'a> {
         if source.split('<').filter(|tag| tag.starts_with("tr")).take(192).count() < 192 {
             return None;
         }
+        let row_paint = Self::check_prefix(prefix, source)?;
+        let mut probes = [(0, 0); 32];
+        let batch = Self::batch(source, &mut probes, 0)?;
+        if batch.kinds.len() < 192 || batch.trimmed && prefix.contains("white-space") {
+            return None;
+        }
+        let body = &source[..*batch.ends.last()? as usize];
+        let input = source[body.len()..].trim_start_matches(BLANK);
+        let suffix = input.strip_prefix("</tbody>").unwrap_or(input);
+        let (foot, following) = Self::check_suffix(suffix)?;
+        Some(Self {
+            row_paint, prefix: prefix.into(), body, source, suffix: suffix.into(),
+            foot, following, cols: batch.styles.first()?.1.len(),
+            kinds: batch.kinds, ends: batch.ends, probes,
+        })
+    }
+
+    fn check_prefix(prefix: &str, source: &str) -> Option<bool> {
         // Ignore only flat selectors proven absent from the validated markup.
         let relevant = without_unused_rules(prefix, source);
         let lower = relevant.to_ascii_lowercase();
@@ -632,6 +662,10 @@ impl<'a> Scan<'a> {
                 return None;
             }
         }
+        Some(row_paint)
+    }
+
+    fn batch<'s>(source: &'s str, probes: &mut [(usize, usize); 32], base: usize) -> Option<Batch<'s>> {
         let mut input = source;
         // Intern row styles by exact attributes and occupancy, then include
         // both neighbours for collapsed edge ownership. One byte per body row.
@@ -639,10 +673,8 @@ impl<'a> Scan<'a> {
         let mut shape = Vec::new();
         let mut kinds = Vec::new();
         let mut ends = vec![0u32];
-        let mut probes = [(0usize, 0usize); 32];
         let mut tags = [CellTag::default(); 32];
-        const BLANK: [char; 4] = [' ', '\n', '\t', '\r'];
-        while !["</tbody>", "</table>"].iter().any(|t| input.trim_start_matches(BLANK).starts_with(t)) {
+        while !input.is_empty() && !["</tbody>", "</table>"].iter().any(|t| input.trim_start_matches(BLANK).starts_with(t)) {
             let tr = tag(&mut input, "<tr")?;
             shape.clear();
             while input.starts_with("<td") || input.trim_start_matches(BLANK).starts_with("<td") {
@@ -652,7 +684,7 @@ impl<'a> Scan<'a> {
                 if value.len() * 17 > probe.1 {
                     let width = value.bytes().map(|b| TYPICAL[b as usize] as usize).sum();
                     if width > probe.1 {
-                        *probe = (kinds.len(), width);
+                        *probe = (base + kinds.len(), width);
                     }
                 }
                 shape.push((attr, value.is_empty()));
@@ -674,13 +706,10 @@ impl<'a> Scan<'a> {
             kinds.push(idx as u8);
             ends.push(u32::try_from(source.len() - input.len()).ok()?);
         }
-        // Preserved whitespace would make a trimmed line break visible.
-        if tags.iter().any(|t| t.trimmed) && prefix.contains("white-space") {
-            return None;
-        }
-        let body = &source[..source.len() - input.len()];
-        let input = input.trim_start_matches(BLANK);
-        let suffix = input.strip_prefix("</tbody>").unwrap_or(input);
+        Some(Batch { styles, kinds, ends, trimmed: tags.iter().any(|t| t.trimmed) })
+    }
+
+    fn check_suffix(suffix: &str) -> Option<(bool, bool)> {
         let (foot, after) = suffix.split_once("</table>")?;
         let foot = foot.trim();
         let after = after.trim();
@@ -708,27 +737,21 @@ impl<'a> Scan<'a> {
                 return None;
             }
         }
-        if kinds.len() < 192 {
-            return None;
-        }
-        Some(Self {
-            row_paint,
-            prefix,
-            body,
-            source,
-            suffix,
-            foot: !foot.is_empty(),
-            following: !following.is_empty(),
-            cols: shape.len(),
-            kinds,
-            ends,
-            probes,
-        })
+        Some((!foot.is_empty(), !following.is_empty()))
     }
 
-    pub fn preview(&self, extended: bool, extra: &[usize]) -> Option<(Rows<'a>, String)> {
-        let Self { prefix, body, suffix, cols, ref kinds, ref probes, .. } = *self;
-        let ends = |i: usize| self.ends[i] as usize;
+    pub fn preview<'b>(&'b self, extended: bool, paged_js: bool, extra: &[usize], file: Option<&'b std::fs::File>) -> Option<(Rows<'b>, String)> {
+        let Self { ref prefix, body, ref suffix, cols, ref kinds, ref probes, .. } = *self;
+        let mut file = file.map(|f| file::Window::new(f, &self.ends, prefix.len() + "<tbody>".len()));
+        let mut sample = String::new();
+        let mut append = |first: usize, end: usize| -> Option<()> {
+            let part = match file.as_mut() {
+                Some(f) => f.rows(first, end)?,
+                None => &body[self.ends[first] as usize..self.ends[end] as usize],
+            };
+            sample.push_str(part);
+            Some(())
+        };
         let (foot, following) = (self.foot, self.following);
         let count = kinds.len();
         let mut patterns = Vec::with_capacity(count);
@@ -737,16 +760,24 @@ impl<'a> Scan<'a> {
         // Spend the preview budget on both ends. A wide final cell can
         // change every automatic track even if it is shorter than the IDs
         // above it. Lay it out with the actual solver before painting.
-        let first = if extended { 48 } else { FIRST };
-        // A preview only needs enough rows to establish a continuation.
-        // Keep the longer fallback for dense rows and preserve the full
-        // 64-row phase when following content depends on the table end.
-        let tail = if !extended && !foot && !following {
+        // For a terminal body, the unit of replay is the previous,
+        // current and next row plus stripe parity. Probe both ends with
+        // two full periods. Distinct interior patterns and candidate
+        // maxima are still included below, regardless of their position.
+        // A footer or following content needs the original stitched phase.
+        let compact = !extended && !paged_js && !foot && !following;
+        let first = if compact { 4 } else if extended { 48 } else { FIRST };
+        let tail = if compact {
+            // Each row contributes itself and its cells. Count the header,
+            // round up to a complete stripe, and keep at least two periods.
+            let minimum = blitz_dom::MIN_COMPACT_TABLE_ITEMS.div_ceil(cols + 1);
+            minimum.saturating_sub(first + 1).max(4).next_multiple_of(2)
+        } else if !extended && !foot && !following {
             32
         } else {
             TAIL
         };
-        let mut sample = body[..ends(first)].to_owned();
+        append(0, first)?;
         let mut window = first;
         // Include candidate maxima in their real stripe and edge context.
         // A byte count selects measurements only. Fit always uses Parley.
@@ -758,7 +789,7 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let start = row - (2 - row % 2);
-            sample.push_str(&body[ends(start)..ends(start + 4)]);
+            append(start, start + 4)?;
             included = start + 3;
             window += 4;
         }
@@ -789,16 +820,16 @@ impl<'a> Scan<'a> {
                     } else {
                         TAIL + (count - window - TAIL) % 64
                     };
-                    sample.push_str(&body[ends(count - n)..]);
+                    append(count - n, count)?;
                     window += n;
                     window - 1
                 } else {
                     let start = r - (2 - r % 2);
                     let pos = window + r - start;
                     let stop = (start + 4).min(count);
-                    sample.push_str(&body[ends(start)..ends(stop)]);
+                    append(start, stop)?;
                     if stop - start == 3 {
-                        sample.push_str(&body[ends(1)..ends(2)])
+                        append(1, 2)?;
                     }
                     window += 4;
                     pos
@@ -816,6 +847,7 @@ impl<'a> Scan<'a> {
         Some((
             Rows {
                 input: self.source,
+                file,
                 row_paint: self.row_paint,
                 cols,
                 count,
@@ -832,6 +864,127 @@ impl<'a> Scan<'a> {
 }
 
 impl<'a> Rows<'a> {
+    // Plan in the same stitched coordinate space for the preview and the
+    // final replay. This is independent of drawing and never shapes a cell.
+    #[allow(clippy::too_many_arguments)]
+    fn cut_rows(
+        cuts: &mut Vec<Cut>, max_frames: usize, doc: &HtmlDocument, header: &pages::RepeatingTableHeader,
+        base: &Fragment, count: usize, origin: f32, first: f32, height: f32,
+        capacity: f32, reserve: f32, footer: bool,
+    ) -> Option<(Vec<(u32, f32)>, Vec<Fragment>, f32)> {
+        let band = header.band_height_px;
+        let snap = |y: f32| (origin + y).round() - origin.round();
+        let mut start = Cut {
+            start: 0,
+            raw: first,
+            snap: header.body_origin_px,
+            top: base.y.to_f32(),
+        };
+        let mut bands = Vec::new();
+        let mut frames = Vec::new();
+        let mut raw = first;
+        // Keep the same sequence of f32 additions as the table solver.
+        // A multiply by row number can move a half-pixel at the next cut.
+        for i in 0..count {
+            let next = raw + height;
+            let y = snap(raw);
+            let bottom = snap(next);
+            if start.top + (y - start.snap) + (bottom - y) > capacity - band - reserve {
+                if start.start == i {
+                    return None;
+                }
+                let mut f = base.clone();
+                f.page_index = frames.len() as u32;
+                f.y = start.top.as_px();
+                f.height = (y - start.snap + band + reserve).as_px();
+                bands.push((f.page_index, start.top));
+                frames.push(f);
+                cuts.push(start);
+                if frames.len() == max_frames {
+                    return Some((bands, frames, raw));
+                }
+                start = Cut {
+                    start: i,
+                    raw,
+                    snap: y,
+                    top: 0.,
+                };
+            }
+            raw = next;
+        }
+        let mut f = base.clone();
+        f.page_index = frames.len() as u32;
+        f.y = start.top.as_px();
+        f.height = (snap(raw) - start.snap
+            + band
+            + if footer {
+                reserve
+            } else {
+                header.trailing_edge(doc)
+            })
+        .as_px();
+        bands.push((f.page_index, start.top));
+        frames.push(f);
+        cuts.push(start);
+        Some((bands, frames, raw))
+    }
+
+    // Conversion decides border ownership and paragraph snapping based on
+    // header repetition. When the sample fits on one sheet, expose the real
+    // continuation before conversion. Full cell validation still happens in
+    // prepare(), before any output. Other flows keep the extended preview.
+    pub fn project_header(
+        &self, doc: &HtmlDocument, capacity: f32, geometry: &mut PaginationGeometryTable,
+    ) -> Option<()> {
+        if self.footer || self.following { return None; }
+        let table_id = *geometry.keys().find(|&&id|
+            doc.get_node(id).is_some_and(|n| n.flags.is_table_root()))?;
+        let table = geometry.get(&table_id)?;
+        let [base] = table.fragments.as_slice() else { return None };
+        if base.page_index != 0 { return None; }
+        let header = pages::repeating_table_header(doc, table_id, 1)?;
+        if header.header_cell_ids.len() != self.cols
+            || header.body_cell_ids.len() != self.cols * self.window
+        {
+            return None;
+        }
+        let first = doc.get_node(*header.body_cell_ids.first()?)?.unrounded_layout;
+        if !(first.size.height >= 1. && first.size.height < capacity - header.band_height_px) {
+            return None;
+        }
+        let mut y = doc.print_offset.1;
+        let mut chain = Vec::new();
+        let mut parent = Some(table_id);
+        while let Some(n) = parent.and_then(|id| doc.get_node(id)) {
+            chain.push(n.unrounded_layout.location.y);
+            parent = n.layout_parent.get();
+        }
+        for value in chain.into_iter().rev() {
+            y += (value * 64.).trunc() / 64.;
+        }
+        let top = base.y.to_f32();
+        // Only the first continuation is needed to resolve the header.
+        // Avoid retaining an extra copy of thousands of page records.
+        let (bands, frames, _) = Self::cut_rows(
+            &mut Vec::new(), 2, doc, &header, base, self.count, y, first.location.y,
+            first.size.height, capacity, 0., false,
+        )?;
+        if frames.len() < 2 || frames.len() > crate::MAX_PAGES as usize
+            || frames.len() * self.cols > crate::MAX_SUBTREE_PAGE_FRAGMENTS
+        { return None; }
+        let mut template = PaginationGeometryTable::new();
+        for &id in &header.header_cell_ids {
+            let g = geometry.get(&id)?;
+            if !matches!(g.fragments.as_slice(), [f] if f.page_index == 0) { return None; }
+            template.insert(id, g.clone());
+        }
+        for id in &header.header_cell_ids { geometry.remove(id); }
+        let mut budget = crate::MAX_SUBTREE_PAGE_FRAGMENTS;
+        pages::append_repeated_header_fragments(geometry, &template, &bands, top, &mut budget);
+        geometry.get_mut(&table_id)?.fragments = frames;
+        Some(())
+    }
+
     pub fn prepare(
         &mut self,
         geometry: &mut PaginationGeometryTable,
@@ -999,56 +1152,10 @@ impl<'a> Rows<'a> {
                 s.limits = Some(limits[i % cols]);
             }
         }
-        let snap = |y: f32| (offset.1 + y).round() - offset.1.round();
-        let mut start = Cut {
-            start: 0,
-            raw: self.first,
-            snap: header.body_origin_px,
-            top: base.y.to_f32(),
-        };
-        let mut bands = Vec::new();
-        let mut frames = Vec::new();
-        raw = self.first;
-        // Keep the same sequence of f32 additions as the table solver.
-        // A multiply by row number can move a half-pixel at the next cut.
-        for i in 0..self.count {
-            let next = raw + self.height;
-            let y = snap(raw);
-            let bottom = snap(next);
-            if start.top + (y - start.snap) + (bottom - y) > capacity - self.band - reserve {
-                if start.start == i {
-                    return None;
-                }
-                let mut f = base.clone();
-                f.page_index = frames.len() as u32;
-                f.y = start.top.as_px();
-                f.height = (y - start.snap + self.band + reserve).as_px();
-                bands.push((f.page_index, start.top));
-                frames.push(f);
-                self.pages.push(start);
-                start = Cut {
-                    start: i,
-                    raw,
-                    snap: y,
-                    top: 0.,
-                };
-            }
-            raw = next;
-        }
-        let mut f = base.clone();
-        f.page_index = frames.len() as u32;
-        f.y = start.top.as_px();
-        f.height = (snap(raw) - start.snap
-            + self.band
-            + if self.footer {
-                reserve
-            } else {
-                header.trailing_edge(doc)
-            })
-        .as_px();
-        bands.push((f.page_index, start.top));
-        frames.push(f);
-        self.pages.push(start);
+        let (bands, frames, raw) = Self::cut_rows(
+            &mut self.pages, crate::MAX_PAGES as usize + 1, doc, &header, &base, self.count, offset.1, self.first,
+            self.height, *capacity, reserve, self.footer,
+        )?;
         if frames.len() < table.fragments.len()
             || frames.len() * cols > crate::MAX_SUBTREE_PAGE_FRAGMENTS
         {
@@ -1194,7 +1301,12 @@ impl<'a> Rows<'a> {
     }
     /// Rows with wider text than the preview measured, by nominal advances.
     /// This only proposes preview rows. Replay still checks shaped widths.
-    pub fn wider_rows(&self) -> Vec<usize> {
+    pub fn wider_rows(&mut self) -> Vec<usize> {
+        // prepare() installs limits for every slot only for automatic tracks.
+        // Fixed and fully prescribed widths need no additional text pass.
+        if self.slots.first().is_none_or(|s| s.limits.is_none()) {
+            return Vec::new();
+        }
         use skrifa::MetadataProvider;
         let Some((doc, _)) = self.workspace.as_ref() else { return Vec::new() };
         struct Face<'a> {
@@ -1224,35 +1336,45 @@ impl<'a> Rows<'a> {
         }).collect();
         // Widest line and widest word of each column.
         let mut best = vec![[(0f32, usize::MAX); 2]; self.cols];
-        let mut input = self.input;
-        for row in 0..self.count {
-            let Some((_, rest)) = input.split_once('>') else { return Vec::new() };
-            input = rest;
-            let pattern = self.patterns[row] as usize * self.cols;
-            for col in 0..self.cols {
-                let Some(i) = input.find('>') else { return Vec::new() };
-                let text = &input[i + 1..];
-                let Some(end) = text.find('<') else { return Vec::new() };
-                input = &text[end..];
-                input = input.strip_prefix("</td>").unwrap_or(input);
-                let Some(face) = &faces[pattern + col] else { continue };
-                let raw = text[..end].trim_end_matches([' ', '\n', '\t', '\r']);
-                let decoded = if raw.contains('&') { decoded(raw) } else { Some(raw.into()) };
-                let Some(value) = decoded else { return Vec::new() };
-                let (mut line, mut word, mut widest) = (0f32, 0f32, 0f32);
-                for ch in value.chars() {
-                    let w = if (ch as usize) < 128 { face.ascii[ch as usize] } else {
-                        face.map.map(ch).and_then(|g| face.metrics.advance_width(g)).unwrap_or(0.)
-                    };
-                    line += w;
-                    if ch == ' ' || ch == '-' { widest = widest.max(word); word = 0.; } else { word += w; }
+        let mut first = 0;
+        while first < self.count {
+            let (mut input, end) = if let Some(file) = &mut self.file {
+                let end = file.end(first);
+                let Some(text) = file.rows(first, end) else { return Vec::new() };
+                (text, end)
+            } else {
+                (self.input, self.count)
+            };
+            for row in first..end {
+                let Some((_, rest)) = input.split_once('>') else { return Vec::new() };
+                input = rest;
+                let pattern = self.patterns[row] as usize * self.cols;
+                for col in 0..self.cols {
+                    let Some(i) = input.find('>') else { return Vec::new() };
+                    let text = &input[i + 1..];
+                    let Some(end) = text.find('<') else { return Vec::new() };
+                    input = &text[end..];
+                    input = input.strip_prefix("</td>").unwrap_or(input);
+                    let Some(face) = &faces[pattern + col] else { continue };
+                    let raw = text[..end].trim_end_matches([' ', '\n', '\t', '\r']);
+                    let decoded = if raw.contains('&') { decoded(raw) } else { Some(raw.into()) };
+                    let Some(value) = decoded else { return Vec::new() };
+                    let (mut line, mut word, mut widest) = (0f32, 0f32, 0f32);
+                    for ch in value.chars() {
+                        let w = if (ch as usize) < 128 { face.ascii[ch as usize] } else {
+                            face.map.map(ch).and_then(|g| face.metrics.advance_width(g)).unwrap_or(0.)
+                        };
+                        line += w;
+                        if ch == ' ' || ch == '-' { widest = widest.max(word); word = 0.; } else { word += w; }
+                    }
+                    widest = widest.max(word);
+                    for (slot, (w, limit)) in best[col].iter_mut().zip([(line, face.limits.1), (widest, face.limits.0)]) {
+                        if w > slot.0 && w > limit { *slot = (w, row); }
+                    }
                 }
-                widest = widest.max(word);
-                for (slot, (w, limit)) in best[col].iter_mut().zip([(line, face.limits.1), (widest, face.limits.0)]) {
-                    if w > slot.0 && w > limit { *slot = (w, row); }
-                }
+                optional(&mut input, "</tr>");
             }
-            optional(&mut input, "</tr>");
+            first = end;
         }
         let mut rows: Vec<usize> = best.iter().flatten().map(|b| b.1)
             .filter(|r| *r != usize::MAX).collect();
@@ -1307,39 +1429,61 @@ impl<'a> Rows<'a> {
         let resumed = page > 0 && native;
         let phase = flow.baseline_phase.get(page).copied().unwrap_or(0.);
         let print_y = doc.print_offset.1;
+        let from_file = self.file.is_some();
+        let mut input = match &mut self.file {
+            Some(file) => file.rows(cut.start, end)?,
+            None => self.input,
+        };
+        // Like the initial scan, keep the previous complete opening tag for
+        // each column. Borrow only from this page's immutable input window.
+        let mut openings = ["<td>"; 32];
+        let openings = openings.get_mut(..cols)?;
         for row in cut.start..end {
             // Admission checked the unrounded block position and height
             // for every cell. Snap this shared extent just once per row.
             let local = self.first + (raw - cut.raw);
-            let can_replay = resumed && row + 1 < end;
+            // Unpainted cells can share one snap even without a page clip.
+            // Keep the stitched origin in this case, just like a cache miss.
+            let can_replay = page > 0 && !self.row_paint && row + 1 < end;
+            let (cell_y, parent_y) = if resumed {
+                (local, print_y)
+            } else {
+                (raw, self.origin.1)
+            };
+            let page_y = |y| if resumed { y } else { cut.top + (y - cut.snap) + self.band };
             // The source is immutable. Attribute syntax and column counts
             // were validated when the pattern index was constructed.
-            self.input = self.input.split_once('>')?.1;
+            input = input.split_once('>')?.1;
             let pattern = self.patterns[row] as usize;
             let slots = &mut self.slots[pattern * cols..(pattern + 1) * cols];
             let first_id = slots[0].id;
             let common = if can_replay {
                 let n = doc.get_node_mut(first_id)?;
-                n.unrounded_layout.location.y = local;
+                n.unrounded_layout.location.y = cell_y;
                 let raw = &n.unrounded_layout;
-                taffy::compute::resnap_leaf_y(&mut n.final_layout, raw, print_y);
+                taffy::compute::resnap_leaf_y(&mut n.final_layout, raw, parent_y);
                 let snapped = &n.final_layout;
                 let iy = (snapped.border.top + snapped.padding.top)
                     .as_px()
                     .in_pt()
                     .to_f32();
+                let y = page_y(snapped.location.y);
+                let y_pt = top + y.as_px().in_pt().to_f32();
+                let dy = local - y;
                 Some((
                     (raw.padding.top, raw.border.top),
-                    snapped.location.y,
-                    snapped.size.height,
-                    iy,
+                    y_pt,
+                    snapped.size.height.as_px().in_pt().to_f32(),
+                    y_pt + iy,
+                    dy + (print_y - print_y.round()),
+                    crate::convert::inline_root::cell_row_baseline(n, dy, phase, y),
                 ))
             } else {
                 None
             };
-            for s in slots {
+            for (s, opening) in slots.iter_mut().zip(openings.iter_mut()) {
                 let mut bytes = [0u8; 64];
-                let (value, pattern, numeric) = replay_cell(&mut self.input, &mut bytes)?;
+                let (value, pattern, numeric) = replay_cell(&mut input, opening, &mut bytes)?;
                 let value = value.as_ref();
                 // A figure in an adjusted pair is part of the pattern.
                 let held = if numeric { s.figures.held(value) } else { Some(0) };
@@ -1387,31 +1531,16 @@ impl<'a> Rows<'a> {
                         cacheable = repeated && available;
                     }
                 }
-                if let (Some((insets, y, height, iy)), Some(plan), Some(ink)) =
+                if let (Some((insets, y_pt, height, text_top, paint_dy, row_baseline)), Some(plan), Some(ink)) =
                     (common, &s.solid, hit.as_deref())
                     && plan.top == insets
                 {
                     let x = left + s.x.as_px().in_pt().to_f32();
-                    let y_pt = top + y.as_px().in_pt().to_f32();
-                    let dy = local - y;
-                    plan.paint(
-                        canvas,
-                        x,
-                        y_pt,
-                        height.as_px().in_pt().to_f32(),
-                        dy + (print_y - print_y.round()),
-                    );
-                    let baseline = crate::convert::inline_root::cell_baseline(
-                        doc.get_node(first_id)?,
-                        s.baseline,
-                        s.middle,
-                        dy,
-                        phase,
-                        y,
-                    );
+                    plan.paint(canvas, x, y_pt, height, paint_dy);
+                    let baseline = row_baseline.offset(s.baseline, s.middle);
                     let pt = krilla::geom::Point::from_xy(
                         x + plan.inset + ink.dx,
-                        y_pt + iy + baseline.to_f32(),
+                        text_top + baseline.to_f32(),
                     );
                     canvas
                         .surface
@@ -1439,11 +1568,6 @@ impl<'a> Rows<'a> {
                         .as_mut()? = text;
                 }
                 let node = doc.get_node_mut(id)?;
-                let (cell_y, parent_y) = if !resumed {
-                    (raw, self.origin.1)
-                } else {
-                    (local, print_y)
-                };
                 node.unrounded_layout.location.y = cell_y;
                 // A hit replays the already shaped line and paints the cell
                 // directly. No child layout or horizontal metric is consumed
@@ -1459,11 +1583,7 @@ impl<'a> Rows<'a> {
                     taffy::round_layout_at(&mut **doc, id.into(), self.origin.0, parent_y);
                     doc.get_node(id)?.final_layout
                 };
-                let y = if !resumed {
-                    cut.top + (l.location.y - cut.snap) + self.band
-                } else {
-                    l.location.y
-                };
+                let y = page_y(l.location.y);
                 let dy = local - y;
                 let f = Fragment {
                     page_index: page as u32,
@@ -1609,11 +1729,11 @@ impl<'a> Rows<'a> {
                             value,
                         )
                     {
-                        if resumed && row + 1 < end && s.solid.is_none() {
+                        if can_replay && s.solid.is_none() {
                             s.solid = SolidCell::new(
                                 out.block_styles.get(&id)?,
                                 &doc.get_node(id)?.unrounded_layout,
-                            );
+                            ).filter(|p| resumed || (p.fill.is_none() && p.rule.is_none()));
                         }
                         text.hold_digits(held.unwrap_or(0));
                         let [r, g, b, _] = run.color;
@@ -1635,9 +1755,14 @@ impl<'a> Rows<'a> {
                     style.trim_fragment_end = trim;
                 }
             }
-            optional(&mut self.input, "</tr>");
+            optional(&mut input, "</tr>");
             self.painted += 1;
             raw += self.height;
+        }
+        if !from_file {
+            self.input = &self.input[self.input.len() - input.len()..];
+        } else if !input.is_empty() {
+            return None;
         }
         self.paint_templates = Some(out);
         self.cell_geometry = ctx.pagination_geometry;
@@ -1711,11 +1836,16 @@ fn checked_line(
 #[inline]
 fn replay_cell<'a, 'b>(
     input: &mut &'a str,
+    opening: &mut &'a str,
     key: &'b mut [u8; 64],
 ) -> Option<(std::borrow::Cow<'a, str>, &'b mut [u8], bool)> {
-    let text = input
-        .strip_prefix("<td>")
-        .or_else(|| input.split_once('>').map(|(_, v)| v))?;
+    let text = if let Some(rest) = input.strip_prefix(*opening) {
+        rest
+    } else {
+        let (tag, rest) = input.split_at(input.find('>')? + 1);
+        *opening = tag;
+        rest
+    };
     let mut numeric = false;
     for (i, (slot, byte)) in key.iter_mut().zip(text.bytes()).enumerate() {
         if byte == b'<' {
@@ -1812,7 +1942,7 @@ impl Figures {
             return false;
         };
         for ((i, ch), g) in run.text.char_indices().zip(&run.glyphs) {
-            if alphabet.glyph(ch) != Some(g.id)
+            if !alphabet.matches_template(ch, g.id)
                 || g.text_range != (i..i + ch.len_utf8())
                 || g.y_offset != 0.
             {

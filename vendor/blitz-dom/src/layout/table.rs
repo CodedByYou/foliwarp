@@ -97,7 +97,7 @@ impl TableContext {
     pub(crate) fn finish_layout(&mut self) {
         // Keep small tables in place. For larger ones validate *every*
         // resolved track before replacing the grid input by a row pattern.
-        if self.items.len() < 32 { return; }
+        if self.items.len() < crate::MIN_COMPACT_TABLE_ITEMS { return; }
         let columns = self.layout_tracks().take_while(|(_, rect)| rect[1] == 0).count();
         let mut ids = Vec::with_capacity(self.items.len());
         let mut x = 0;

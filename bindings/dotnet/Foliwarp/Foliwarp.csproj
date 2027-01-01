@@ -5,20 +5,22 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks Condition="'$(TargetFramework)' != 'net48'">true</AllowUnsafeBlocks>
-    <Version>0.1.1-preview.7</Version>
+    <Version>0.1.1-preview.8</Version>
     <Authors>CodedByYou</Authors>
-    <Description>In-process HTML to PDF and PNG rendering with Foliwarp. Preview for Windows x64 and Apple silicon.</Description>
-    <PackageReleaseNotes>Render a PNG per printed page or a single stacked image on .NET Framework 4.8, .NET 8 and .NET 10. Improved pagination, streaming and Windows font memory use. Check page breaks in long tables and multi-column layouts when upgrading.</PackageReleaseNotes>
+    <Description>In-process HTML to PDF and PNG rendering with Foliwarp. Preview for Windows x64, Apple silicon and glibc Linux x64 and ARM64.</Description>
+    <PackageReleaseNotes>Improved Arabic cluster mapping and mixed-direction text extraction, shared font resources and long-table rendering. Existing .NET streaming APIs retain their delivery behavior. Plain pdftotext can reverse Arabic. Use pdftotext -bbox-layout for word records.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/CodedByYou/foliwarp</RepositoryUrl>
     <PackageProjectUrl>https://github.com/CodedByYou/foliwarp</PackageProjectUrl>
-    <PackageTags>html;pdf;rust;osx-arm64;win-x64;net48;net8.0;net10.0</PackageTags>
+    <PackageTags>html;pdf;rust;osx-arm64;win-x64;linux-x64;linux-arm64;net48;net8.0;net10.0</PackageTags>
     <DebugType>none</DebugType>
     <NativeDir Condition="'$(NativeDir)' == ''">$(MSBuildThisFileDirectory)../../../target/release</NativeDir>
     <WindowsNativeDir Condition="'$(WindowsNativeDir)' == ''">$(NativeDir)</WindowsNativeDir>
     <WindowsLib>$(WindowsNativeDir)/foliwarp_native.dll</WindowsLib>
+    <LinuxX64Lib>$(LinuxX64Dir)/libfoliwarp_native.so</LinuxX64Lib>
+    <LinuxArm64Lib>$(LinuxArm64Dir)/libfoliwarp_native.so</LinuxArm64Lib>
     <NativeLib>$(NativeDir)/libfoliwarp_native.dylib</NativeLib>
   </PropertyGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
@@ -28,13 +30,17 @@
     <None Include="$(WindowsLib)" Condition="Exists('$(WindowsLib)')" Pack="true" PackagePath="runtimes/win-x64/native/" />
     <None Include="Foliwarp.targets" Condition="Exists('$(WindowsLib)')" Pack="true" PackagePath="buildTransitive/net48/" />
     <None Include="$(NativeLib)" Condition="Exists('$(NativeLib)')" Pack="true" PackagePath="runtimes/osx-arm64/native/" />
+    <None Include="$(LinuxX64Lib)" Condition="'$(LinuxX64Dir)' != '' And Exists('$(LinuxX64Lib)')" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="$(LinuxArm64Lib)" Condition="'$(LinuxArm64Dir)' != '' And Exists('$(LinuxArm64Lib)')" Pack="true" PackagePath="runtimes/linux-arm64/native/" />
     <None Include="../README.md" Pack="true" PackagePath="README.md" />
     <None Include="../../../LICENSE;../../../THIRD_PARTY.md" Pack="true" PackagePath="/" />
     <None Include="../../../vendor/**/LICENSE*;../../../vendor/**/NOTICE.md" Pack="true" PackagePath="vendor/" />
-    <None Include="../../../licenses/MPL-2.0.txt;../../../licenses/Napkin-Canvas.txt" Pack="true" PackagePath="licenses/" />
+    <None Include="../../../licenses/MPL-2.0.txt;../../../licenses/Napkin-Canvas.txt;../../../licenses/Skia.txt;../../../licenses/Bloodshot.txt" Pack="true" PackagePath="licenses/" />
     <None Include="$(Notices)" Condition="'$(Notices)' != ''" Pack="true" PackagePath="notices/" />
   </ItemGroup>
   <Target Name="CheckNative" BeforeTargets="GenerateNuspec">
-    <Error Condition="!Exists('$(NativeLib)') And !Exists('$(WindowsLib)')" Text="Build the native renderer before packing." />
+    <Error Condition="'$(LinuxX64Dir)' != '' And !Exists('$(LinuxX64Lib)')" Text="Missing Linux x64 renderer." />
+    <Error Condition="'$(LinuxArm64Dir)' != '' And !Exists('$(LinuxArm64Lib)')" Text="Missing Linux ARM64 renderer." />
+    <Error Condition="!Exists('$(NativeLib)') And !Exists('$(WindowsLib)') And '$(LinuxX64Dir)' == '' And '$(LinuxArm64Dir)' == ''" Text="Build the native renderer before packing." />
   </Target>
 </Project>

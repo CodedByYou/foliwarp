@@ -1,0 +1,96 @@
+name: Windows Node x64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      FONT: ${{ github.workspace }}\IBMPlexSans-Regular.ttf
+      FOLIWARP_TEST_FAMILY: IBM Plex Sans
+      FOLIWARP_REPEATED_HEADER: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the checked-out renderer and prepare Node headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Verified($url, $file, $hash) {
+            curl.exe -fsSL --retry 3 $url -o $file
+            if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $hash) { throw "Invalid $file" }
+          }
+          Get-Verified 'https://raw.githubusercontent.com/IBM/plex/v6.4.0/IBM-Plex-Sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf' $env:FONT '975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5'
+          # Do not label a prior NuGet DLL with the current npm version.
+          cargo build --release --locked -p foliwarp-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory native
+          Copy-Item target/release/foliwarp_native.dll native
+          python bindings/notices.py native/Notices.txt x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $gyp = Join-Path (Split-Path (Get-Command node).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
+          node $gyp install --devdir="$PWD/sdk"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "NODE_SDK=$PWD\sdk\$(node -p process.versions.node)" >> $env:GITHUB_ENV
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          "VS=$vs" >> $env:GITHUB_ENV
+      - name: Compile and pack
+        shell: cmd
+        run: |
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          node bindings/node/pack.cjs native dist
+      - name: Install Poppler for page and text checks
+        shell: pwsh
+        run: |
+          choco install poppler -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The runner also carries Xpdf, whose CLI cannot read this stdin form.
+          $poppler = Get-ChildItem "$env:ChocolateyInstall/lib/poppler/tools" -Recurse -Filter pdftotext.exe | Select-Object -First 1
+          if (!$poppler) { throw 'Missing Poppler executable' }
+          "POPPLER_BIN=$($poppler.DirectoryName)" >> $env:GITHUB_ENV
+          & $poppler.FullName -v
+      - name: Check Arabic copy and search on all pages
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:POPPLER_BIN;$env:PATH"
+          $env:FOLIWARP_LIBRARY = "$PWD/native/foliwarp_native.dll"
+          $env:FOLIWARP_FONT = $env:FONT
+          python bindings/python/check_arabic.py
+      - name: Verify offline install and TypeScript on Node 22
+        shell: bash
+        run: |
+          cp bindings/node/test/{*.cjs,types.mts} dist/
+          cd dist
+          npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
+          npm install --ignore-scripts --no-audit --no-fund --prefix tools typescript@5.9.3 @types/node@22
+          node tools/node_modules/typescript/bin/tsc --noEmit --strict --module nodenext --typeRoots tools/node_modules/@types --types node types.mts
+          FOLIWARP_TEST_PDF_DIR=probes node --expose-gc verify.cjs "$FONT"
+          node ../bindings/native/examples/node_buffer.test.cjs prebuild/foliwarp.node "$FONT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check Node 24 and benchmark the installed prebuild
+        shell: bash
+        working-directory: dist
+        run: |
+          FOLIWARP_TEST_PDF_DIR=second node --expose-gc verify.cjs "$FONT"
+          diff -qr probes second
+          node interleave.cjs "$FONT" | tee interleave.jsonl
+          PAIRS=6 node bench.cjs "$FONT" | tee summary.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-win32-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/*.tgz
+            dist/measurements.json
+            dist/*.jsonl
+            dist/probes/*.pdf

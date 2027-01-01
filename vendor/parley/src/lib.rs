@@ -106,7 +106,7 @@ mod bidi;
 mod builder;
 mod context;
 mod digits;
-pub use digits::TabularAlphabet;
+pub use digits::{Digits, TabularAlphabet};
 mod font;
 mod inline_box;
 mod lru_cache;

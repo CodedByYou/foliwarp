@@ -877,6 +877,15 @@ impl SerializeContext {
         self.global_objects.named_destinations.insert(nd, dest_ref);
     }
 
+    pub(crate) fn publish_ready(&mut self, sink: &mut dyn std::io::Write) -> std::io::Result<()> {
+        self.chunk_container.publish(
+            &self.serialize_settings,
+            self.compressor.as_mut(),
+            &mut self.global_objects.pending_pages,
+            sink,
+        )
+    }
+
     pub(crate) fn register_page(&mut self, page: InternalPage) {
         #[cfg(feature = "raster-images")]
         self.flush_gradient_sheets();
@@ -898,10 +907,12 @@ impl SerializeContext {
         };
         // A rendezvous hands off the next job only after the previous job
         // has finished. Leave unresolved annotations in their original slots.
-        if let (Some(lane), Some(Some(previous))) =
-            (self.compressor.as_mut(), self.chunk_container.pages.last_mut())
-        {
-            previous.pack(lane);
+        if self.chunk_container.progressive.is_none() {
+            if let (Some(lane), Some(Some(previous))) =
+                (self.compressor.as_mut(), self.chunk_container.pages.last_mut())
+            {
+                previous.pack(lane);
+            }
         }
         self.chunk_container.pages.push(ready);
     }

@@ -81,6 +81,98 @@ class BindingTests(unittest.TestCase):
                                          library=os.environ["FOLIWARP_LIBRARY"])
         self.addCleanup(self.renderer.close)
 
+    @unittest.skipUnless(os.environ.get("FOLIWARP_ARABIC_FONT") and shutil.which("pdftotext"),
+                         "requires Noto Sans Arabic and Poppler")
+    def test_mixed_rtl_source_and_selection_stay_on_their_page(self):
+        import json
+        from pathlib import Path
+        import sys
+        from xml.etree import ElementTree
+
+        lines = [
+            "الحمد لله رب العالمين", "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
+            "تقارير مالية", "مرحبا بكم", "بسم الله الرحمن الرحيم",
+            "سلام عليكم", "الفاتورة 123 ABC", "اللَّهِ", "المبلغ",
+            "نماذج", "المجموع ١٢٣٤",
+            # A standalone ligature has no adjacent glyph to infer RTL from.
+            "لا", "لأ", "لآ", "لإ", "السلام", "سلام", "بلا", "لا لا",
+        ]
+        # A later sheet exercises translated CSS coordinates alongside a run
+        # for which converting the point origin to CSS would change its value.
+        html = ('<!doctype html><html lang=ar dir=rtl><style>'
+                'p{font:24px "Noto Sans Arabic"} p+p{break-before:page}</style>'
+                + "".join(f"<p>{text}</p>" for text in lines) + "</html>")
+        with foliwarp.Renderer(os.environ["FOLIWARP_FONT"], os.environ["FOLIWARP_ARABIC_FONT"],
+                               library=os.environ["FOLIWARP_LIBRARY"]) as renderer:
+            pdf = renderer.render(html)
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            pass
+        else:
+            with pdfium.PdfDocument(pdf) as doc:
+                self.assertEqual(len(doc), len(lines))
+                for index, line in enumerate(lines):
+                    page = doc[index]
+                    text = page.get_textpage()
+                    try:
+                        self.assertEqual(text.get_text_range().strip(), line)
+                    finally:
+                        text.close()
+                        page.close()
+        if sys.platform == "darwin" and shutil.which("swift"):
+            reader = Path(__file__).with_name("check_pdfkit.swift")
+            extracted = subprocess.check_output(["swift", str(reader)], input=pdf)
+            self.assertEqual(json.loads(extracted), lines)
+        xml = subprocess.check_output(["pdftotext", "-bbox-layout", "-", "-"], input=pdf)
+        pages = ElementTree.fromstring(xml).findall(".//{*}page")
+        self.assertEqual(len(pages), len(lines))
+        for page, source in zip(pages, lines):
+            words = page.findall(".//{*}word")
+            self.assertEqual([w.text for w in words], [source])
+            for w in words:
+                for axis, dimension in (("x", "width"), ("y", "height")):
+                    lo, hi = (float(w.get(axis + end)) for end in ("Min", "Max"))
+                    self.assertTrue(0 <= lo < hi <= float(page.get(dimension)), w.attrib)
+
+        if os.environ.get("FOLIWARP_REQUIRE_PLAIN_TEXT") == "1":
+            # Check the consumer's default UTF-8 output separately. A correct
+            # bbox result alone cannot detect a second visual-order pass.
+            raw = subprocess.check_output(["pdftotext", "-", "-"], input=pdf)
+            pages = raw.decode("utf-8").split("\f")
+            if pages and not pages[-1].strip():
+                pages.pop()
+            self.assertEqual(len(pages), len(lines))
+            controls = dict.fromkeys(range(0x202A, 0x202F))
+            for index, (actual, source) in enumerate(zip(pages, lines), 1):
+                with self.subTest(plain_page=index):
+                    self.assertEqual(actual.strip().translate(controls), source)
+
+    def test_font_file_replacement_only_affects_new_handles(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        support = Path(__file__).resolve().parents[2] / "tests" / "support"
+        original = (support / "binary-pairs.ttf").read_bytes()
+        alternate = (support / "templates.ttf").read_bytes()
+        self.assertEqual(len(original), len(alternate))
+        html = "<!doctype html><style>body{font:16px PairTest}</style>1110 X21"
+        library = os.environ["FOLIWARP_LIBRARY"]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "same.ttf"
+            path.write_bytes(original)
+            with foliwarp.Renderer(path, library=library) as first:
+                before = first.render(html)
+                with foliwarp.Renderer(path, library=library) as second:
+                    self.assertEqual(before, second.render(html))
+                path.write_bytes(alternate)
+                with foliwarp.Renderer(path, library=library) as third:
+                    self.assertNotEqual(before, third.render(html))
+                    path.unlink()
+                    with self.assertRaises(foliwarp.RenderError):
+                        foliwarp.Renderer(path, library=library)
+                    self.assertEqual(before, first.render(html))
+
     @unittest.skipUnless(shutil.which("pdftotext"), "requires Poppler")
     def test_inline_body_fragmentation_keeps_words_and_first_inset(self):
         tokens = [f"X{i:04d}" for i in range(600)]
@@ -419,15 +511,19 @@ class BindingTests(unittest.TestCase):
 
         # Page totals were measured independently with Chrome 159.0.8154.113.
         # Numbered lines catch a missing line replaced by a repeated one.
-        def check(name, html, chrome_pages, unique):
+        def check(name, html, chrome_pages, unique, disclosures=None):
             pdf = self.renderer.render(style + html)
             xml = subprocess.check_output(["pdftotext", "-bbox", "-", "-"], input=pdf)
             pages = ET.fromstring(xml).findall(".//{*}page")
-            tokens, counts = [], []
+            tokens, counts, markers = [], [], []
             for index, page in enumerate(pages, 1):
                 active = []
                 words = sorted(page.iterfind(".//{*}word"), key=lambda w: float(w.get("yMin")))
-                counts.append(len(words))
+                # Poppler can expose the disclosure triangle as a standalone
+                # word with some fonts. Check it separately from body text.
+                count = sum(w.text == "▾" for w in words) if disclosures is not None else 0
+                markers.append(count)
+                counts.append(len(words) - count)
                 for word in words:
                     x, y, right, bottom = [float(word.get(k)) for k in ("xMin", "yMin", "xMax", "yMax")]
                     active = [a for a in active if a[3] > y]
@@ -435,7 +531,12 @@ class BindingTests(unittest.TestCase):
                         self.assertFalse(min(right, a[2]) > max(x, a[0]) and min(a[3], bottom) > y,
                                          (name, index, word.text, a[4], x, y))
                     active.append((x, y, right, bottom, word.text))
-                    tokens.append(word.text)
+                    if disclosures is None or word.text != "▾":
+                        tokens.append(word.text)
+            if disclosures is not None:
+                self.assertIn(markers, ([0] * len(chrome_pages), disclosures), name)
+                self.assertEqual([t for t in tokens if t.startswith("Key") and t != "Key"],
+                                 ["Key0", "Key1", "Key2", "Key3"], name)
             self.assertEqual(len(tokens), sum(chrome_pages), name)
             self.assertEqual(counts, chrome_pages, name)
             self.assertCountEqual([t for t in tokens if t.startswith("W")],
@@ -498,7 +599,7 @@ class BindingTests(unittest.TestCase):
                        "</details></td><td>Value</td></tr>"
                        for i, (start, n) in enumerate([(0, 3), (3, 20), (23, 6), (29, 4)]))
         check("summary", f"<div style='overflow:auto'><table>{head}<tbody>{body}</tbody></table></div>",
-              [15, 14, 14, 6], 33)
+              [15, 14, 14, 6], 33, disclosures=[2, 0, 2, 0])
 
     def test_gradient_image_planes(self):
         import re

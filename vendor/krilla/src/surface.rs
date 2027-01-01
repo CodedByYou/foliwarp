@@ -500,6 +500,16 @@ impl<'a> Surface<'a> {
         self.bd.get_mut().print_scale = Some((paint, format!("{exact:.15}")));
     }
 
+    /// Preserve the source order of a line split by bidirectional shaping.
+    pub fn start_logical_line(&mut self, text: &str, runs: usize) {
+        self.bd.get_mut().start_logical_line(text, runs);
+    }
+
+    /// Finish the replacement even if a font could not be drawn.
+    pub fn end_logical_line(&mut self) {
+        self.bd.get_mut().end_logical_line();
+    }
+
     /// The next shaped span is contiguous with the previous one but uses a different face.
     pub fn continue_print_span(&mut self) {
         self.bd.get_mut().continue_pen = true;

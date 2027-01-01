@@ -1,0 +1,6 @@
+{"engine":"chrome","version":"Chrome/159.0.8154.113","node":"v24.19.0","trial":"probe","name":"invoice","cold":446.99649999999997,"bytes":58488}
+{"engine":"foliwarp","version":"0.1.1-preview.8","node":"v24.19.0","trial":"probe","name":"invoice","cold":1313.125334,"bytes":31699}
+{"engine":"chrome","version":"Chrome/159.0.8154.113","node":"v24.19.0","trial":"probe","name":"table101","cold":701.453084,"bytes":173893}
+{"engine":"foliwarp","version":"0.1.1-preview.8","node":"v24.19.0","trial":"probe","name":"table101","cold":7.347208,"bytes":157352}
+{"engine":"chrome","version":"Chrome/159.0.8154.113","node":"v24.19.0","trial":"probe","name":"orders","cold":1077.468416,"bytes":379698}
+{"engine":"foliwarp","version":"0.1.1-preview.8","node":"v24.19.0","trial":"probe","name":"orders","cold":9.056917,"bytes":344411}

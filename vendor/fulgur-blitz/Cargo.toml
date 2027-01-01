@@ -39,13 +39,14 @@ blitz-dom = "0.2"
 blitz-traits = "0.2"
 taffy = "0.9"
 parley = "0.6"
-skrifa = "0.47"
+skrifa = "=0.37.0"
 stylo = "0.8.0"
 thiserror = "2"
 minijinja = { version = "=2.24.0", features = ["unstable_machinery"] }
 serde_json = "1"
 log = "0.4"
 lopdf = "0.45"
+unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 unicode-segmentation = "1.13"
 unicode-properties = "0.1"
 # Force-enable `image`'s `png` feature so PNG decoding (used by blitz-dom for
@@ -61,7 +62,7 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3.27.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-# The upstream x64 MSVC binary distribution starts at the JPEG + PDF
-# feature set. Use its matching Rust bindings for Windows builds.
-[target.'cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))'.dependencies]
+# The upstream x64 MSVC and GNU/Linux binary distribution starts at the JPEG + PDF
+# feature set. Use its matching Rust bindings on these targets.
+[target.'cfg(any(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 skia-safe = { version = "=0.159.0", default-features = false, features = ["binary-cache", "jpeg", "pdf"] }

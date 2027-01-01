@@ -180,3 +180,75 @@ fn midpoint_gradient_hint_is_linear_in_print() {
     assert!(draw("red,50%,blue") == draw("red,blue"));
     assert!(draw("red,25%,blue") != draw("red,blue"));
 }
+
+// Inspect the PDF operands before rasterization. These probes use a single
+// page and no image streams, so only the page stream contains a transform.
+fn page_operators(pdf: &[u8]) -> String {
+    use std::io::Read;
+    let marker = b"stream\n";
+    for (offset, _) in pdf.windows(marker.len()).enumerate().filter(|(_, w)| *w == marker) {
+        let mut ops = Vec::new();
+        let input = &pdf[offset + marker.len()..];
+        if flate2::read::ZlibDecoder::new(input).read_to_end(&mut ops).is_ok()
+            && ops.windows(4).any(|op| op == b" cm\n")
+        {
+            return String::from_utf8_lossy(&ops).into_owned();
+        }
+    }
+    panic!("missing page content stream")
+}
+
+#[test]
+fn lower_right_border_start_preserves_fractional_print_clip() {
+    let pdf = page("<!doctype html><style>@page{size:A4;margin:20mm}body{margin:0}\
+        div{height:40px;border-bottom:3px solid teal}</style><div></div>");
+    let ops = page_operators(&pdf);
+    // The printed CSS border rounds outward to 643px. The page area
+    // retains its fractional width in the 300 DPI device coordinate space.
+    let clip = ops.find("237.5 237.5 2007.959 3035.498 re\nW*").unwrap();
+    let edge = ops.find("0 40 643 3 re").unwrap();
+    assert!(clip < edge);
+}
+
+#[test]
+fn integral_custom_paper_keeps_kerned_cell_positions_in_css_units() {
+    let mut assets = AssetBundle::new();
+    assets.add_font_bytes(include_bytes!("support/pairs.ttf").to_vec()).unwrap();
+    let html = "<!doctype html><style>@page{size:640px 800px;margin:20px}\
+        body{margin:0;font:12px/18px PairTest}table{border-collapse:collapse}\
+        td{padding:1px 4px}</style><table><tr><td>110</td></tr></table>";
+    let ops = page_operators(&render(html, assets).unwrap());
+    assert!(ops.contains("3.125 0 0 3.125 62.5 62.5 cm"));
+    assert!(ops.contains("12 Tf"));
+    // PairTest kerns 11 by -140 units. Re-anchor the second digit instead
+    // of relying on a reader's interpretation of fractional CID widths.
+    assert!(ops.contains("5.519989 0 Td"));
+}
+
+#[test]
+fn underline_skips_the_descender_in_css_units() {
+    // In this 1000 UPEM face the stem spans [0, 200] and advances are 600.
+    // Only p descends through the underline. Allow 0.1 em padding per side.
+    let draw = |size: f32, text: &str| {
+        let mut assets = AssetBundle::new();
+        assets.add_font_bytes(include_bytes!("support/underline.ttf").to_vec()).unwrap();
+        let html = format!(
+            "<!doctype html><style>@page{{size:300px 200px;margin:0}}\
+             body{{margin:0;font:{size}px/32px InkProbe;text-decoration:underline}}</style>{text}"
+        );
+        page_operators(&render(&html, assets).unwrap())
+    };
+    for size in [12.5, 20.0] {
+        let plain = draw(size, "AAA");
+        let cut = draw(size, "ApA");
+        assert_eq!(cut.matches("W*").count(), plain.matches("W*").count() + 1);
+        let xs: Vec<f32> = cut.lines().filter_map(|line| {
+            let (coords, op) = line.rsplit_once(' ')?;
+            matches!(op, "l" | "m").then(|| coords.split_once(' ')?.0.parse().ok())?
+        }).collect();
+        for x in [0.5, 0.9] {
+            let edge = x * size * 0.75;
+            assert!(xs.iter().any(|v| (v - edge).abs() < 0.00001), "{cut}");
+        }
+    }
+}

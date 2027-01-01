@@ -547,16 +547,40 @@ pub(crate) fn cell_baseline(
     node: &Node,
     baseline: f32,
     middle: f32,
-    mut dy: f32,
+    dy: f32,
     phase: f32,
     y: f32,
 ) -> crate::units::Pt {
+    cell_row_baseline(node, dy, phase, y).offset(baseline, middle)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CellRowBaseline {
+    dy: f32,
+    phase: f32,
+    snap: f32,
+}
+
+impl CellRowBaseline {
+    pub(crate) fn offset(self, baseline: f32, middle: f32) -> crate::units::Pt {
+        let shift = (self.dy + middle + self.phase + 0.5).floor();
+        (baseline + shift + self.snap).as_px().in_pt()
+    }
+}
+
+// Shared by cells whose row extent and top insets were validated together.
+// Preserve the addition order through the per-cell vertical alignment.
+pub(crate) fn cell_row_baseline(
+    node: &Node,
+    mut dy: f32,
+    phase: f32,
+    y: f32,
+) -> CellRowBaseline {
     let raw = &node.unrounded_layout;
     let snap = &node.final_layout;
     dy +=
         (raw.padding.top * 64.).trunc() / 64. + raw.border.top - snap.padding.top - snap.border.top;
-    let shift = (dy + middle + phase + 0.5).floor();
-    (baseline + shift + (y.round() - y)).as_px().in_pt()
+    CellRowBaseline { dy, phase, snap: y.round() - y }
 }
 
 /// A streamed row has already been painted before the slot is reused.
@@ -1014,23 +1038,9 @@ pub(crate) fn extract_into(
                         }
                     }
                     if !glyphs.is_empty() {
-                        let mut run_text = Arc::clone(&text);
-                        if run.is_rtl() {
-                            // A ligature maps several characters to a single PDF
-                            // glyph. Readers reverse the whole visual RTL span.
-                            let mut visual = None;
-                            for glyph in &glyphs {
-                                let r = glyph.text_range.clone();
-                                let s = &text[r.clone()];
-                                if s.chars().nth(1).is_some() && s.chars().all(|c| c.is_alphabetic()) {
-                                    visual.get_or_insert_with(|| text.to_string())
-                                        .replace_range(r, &s.chars().rev().collect::<String>());
-                                }
-                            }
-                            if let Some(mapped) = visual {
-                                run_text = Arc::from(mapped);
-                            }
-                        }
+                        // A cluster always names the original UTF-8 slice. RTL changes
+                        // visual glyph order, never the scalars inside a ligature.
+                        let run_text = Arc::clone(&text);
                         let mut run_x = glyph_run.offset() + line_dx + shifts.get(run.index()).copied().unwrap_or(0.0);
                         if !rtl_sheet && !run.is_rtl() && !node.flags.has_sideways_text() {
                             // Adjacent style fragments in the same shaped

@@ -1,0 +1,28 @@
+{
+  "name": "foliwarp",
+  "version": "0.1.1-preview.8",
+  "description": "In-process HTML and print CSS to PDF and PNG for Node.js",
+  "author": "CodedByYou",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CodedByYou/foliwarp.git",
+    "directory": "bindings/node"
+  },
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "LICENSE",
+    "README.md",
+    "prebuilds",
+    "THIRD_PARTY.md",
+    "licenses",
+    "vendor"
+  ],
+  "engines": {
+    "node": ">=22"
+  }
+}

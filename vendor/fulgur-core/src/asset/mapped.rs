@@ -43,6 +43,10 @@ impl From<Vec<u8>> for RegisteredFont {
 }
 
 impl RegisteredFont {
+    pub(super) fn is_mapped(&self) -> bool {
+        matches!(self.0, Storage::Installed(_))
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
             Storage::Owned(bytes) => bytes,

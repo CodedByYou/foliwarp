@@ -1,0 +1,151 @@
+name: Build and validate GNU/Linux packages
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+            property: LinuxX64Dir
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            property: LinuxArm64Dir
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PAIRS: '8'
+      FOLIWARP_TEST_PDF_DIR: ${{ github.workspace }}/dist/probes
+      FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libfontconfig1-dev libfreetype-dev fontconfig fonts-dejavu-core fonts-liberation2 poppler-utils
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -vV
+          lscpu
+      - name: Build release engine and CLI
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/foliwarp"
+          cargo build --locked --release --workspace
+          mkdir -p native
+          cp target/release/{foliwarp,libfoliwarp_native.so} native/
+          python3 bindings/notices.py native/Notices.txt "$(rustc -vV | awk '/^host:/ {print $2}')"
+          ldd native/libfoliwarp_native.so
+          readelf -V native/libfoliwarp_native.so | grep -oE 'GLIBC(X{2})?_[0-9.]+' | sort -Vu
+          sha256sum native/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-${{ matrix.arch }}
+          path: native/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check the CLI and paginated text on both Linux font families
+        env:
+          FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
+        run: |
+          native/foliwarp render examples/invoice.html -o invoice.pdf "$FONT"
+          pdfinfo invoice.pdf
+          for family in 'DejaVu Sans' 'Liberation Sans'; do
+            export FOLIWARP_FONT
+            FOLIWARP_FONT="$(fc-match -f '%{file}' "$family")"
+            python3 -m unittest discover -s bindings/python -p test_foliwarp.py -v
+          done
+      - name: Run font-dependent binding tests with pinned public fonts
+        env:
+          FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
+          FOLIWARP_FONT: ${{ runner.temp }}/IBMPlexSans-Regular.ttf
+          FOLIWARP_PLEX_DIR: ${{ runner.temp }}
+          FOLIWARP_MONO_FONT: ${{ runner.temp }}/IBMPlexMono-Regular.ttf
+          FOLIWARP_MONO_FAMILY: IBM Plex Mono
+        run: |
+          for face in Sans Mono; do
+            file="IBMPlex${face}-Regular.ttf"
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/IBM/plex/v6.4.0/IBM-Plex-$face/fonts/complete/ttf/$file" -o "$RUNNER_TEMP/$file"
+          done
+          echo "975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5  $FOLIWARP_FONT" | sha256sum -c -
+          echo "fe11304a5fe956d5744e9b6a246cc83d90425245e75a62230044966ca96a7f50  $FOLIWARP_MONO_FONT" | sha256sum -c -
+          python3 -m unittest discover -s bindings/python -p test_foliwarp.py -v
+      - name: Check Arabic copy and search on all pages
+        env:
+          FOLIWARP_FONT: ${{ runner.temp }}/IBMPlexSans-Regular.ttf
+          FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
+        run: python3 bindings/python/check_arabic.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build, install offline and type check the packed addon
+        run: |
+          bash bindings/node/test/run.sh native dist "$FONT"
+          node bindings/native/examples/node_buffer.test.cjs dist/prebuild/foliwarp.node "$FONT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test the same binary on Node 24 and benchmark repeating headers
+        env:
+          FOLIWARP_REPEATED_HEADER: '1'
+          FOLIWARP_TEST_PDF_DIR: ${{ github.workspace }}/dist/repeated/probes
+        run: |
+          cp bindings/node/test/interleave.cjs dist/
+          cd dist
+          mkdir -p repeated
+          mv measurements.json general.json
+          node --expose-gc verify.cjs "$FONT"
+          node interleave.cjs "$FONT" | tee repeated/paired.jsonl
+          node bench.cjs "$FONT" | tee repeated/benchmark.jsonl
+          mv measurements.json repeated/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-linux-${{ matrix.arch }}
+          path: |
+            dist/*.tgz
+            dist/probes/*.pdf
+            dist/repeated/
+            dist/general.json
+            dist/benchmark.jsonl
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify concurrent Go callers
+        env:
+          CGO_ENABLED: '1'
+          CGO_LDFLAGS: -L${{ github.workspace }}/native -Wl,-rpath,${{ github.workspace }}/native
+        run: go test -race ./bindings/go
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Restore and run a local Linux package
+        run: |
+          v=0.1.1-preview.8-linux.1
+          dotnet pack bindings/dotnet/Foliwarp -c Release -o packages -p:PackageVersion=$v "-p:${{ matrix.property }}=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
+          for app in ImageSmoke StreamSmoke; do
+            dotnet build bindings/dotnet/$app -c Release -p:FoliwarpTestVersion=$v --source "$PWD/packages" --source https://api.nuget.org/v3/index.json
+            for tfm in net8.0 net10.0; do
+              dotnet "bindings/dotnet/$app/bin/Release/$tfm/$app.dll" "$FONT"
+            done
+          done
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: node-linux-*
+      - name: Check all synthetic PDFs across architectures
+        run: |
+          for name in invoice table51 table101; do
+            for path in probes repeated/probes; do
+              cmp "node-linux-x64/$path/$name.pdf" "node-linux-arm64/$path/$name.pdf"
+            done
+          done

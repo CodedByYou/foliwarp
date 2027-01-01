@@ -59,7 +59,7 @@ impl crate::document::BaseDocument {
         let guard = &self.guard;
         let guards = StylesheetGuards {
             author: &guard.read(),
-            ua_or_user: &guard.read(),
+            ua_or_user: &self.ua_guard.read(),
         };
 
         let root = TDocument::as_node(&&self.nodes[0])

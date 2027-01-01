@@ -16,22 +16,28 @@ Render trusted, self-contained HTML to PDF or PNG in your application. Foliwarp 
 | Get every page as a PNG | `RenderPageImages` | All three targets |
 | Get the whole document as one PNG | `RenderImage` | All three targets |
 
-**New in preview.7** — [Render each printed page as a PNG](#page-images) or stack all pages into one image. The PDF APIs remain available. Large PDFs can start writing during final assembly.
+**Page previews** — [Render each printed page as a PNG](#page-images) or stack all pages into one image. The PDF APIs remain available. Large PDFs can start writing during final assembly.
+
+**New in preview.8** — .NET 8 and .NET 10 now support GNU/Linux x64 and ARM64. Arabic ligatures retain source order, including standalone lam-alef. The streaming APIs keep their existing behavior.
+
+**Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
 
 **Upgrading from preview.6** — Compare page breaks in long tables, nested columns and documents with running headers. Supply the same font files across machines. On Windows x64, renderers can share read-only pages of uncompressed system fonts. Restart the process or recycle its IIS application pool after updating installed fonts.
 
-## Install preview.7 from NuGet.org
+## Install preview.8
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.7
+dotnet add package Foliwarp --version 0.1.1-preview.8
 ```
 
 In Visual Studio, choose **Manage NuGet Packages → Browse**, select **nuget.org**, and search for **Foliwarp**. To see preview versions, check **Include prerelease**. Use PackageReference.
 
 | Target | Supported runtime |
 | --- | --- |
-| .NET 8 and .NET 10 | Windows x64 or macOS on Apple silicon |
+| .NET 8 and .NET 10 | Windows x64, macOS on Apple silicon, or GNU/Linux x64 and ARM64 |
 | .NET Framework 4.8 | Windows x64 |
+
+On GNU/Linux, use glibc 2.35 or newer, libstdc++ with GLIBCXX_3.4.29, Fontconfig and FreeType. Alpine Linux with musl is unsupported.
 
 On Windows, install the Microsoft Visual C++ x64 runtime and run the application as x64. For .NET Framework, turn off **Prefer 32-bit**, keep `foliwarp_native.dll` in the application output and use a 64-bit IIS application pool.
 
@@ -162,7 +168,7 @@ The default of 96 DPI gives one pixel for each CSS pixel. For the paged-media co
 
 The invoice endpoint above writes directly to the response. Use `Results.File(renderer.Render(html), "application/pdf")` when you need the complete PDF as a managed byte array.
 
-Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native call runs synchronously through layout and paint. In preview.7, delivery starts during PDF assembly for larger documents. The wrapper uses one asynchronous write at a time, up to 64 KiB per write. A slow reader can cause the unsent remainder to queue in pooled memory. Allow for that memory when choosing a concurrency limit.
+Use `RenderPagedJsToAsync` for the paged-media compatibility path. The native call runs synchronously through layout and paint. Delivery starts during PDF assembly for larger documents. The wrapper uses one asynchronous write at a time, up to 64 KiB per write. A slow reader can cause the unsent remainder to queue in pooled memory. Allow for that memory when choosing a concurrency limit.
 
 The caller owns flushing and closing. Cancellation is checked before rendering and between writes. It cannot interrupt layout or paint. An interrupted response may contain a partial PDF.
 

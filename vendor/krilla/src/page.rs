@@ -17,7 +17,7 @@ use crate::interchange::tagging::{Identifier, PageTagIdentifier};
 use crate::replay::Sheet;
 use crate::resource::ResourceDictionary;
 use crate::serialize::{PageInfo, SerializeContext};
-use crate::stream::{FilterStreamBuilder, Stream};
+use crate::stream::{FilterStreamBuilder, PageScratch, Stream};
 use crate::surface::Surface;
 use crate::tagging::AnnotationIdentifier;
 use crate::util::Deferred;
@@ -26,14 +26,13 @@ use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}, mpsc};
 // Rendezvous, not a queue. Only one detached page may be in flight, even
 // when the producer outruns compression. References and resources remain
 // on the rendering thread and the writer consumes chunks in page order.
-type Job = Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnOnce(&mut PageScratch) + Send>;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Compressor {
     sender: Option<mpsc::SyncSender<Job>>,
     // Return one finished scratch allocation to the producer, never a
     // serialized page or document data shared with another renderer.
-    recycle: mpsc::SyncSender<Vec<u8>>,
-    spare: mpsc::Receiver<Vec<u8>>,
+    spare: Option<Vec<u8>>,
     worker: Option<std::thread::JoinHandle<()>>,
     // Recycle one bounded stream builder within this document only.
     returned: Option<Chunk>,
@@ -48,16 +47,27 @@ impl Compressor {
             (n < limit).then_some(n + 1)
         }).ok()?;
         let (sender, receiver) = mpsc::sync_channel::<Job>(0);
-        let (recycle, spare) = mpsc::sync_channel(1);
-        let mut lane = Self { sender: Some(sender), worker: None, returned: None, recycle, spare };
+        let mut lane = Self { sender: Some(sender), worker: None, returned: None, spare: None };
         lane.worker = Some(std::thread::Builder::new().name("pdf-page".into()).spawn(move || {
+            let mut scratch = PageScratch::default();
             while let Ok(job) = receiver.recv() {
-                job();
+                job(&mut scratch);
             }
         }).ok()?);
         Some(lane)
     }
 }
+impl Compressor {
+    pub(crate) fn recycle_stream(&mut self, stream: PageStream) {
+        if let PageStream::Pending(slot) = stream {
+            if let Some((chunk, storage)) = Arc::into_inner(slot).and_then(OnceLock::into_inner).flatten() {
+                self.returned = (chunk.len() <= 128 * 1024).then_some(chunk);
+                self.spare = storage;
+            }
+        }
+    }
+}
+
 impl Drop for Compressor {
     fn drop(&mut self) {
         self.sender.take();
@@ -68,23 +78,26 @@ impl Drop for Compressor {
     }
 }
 
+// Return the paint allocation alongside the compressed stream. The next
+// rendezvous already synchronizes the worker and the producer.
+type PageResult = (Chunk, Option<Vec<u8>>);
 pub(crate) enum PageStream {
     Inline(Deferred<Chunk>),
-    Pending(Arc<OnceLock<Option<Chunk>>>),
+    Pending(Arc<OnceLock<Option<PageResult>>>),
 }
 impl PageStream {
-    fn new(lane: Option<&Compressor>, build: impl FnOnce() -> Chunk + Send + Sync + 'static) -> Self {
+    fn new(lane: Option<&Compressor>, build: impl FnOnce(&mut PageScratch) -> PageResult + Send + Sync + 'static) -> Self {
         let Some(sender) = lane.and_then(|c| c.sender.as_ref()) else {
-            return Self::Inline(Deferred::new(build));
+            return Self::Inline(Deferred::new(move || build(&mut PageScratch::default()).0));
         };
         let result = Arc::new(OnceLock::new());
         let output = result.clone();
-        let job = Box::new(move || {
+        let job: Job = Box::new(move |scratch| {
             // Always wake the caller, including on compression failure.
-            let _ = output.set(std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok());
+            let _ = output.set(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(scratch))).ok());
         });
         if let Err(e) = sender.send(job) {
-            (e.0)();
+            (e.0)(&mut PageScratch::default());
         }
         Self::Pending(result)
     }
@@ -92,7 +105,7 @@ impl PageStream {
     pub(crate) fn wait(&self) -> &Chunk {
         match self {
             Self::Inline(chunk) => chunk.wait(),
-            Self::Pending(chunk) => chunk.wait().as_ref().expect("page compression failed"),
+            Self::Pending(chunk) => &chunk.wait().as_ref().expect("page compression failed").0,
         }
     }
 }
@@ -315,9 +328,22 @@ impl<'a> Page<'a> {
         let mut root_builder = ContentBuilder::new_page(
             self.root_transform(),
             self.page_settings.media_box.is_none(),
-            self.sc.compressor.as_ref().and_then(|c| c.spare.try_recv().ok()),
+            self.sc.compressor.as_mut().and_then(|c| c.spare.take()),
         );
 
+        // Only the root page surface can transfer text to the page job.
+        // Recording and validators keep immediate emission. Row forms are
+        // enabled only for untagged print jobs. The writer also rejects any
+        // active marked content, even when the PDF API allows tagging.
+        // Admission to the bounded worker pool must not change which
+        // writer the document uses. At saturation, PageStream::Inline
+        // runs exactly the same emission and compression job locally.
+        if self.sc.recorded.is_none()
+            && self.sc.row_forms.is_some()
+            && matches!(self.sc.serialize_settings().validator(), crate::configure::Validator::None)
+        {
+            root_builder.page_text = Some(Box::default());
+        }
         root_builder.sheet_width = self.page_settings.surface_size().width();
         let finish_fn = Box::new(|stream, num_mcids| {
             self.page_stream = stream;
@@ -396,7 +422,7 @@ pub(crate) struct InternalPage {
     pub stream_ref: Ref,
     following_streams: Vec<Ref>,
     pub stream_resources: ResourceDictionary,
-    pub stream_chunk: PageStream,
+    pub stream_chunk: Option<PageStream>,
     pub page_settings: PageSettings,
     pub page_index: usize,
     pub struct_parent: Option<i32>,
@@ -453,23 +479,38 @@ impl InternalPage {
         // inside DEFLATE's 32 KiB window. Wait for a continuation body
         // larger than that window before spending bytes on text forms.
         // Exclude the first sheet, which may have a large introduction.
-        if stitched && page_index != 0 && body_end - body_start > 32 * 1024 {
+        let mut cells = stream.page_text.take().filter(|t| !t.is_empty());
+        let body_len = body_end - body_start;
+        // A large continuation changes future form admission. Resolve a
+        // borderline body now rather than guessing its compressed length.
+        let resolved = if stitched && page_index != 0 && body_len <= 32 * 1024
+            && cells.as_ref().is_some_and(|t| body_len + t.max_extra() > 32 * 1024)
+        {
+            cells.take().map(|t| t.emit(&stream.content[body_start..body_end], body_start))
+        } else {
+            None
+        };
+        if stitched && page_index != 0 && resolved.as_ref().map_or(body_len, Vec::len) > 32 * 1024 {
             if let Some(rows) = sc.row_forms.as_mut() {
                 rows.large_row_stream = true;
             }
         }
-        let recycle = sc.compressor.as_ref().map(|c| c.recycle.clone());
+        // Deferred annotations may retain a stream until finalization.
+        // They must never retain its uncompressed scratch allocation.
+        let recycle = sc.compressor.is_some() && annotations.is_empty();
         // New row forms travel with the first page that references them.
         // Assignment of names and references stays on the layout thread.
         let forms = sc.row_forms.as_mut()
             .map(|cache| std::mem::take(&mut cache.pending))
             .unwrap_or_default();
         let returned = sc.compressor.as_mut().and_then(|c| c.returned.take());
-        let stream_chunk = PageStream::new(sc.compressor.as_ref(), move || {
+        let stream_chunk = PageStream::new(sc.compressor.as_ref(), move |scratch| {
             let mut storage = stream.content;
             let body = &storage[body_start..body_end];
+            let expanded = resolved.or_else(|| cells.map(|t| t.emit(body, body_start)));
+            let body = expanded.as_deref().unwrap_or(body);
             let page_stream = if repeated && serialize_settings.compress_content_streams && body.len() >= 16384 {
-                FilterStreamBuilder::new_for_repeated_page(body, stitched)
+                FilterStreamBuilder::new_for_repeated_page(body, stitched, scratch)
             } else {
                 FilterStreamBuilder::new_from_content_stream(body, &serialize_settings)
             }.finish(&serialize_settings);
@@ -509,21 +550,20 @@ impl InternalPage {
             for form in forms {
                 form.write(&mut chunk);
             }
-            if let Some(tx) = recycle {
-                // Never stall the worker or retain an outsized image-heavy page.
-                if storage.capacity() <= 512 * 1024 {
-                    storage.clear();
-                    let _ = tx.try_send(storage);
-                }
-            }
-            chunk
+            let spare = if recycle && chunk.len() <= 128 * 1024 && storage.capacity() <= 512 * 1024 {
+                storage.clear();
+                Some(storage)
+            } else {
+                None
+            };
+            (chunk, spare)
         });
 
         Self {
             stream_resources,
             stream_ref: first,
             following_streams,
-            stream_chunk,
+            stream_chunk: Some(stream_chunk),
             struct_parent,
             bbox: stream.bbox,
             annotations,
@@ -651,7 +691,7 @@ impl InternalPage {
 
         page.finish();
 
-        PageChunks { dictionary: chunk, stream: Some(self.stream_chunk) }
+        PageChunks { dictionary: chunk, stream: self.stream_chunk }
     }
 }
 
@@ -670,19 +710,18 @@ impl PageChunks {
         };
         // Never block here. A pending or failed job still goes through
         // PageStream::wait so errors follow the ordinary finalization path.
-        let Some(Some(encoded)) = output.get() else {
+        let Some(Some((encoded, _))) = output.get() else {
             return;
         };
         // A large image stream should never be copied just for recycling.
         if encoded.len() > 128 * 1024 {
             return;
         }
-        let mut packed = Chunk::with_capacity(self.dictionary.len() + encoded.len());
-        packed.extend(&self.dictionary);
-        packed.extend(encoded);
-        self.dictionary = packed;
-        if let Some(PageStream::Pending(slot)) = self.stream.take() {
-            lane.returned = Arc::into_inner(slot).and_then(OnceLock::into_inner).flatten();
+        // The dictionary already owns the first object and its offset.
+        // Append the completed stream directly before recycling its storage.
+        self.dictionary.extend(encoded);
+        if let Some(stream) = self.stream.take() {
+            lane.recycle_stream(stream);
         }
     }
 }

@@ -45,7 +45,7 @@ fn push_outline_paths(
     }
 }
 
-pub(crate) fn flatten(text: &mut Text, fontdb: &fontdb::Database) -> Option<(Group, NonZeroRect)> {
+pub(crate) fn flatten(text: &mut Text, fontdb: &fontdb::Database, shapers: &mut layout::Shapers) -> Option<(Group, NonZeroRect)> {
     let mut new_children = vec![];
 
     let rendering_mode = resolve_rendering_mode(text);
@@ -74,7 +74,7 @@ pub(crate) fn flatten(text: &mut Text, fontdb: &fontdb::Database) -> Option<(Gro
         for run in span.positioned_glyphs.chunk_by(|a, b| a.font == b.font) {
             // Without color, SVG or bitmap tables a glyph can only be an
             // outline. Then read the face once for the whole run.
-            if fontdb.outlines(run, &mut span_builder) {
+            if fontdb.outlines(run, &mut span_builder, shapers) {
                 continue;
             }
 
@@ -198,6 +198,7 @@ pub(crate) trait DatabaseExt {
         &self,
         run: &[layout::PositionedGlyph],
         builder: &mut tiny_skia_path::PathBuilder,
+        shapers: &mut layout::Shapers,
     ) -> bool;
     fn outline(&self, id: ID, glyph_id: GlyphId) -> Option<tiny_skia_path::Path>;
     fn raster(&self, id: ID, glyph_id: GlyphId) -> Option<BitmapImage>;
@@ -220,14 +221,12 @@ impl DatabaseExt for Database {
         &self,
         run: &[layout::PositionedGlyph],
         builder: &mut tiny_skia_path::PathBuilder,
+        shapers: &mut layout::Shapers,
     ) -> bool {
         let Some(first) = run.first() else {
             return true;
         };
-        self.with_face_data(first.font, |data, face_index| {
-            let Ok(font) = ttf_parser::Face::parse(data, face_index) else {
-                return false;
-            };
+        shapers.with_outline_face(first.font, self, |font| {
             let tables = font.tables();
             if tables.colr.is_some()
                 || tables.svg.is_some()
@@ -236,7 +235,7 @@ impl DatabaseExt for Database {
                 || tables.ebdt.is_some()
                 || tables.cbdt.is_some()
             {
-                return false;
+                return None;
             }
             for glyph in run {
                 let mut path = PathBuilder {
@@ -250,9 +249,9 @@ impl DatabaseExt for Database {
                     builder.push_path(&outline);
                 }
             }
-            true
+            Some(())
         })
-        .unwrap_or(false)
+        .is_some()
     }
 
     #[inline(never)]
