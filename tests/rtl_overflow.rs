@@ -116,3 +116,40 @@ fn visual_runs_share_logical_text_only_within_one_line() {
     assert!(ops.contains("/ActualText <FEFF06280646002006610662>"));
     assert_eq!(ops.matches("/ReversedChars").count(), 1);
 }
+
+#[test]
+fn one_outline_can_have_several_logical_readings() {
+    use krilla::{Document, SerializeSettings, geom::Point, text::{Font, GlyphId, KrillaGlyph}};
+    let font = Font::new(include_bytes!("support/pairs.ttf").to_vec().into(), 0).unwrap();
+    let glyph = |id, range, advance| KrillaGlyph {
+        glyph_id: GlyphId::new(id),
+        text_range: range,
+        x_advance: advance,
+        x_offset: 0.,
+        y_offset: 0.,
+        y_advance: 0.,
+        location: None,
+    };
+    let mut pdf = Document::new_with(SerializeSettings {
+        compress_content_streams: false,
+        ..Default::default()
+    });
+    // A base plus a distinct dot can represent either letter. A third
+    // outline introduced later must not inherit the alias's width or CID.
+    for text in ["بن", "نت", "بن", "نت"] {
+        let mut page = pdf.start_page();
+        let mut surface = page.surface();
+        let trailing = if text == "بن" { 3 } else { 4 };
+        surface.draw_glyphs(
+            Point::from_xy(50., 80.),
+            &[glyph(1, 2..4, 0.), glyph(2, 2..4, 0.6), glyph(trailing, 0..2, 0.6)],
+            font.clone(), text, 14., false,
+        );
+    }
+    let pdf = pdf.finish().unwrap();
+    let ops = String::from_utf8_lossy(&pdf);
+    assert_eq!(ops.matches("/CIDToGIDMap").count(), 1);
+    assert!(!ops.contains("/CIDToGIDMap /Identity"));
+    assert!(ops.contains("<0002> <0005> [<0646><0628><062A><0646>]"));
+    assert_eq!(ops.matches("/ActualText").count(), 4);
+}

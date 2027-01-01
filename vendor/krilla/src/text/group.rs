@@ -101,6 +101,7 @@ where
             g: &U,
             context_color: rgb::Color,
             carrier: bool,
+            logical: bool,
             forbid_invalid_codepoints: bool,
             mut font_container: RefMut<FontContainer>,
             text: &str,
@@ -139,6 +140,11 @@ where
                 pdf_font.set_codepoints(pdf_glyph, text.to_string(), g.location());
             }
 
+            if logical && carrier && incompatible_codepoint && !forbid_invalid_codepoints {
+                if let super::PDFGlyph::Cid(cid) = pdf_glyph {
+                    font_container.cid_font.register_cluster(cid, text, g.location());
+                }
+            }
             (range, incompatible_codepoint)
         }
 
@@ -169,6 +175,7 @@ where
             first,
             self.context_color,
             owner == 0,
+            self.prefer_advance,
             self.forbid_invalid_codepoints,
             self.font_container.borrow_mut(),
             self.text,
@@ -184,6 +191,7 @@ where
                 next,
                 self.context_color,
                 owner == index + 1,
+                self.prefer_advance,
                 self.forbid_invalid_codepoints,
                 self.font_container.borrow_mut(),
                 self.text,

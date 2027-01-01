@@ -3610,7 +3610,7 @@ impl ContentBuilder {
                 self.scratch.clear();
                 for (index, g) in glyphs.iter().enumerate() {
                     let id = cids.get(index).copied().map(crate::text::PDFGlyph::Cid)
-                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap());
+                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color), &text[g.text_range()]).unwrap());
                     let crate::text::PDFGlyph::Cid(cid) = id else { unreachable!() };
                     let range = g.text_range();
                     let isolated = face.encoded_scalar(g.glyph_id()).is_some_and(|cp| {
@@ -3704,7 +3704,7 @@ impl ContentBuilder {
                 // converted GPOS placement. Do not round their fixed sum.
                 let origin = (state.fixed as f32 + offset as f32) / 65536.;
                 let id = cids.get(index).copied().map(crate::text::PDFGlyph::Cid)
-                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap());
+                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color), &text[g.text_range()]).unwrap());
                 let keep = (group || row_face.is_some()) && !self.scratch.is_empty()
                     && state.previous.is_some_and(|(prev,y)| y == cur_y && origin - prev == automatic);
                 // Subset and ActualText boundaries flush a Tj without
@@ -3799,7 +3799,7 @@ impl ContentBuilder {
             let mut natural = 0.;
             for (index, g) in glyphs.iter().enumerate() {
                 let id = cids.get(index).copied().map(crate::text::PDFGlyph::Cid)
-                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color)).unwrap());
+                    .unwrap_or_else(|| pdf_font.get_gid(ColoredGlyph::new(g.glyph_id(), context_color), &text[g.text_range()]).unwrap());
                 if reset {
                     self.show_glyph_bytes();
                     self.scratch.clear();
@@ -3852,7 +3852,7 @@ impl ContentBuilder {
         // only if `TJ` is used. With `Tj`, it's fine.
         if let [glyph] = glyphs {
             if approx_eq!(f32, glyph.x_offset(1.0), 0.0, epsilon = 0.001) {
-                self.encode_single_glyph(cur_x, pdf_font, size, context_color, glyph);
+                self.encode_single_glyph(cur_x, pdf_font, size, context_color, glyph, text);
                 return;
             }
         }
@@ -3874,9 +3874,10 @@ impl ContentBuilder {
         size: f32,
         context_color: rgb::Color,
         glyph: &impl Glyph,
+        text: &str,
     ) {
         let pdf_glyph = pdf_font
-            .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color))
+            .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color), &text[glyph.text_range()])
             .unwrap();
         self.scratch.clear();
         let encoded = &mut self.scratch;
@@ -3911,7 +3912,7 @@ impl ContentBuilder {
 
         for glyph in glyphs {
             let pdf_glyph = pdf_font
-                .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color))
+                .get_gid(ColoredGlyph::new(glyph.glyph_id(), context_color), &text[glyph.text_range()])
                 .unwrap();
 
             let scale = |val| val * pdf_em;

@@ -76,6 +76,11 @@ jobs:
           echo "975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5  $FOLIWARP_FONT" | sha256sum -c -
           echo "fe11304a5fe956d5744e9b6a246cc83d90425245e75a62230044966ca96a7f50  $FOLIWARP_MONO_FONT" | sha256sum -c -
           python3 -m unittest discover -s bindings/python -p test_foliwarp.py -v
+      - name: Check Arabic copy and search on all pages
+        env:
+          FOLIWARP_FONT: ${{ runner.temp }}/IBMPlexSans-Regular.ttf
+          FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
+        run: python3 bindings/python/check_arabic.py
       - uses: actions/setup-node@v4
         with:
           node-version: 22

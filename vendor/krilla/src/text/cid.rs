@@ -110,6 +110,17 @@ fn glyph_ink(font: &Font, glyph: GlyphId, width: f32) -> Option<(f32, f32)> {
     })
 }
 
+// An outline can stand for more than one source cluster. For example, some
+// shapers draw a common Arabic base and add dots as separate marks. Readers
+// without ActualText support need a distinct CID per meaning, even when the
+// subset contains the outline only once. Allocate this only on a collision.
+#[derive(Debug)]
+struct ClusterCodes {
+    primary: Vec<Cid>, // subset GID -> first CID
+    outlines: Vec<u16>, // CID -> subset GID
+    by_text: std::collections::HashMap<Cid, std::collections::HashMap<String, Cid>>,
+}
+
 /// A CID-keyed font.
 #[derive(Debug)]
 pub(crate) struct CIDFont {
@@ -122,6 +133,7 @@ pub(crate) struct CIDFont {
     /// instead of having to distinguish according to the underlying font. See section
     /// 9.7.4.2 for more information on how glyphs are indexed in a CID-keyed font.
     glyph_remapper: GlyphRemapper,
+    clusters: Option<Box<ClusterCodes>>,
     // Direct map for previously verified one-byte ToUnicode entries.
     // Lazily allocated per subset. Zero denotes an unregistered CID.
     ascii: std::cell::OnceCell<Box<[std::cell::Cell<u32>;128]>>,
@@ -150,6 +162,7 @@ impl CIDFont {
 
         Self {
             glyph_remapper: GlyphRemapper::new(),
+            clusters: None,
             ascii: Default::default(),
             cmap_entries: Vec::new(),
             widths,
@@ -181,7 +194,12 @@ impl CIDFont {
         std::iter::once((None, None)).chain(self.alias.get().map(|&id| (Some(id), Some(0x80)))).map(move |(id, short)| {
             let outline = |glyph: u16| glyph_path(self.font.clone(), GlyphId::new(glyph.into()));
             (id, Face {
-                glyphs: Glyphs::Outlines(self.glyph_remapper.remapped_gids().map(outline).collect()),
+                glyphs: Glyphs::Outlines(if let Some(codes) = &self.clusters {
+                    let original: Vec<_> = self.glyph_remapper.remapped_gids().collect();
+                    codes.outlines.iter().map(|&gid| outline(original[gid as usize])).collect()
+                } else {
+                    self.glyph_remapper.remapped_gids().map(outline).collect()
+                }),
                 widths: self.widths.iter().map(|w| w / em).collect(),
                 em,
                 short,
@@ -205,7 +223,41 @@ impl CIDFont {
 
     #[inline]
     pub(crate) fn get_cid(&self, glyph_id: GlyphId) -> Option<u16> {
-        self.glyph_remapper.get(glyph_id.to_u32() as u16)
+        let gid = self.glyph_remapper.get(glyph_id.to_u32() as u16)?;
+        Some(self.clusters.as_ref().map_or(gid, |c| c.primary[gid as usize]))
+    }
+
+    pub(crate) fn text_cid(&self, glyph_id: GlyphId, text: &str) -> Option<Cid> {
+        let primary = self.get_cid(glyph_id)?;
+        let alternate = self.clusters.as_ref()
+            .and_then(|c| c.by_text.get(&primary))
+            .and_then(|m| m.get(text));
+        Some(alternate.copied().unwrap_or(primary))
+    }
+
+    pub(crate) fn register_cluster(&mut self, primary: Cid, text: &str, location: Option<Location>) {
+        // CIDFontType0 needs identity CIDs. Reserve space for every possible
+        // remaining original glyph before spending a code on a second reading.
+        if primary == 0 || text.is_empty() || self.font.font_ref().glyf().is_err() {
+            return;
+        }
+        let count = self.glyph_remapper.num_gids();
+        let extra = self.widths.len() - usize::from(count);
+        if extra + self.font.num_glyphs() as usize >= usize::from(u16::MAX) {
+            return;
+        }
+        let codes = self.clusters.get_or_insert_with(|| Box::new(ClusterCodes {
+            primary: (0..count).collect(),
+            outlines: (0..count).collect(),
+            by_text: Default::default(),
+        }));
+        let readings = codes.by_text.entry(primary).or_default();
+        if readings.contains_key(text) { return; }
+        let cid = self.widths.len() as Cid;
+        readings.insert(text.to_owned(), cid);
+        codes.outlines.push(codes.outlines[primary as usize]);
+        self.widths.push(self.widths[primary as usize]);
+        self.set_codepoints(cid, text.to_owned(), location);
     }
 
     #[inline]
@@ -240,7 +292,17 @@ impl CIDFont {
             .glyph_remapper
             .remap(u16::try_from(glyph_id.to_u32()).unwrap());
 
-        // This means that the glyph ID has been newly assigned, and thus we need to add its width.
+        let new_id = if let Some(codes) = &mut self.clusters {
+            if let Some(&cid) = codes.primary.get(new_id as usize) { return cid; }
+            let cid = self.widths.len() as Cid;
+            codes.primary.push(cid);
+            codes.outlines.push(new_id);
+            cid
+        } else {
+            new_id
+        };
+
+        // The first use of an outline adds its width.
         if new_id as usize >= self.widths.len() {
             let width = self.font.advance_width(glyph_id).unwrap_or(0.0);
             self.uniform_widths &= width == self.widths[0];
@@ -406,7 +468,7 @@ end
                 .descendant_font(cid_ref)
                 .to_unicode(map_id);
             let mut cmap = UnicodeCmap::<u8>::new(CMAP_NAME, SYSTEM_INFO);
-            let used = self.glyph_remapper.num_gids().min(super::SHORT_CAPACITY as u16);
+            let used = self.widths.len().min(super::SHORT_CAPACITY) as u16;
             for code in [|g| g as u8, super::short_code] as [fn(u16) -> u8; 2] {
                 for g in 1..used {
                     if let Some(text) = self.get_codepoints(g).filter(|s| !s.is_empty()) {
@@ -421,6 +483,14 @@ end
             map.writing_mode(WMode::Horizontal);
         }
 
+        let outline_map = self.clusters.as_ref().map(|codes| {
+            let id = sc.new_ref();
+            let bytes: Vec<_> = codes.outlines.iter().flat_map(|n| n.to_be_bytes()).collect();
+            let encoded = FilterStreamBuilder::cmap(&bytes, &sc.serialize_settings());
+            let mut stream = chunk.stream(id, encoded.encoded_data());
+            encoded.write_filters(stream.deref_mut());
+            id
+        });
         let mut cid = chunk.cid_font(cid_ref);
         cid.subtype(if is_cff {
             CidFontType::Type0
@@ -441,7 +511,9 @@ end
             0.
         };
         cid.default_width(default);
-        if !is_cff {
+        if let Some(id) = outline_map {
+            cid.cid_to_gid_map_stream(id);
+        } else if !is_cff {
             cid.cid_to_gid_map_predefined(Name(b"Identity"));
         }
 
@@ -476,7 +548,14 @@ end
         // The only reason we write this in the first place is that PDF/A-1b requires
         // a CIDSet.
         if !sc.serialize_settings().pdf_version().deprecates_cid_set() {
-            let cid_stream = FilterStreamBuilder::new_from_deflated(program.cid_set())
+            let bits;
+            let cid_set_data = if self.clusters.is_some() {
+                bits = cid_bits(self.widths.len());
+                &bits[..]
+            } else {
+                program.cid_set()
+            };
+            let cid_stream = FilterStreamBuilder::new_from_deflated(cid_set_data)
                 .finish(&sc.serialize_settings());
             let mut cid_set = chunk.stream(cid_set_ref, cid_stream.encoded_data());
             cid_stream.write_filters(cid_set.deref_mut());
@@ -547,7 +626,7 @@ end
 
             // For the .notdef glyph, it's fine if no mapping exists, since it is included
             // even if it was not referenced in the text.
-            for g in 1..self.glyph_remapper.num_gids() {
+            for g in 1..self.widths.len() as u16 {
                 let entry = self.cmap_entries.get(g as usize).and_then(Option::as_ref);
                 write_cmap_entry(&self.font, entry, sc, &mut cmap, g);
             }
@@ -615,15 +694,16 @@ impl FontProgram {
     // belongs to the subset. PDF object IDs, ASCII wrapping and ToUnicode
     // remain document-local. PDF versions that omit CIDSet never build it.
     fn cid_set(&self) -> &[u8] {
-        self.cid_set.get_or_init(|| {
-            let mut bits = vec![0xff; self.glyphs.div_ceil(8) as usize];
-            let remainder = self.glyphs % 8;
-            if remainder != 0 {
-                bits[(self.glyphs / 8) as usize] = !(0xff >> remainder);
-            }
-            crate::stream::deflate_encode(&bits).into_boxed_slice()
-        })
+        self.cid_set.get_or_init(|| cid_bits(self.glyphs as usize))
     }
+}
+
+fn cid_bits(count: usize) -> Box<[u8]> {
+    let mut bits = vec![0xff; count.div_ceil(8)];
+    if count % 8 != 0 {
+        bits[count / 8] = !(0xff >> (count % 8));
+    }
+    crate::stream::deflate_encode(&bits).into_boxed_slice()
 }
 
 // Only immutable font programs can cross workers. Each local cache owns

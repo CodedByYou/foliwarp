@@ -86,7 +86,12 @@ class BindingTests(unittest.TestCase):
     def test_mixed_rtl_source_and_selection_stay_on_their_page(self):
         from xml.etree import ElementTree
 
-        lines = ["الحمد لله رب العالمين", "بِسْمِ اللَّهِ", "الفاتورة 123 ABC", "المجموع ١٢٣٤"]
+        lines = [
+            "الحمد لله رب العالمين", "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
+            "تقارير مالية", "مرحبا بكم", "بسم الله الرحمن الرحيم",
+            "سلام عليكم", "الفاتورة 123 ABC", "اللَّهِ", "المبلغ",
+            "نماذج", "المجموع ١٢٣٤",
+        ]
         # A later sheet exercises translated CSS coordinates alongside a run
         # for which converting the point origin to CSS would change its value.
         html = ('<!doctype html><html lang=ar dir=rtl><style>'
