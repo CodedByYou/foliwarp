@@ -1,193 +1,220 @@
+<div align="center">
+
 # Foliwarp
 
-Render HTML and CSS to PDF in Rust, without launching a browser.
+**HTML and CSS in. A PDF out. No browser.**
 
-**All 335 pages matched Chrome 159 at four resolutions** in the [preview.8 print benchmark](benchmarks/print/README.md). We compared every pixel using PDFium at 96, 144, 300 and 600 DPI.
+Print invoices, statements and reports from HTML templates. Foliwarp’s Rust engine runs inside your Node.js or .NET application.
 
-Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](https://github.com/fulgur-rs/fulgur). Its [Chromium print compatibility layer](docs/print-compatibility.md) applies Chrome’s layout, pagination and painting rules throughout the pipeline. The CLI takes your HTML and fonts and writes a PDF in one process.
+[![npm](https://img.shields.io/npm/v/foliwarp?label=npm&color=008f7a)](https://www.npmjs.com/package/foliwarp)
+[![NuGet](https://img.shields.io/nuget/vpre/Foliwarp?label=nuget&color=008f7a)](https://www.nuget.org/packages/Foliwarp)
+[![MIT license](https://img.shields.io/badge/license-MIT-59636e)](LICENSE)
 
-[![Foliwarp — Five Pixels. Watch the 72-second film](docs/film.jpg)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4)
+[Quick start](#quick-start) · [Speed](#speed) · [Pixel check](#every-pixel-checked) · [Limits](#know-before-you-ship) · [Docs](#documentation)
 
-[Watch Five Pixels (MP4)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4) · [Subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.srt) · [Example invoice](examples/invoice.html)
+[![Watch The Progress Bar — Foliwarp renders 233 pages in 6.08 ms](docs/film.jpg)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/The-Progress-Bar.mp4)
 
-## Install
+[▶ The Progress Bar · 1:56](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/The-Progress-Bar.mp4) · [English subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/Foliwarp.srt)
 
-[**npm**](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.9) · [Node.js 22+ and TypeScript examples](bindings/node/README.md)
+</div>
+
+**10,000 orders. 233 pages. 6.08 ms.** Headless Chrome 159 took 620.99 ms to print the same HTML. Both engines were warm, running one job at a time on an Apple M5.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img src="docs/speed-light.svg" width="800" alt="Median time to PDF, Foliwarp versus Chrome 159. One page took 0.128 vs 28.73 ms, 101 pages took 2.77 vs 233.13 ms, and 233 pages took 6.08 vs 620.99 ms.">
+</picture>
+
+Across those three documents, **all 335 pages matched Chrome pixel for pixel** in PDFium at four resolutions. [See the comparisons](#every-pixel-checked) or [run the benchmark](benchmarks/print/README.md).
+
+## Quick start
+
+### Node.js
+
+Use Node.js 22 or newer. Save the example as `invoice.mjs` and run `node invoice.mjs`.
 
 ```sh
-npm install foliwarp@0.1.1-preview.9
+npm install foliwarp
 ```
 
-npm preview.9 installs only the native build for your platform. Keep optional dependencies enabled.
+```js
+import { writeFile } from 'node:fs/promises'
+import { FoliwarpRenderer } from 'foliwarp'
 
-[**NuGet**](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) · [.NET 8, .NET 10 and .NET Framework 4.8 examples](bindings/dotnet/README.md)
+const renderer = new FoliwarpRenderer()
+
+const html = `<!doctype html>
+<style>
+  @page { size: A4; margin: 20mm }
+  body { font-family: Arial }
+</style>
+<h1>Invoice 001</h1>
+<p>One sheet, one pen, one full stop.</p>`
+
+try {
+  await writeFile('invoice.pdf', await renderer.renderAsync(html))
+} finally {
+  renderer.close()
+}
+```
+
+npm selects the native build for your platform, so keep optional dependencies enabled. Each preview.9 download is under 10 MB. [Node.js and TypeScript guide](bindings/node/README.md)
+
+### .NET
+
+**The Windows x64 NuGet package is 9.30 MB.** Install one package per application. All five packages expose the same C# API.
+
+| Target | NuGet package | Download |
+| --- | --- | ---: |
+| Windows x64 | [Foliwarp.win-x64](https://www.nuget.org/packages/Foliwarp.win-x64/0.1.1-preview.9) | 9.30 MB |
+| Linux x64 | [Foliwarp.linux-x64](https://www.nuget.org/packages/Foliwarp.linux-x64/0.1.1-preview.9) | 8.89 MB |
+| Linux ARM64 | [Foliwarp.linux-arm64](https://www.nuget.org/packages/Foliwarp.linux-arm64/0.1.1-preview.9) | 8.19 MB |
+| Apple silicon | [Foliwarp.osx-arm64](https://www.nuget.org/packages/Foliwarp.osx-arm64/0.1.1-preview.9) | 7.85 MB |
+| All four platforms | [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) | 33.91 MB |
+
+In Visual Studio, select **Include prerelease**, or use the CLI. For a single target, replace `Foliwarp` with the package name above.
 
 ```sh
 dotnet add package Foliwarp --version 0.1.1-preview.9
 ```
 
-In Visual Studio, enable **Include prerelease** and search for **Foliwarp**. Both packages support native builds for Windows x64, macOS on Apple silicon and GNU/Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64. For a smaller NuGet download, install just one of `Foliwarp.win-x64`, `Foliwarp.osx-arm64`, `Foliwarp.linux-x64` or `Foliwarp.linux-arm64` in place of `Foliwarp`.
+In a .NET 8 or 10 ASP.NET Core project, put this in `Program.cs` and request `/invoice/123`.
 
-## HTML to PDF against Chrome 159
+```csharp
+using Foliwarp;
 
-| Input | Pages | Foliwarp median / p95 | Chrome median / p95 |
-| --- | ---: | ---: | ---: |
-| [Paper & Co. invoice](benchmarks/print/invoice.html) | 1 | 0.128 / 0.186 ms | 28.73 / 33.74 ms |
-| 4,301 orders | 101 | 2.77 / 3.34 ms | 233.13 / 254.52 ms |
-| 10,000 orders | 233 | 6.08 / 8.79 ms | 620.99 / 685.30 ms |
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton(_ => new FoliwarpRenderer());
+var app = builder.Build();
 
-These are warm, sequential calls on an Apple M5 running Node.js 24.19.0. Each call sends the same HTML to a reused Foliwarp renderer or an open headless Chrome 159.0.8154.113 tab and ends when the PDF is in memory. The invoice has two items. Both order tables use four fixed-layout columns. Other templates, fonts and machines can give different results.
+app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
+    HttpResponse response, CancellationToken cancel) =>
+{
+    response.ContentType = "application/pdf";
+    await renderer.RenderToAsync($"<!doctype html><h1>Invoice {id}</h1>", response.Body, cancel);
+});
 
-[Reproduce the benchmark](benchmarks/print/README.md) · [First render, CPU, memory and PDF size](benchmarks/print/README.md#first-pdf-and-resource-use) · [Raw timings](benchmarks/print/results/measurements.jsonl) · [Pixel counts](benchmarks/print/results/pixels.csv)
+app.Run();
+```
 
-## Reuse a renderer
+The application owns the singleton and disposes it at shutdown. Each request writes its PDF directly to the response. For .NET Framework 4.8 on Windows x64, see the [classic ASP.NET example](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet).
 
-**Load fonts once per process and font set.** A single renderer can serve concurrent requests. Close or dispose it at shutdown.
+[.NET guide](bindings/dotnet/README.md) · [ASP.NET Core in production](docs/aspnet-core.md)
 
-```ts
-import { FoliwarpRenderer } from 'foliwarp'
+### Other ways to use Foliwarp
 
-// At startup
+[Command line](docs/guide.md#command-line) · [Rust](docs/guide.md#rust) · [Python](bindings/python/README.md) · [Go](bindings/README.md#go) · [C](bindings/README.md). See each guide for build instructions.
+
+### Reuse the renderer on a server
+
+Create **one renderer per font set** at startup. It can handle concurrent requests. Keep it alive until shutdown, and supply the same font files on every host so a system font substitution won't change a line or page break.
+
+```js
 const renderer = new FoliwarpRenderer({ fonts: ['./Regular.ttf', './Bold.ttf'] })
-
-// For each request
-export function renderPdf(html: string) {
-  return renderer.renderAsync(html)
-}
 ```
 
-[Node.js lifecycle and PNG examples](bindings/node/README.md) · [Go with cgo](bindings/README.md#go) · [Python](bindings/python/README.md)
+```csharp
+builder.Services.AddSingleton(_ => new FoliwarpRenderer("Regular.ttf", "Bold.ttf"));
+```
 
-## C# and ASP.NET Core
+## Output options
 
-| C# API | Targets | Use it for |
+| You want | Node.js | .NET |
 | --- | --- | --- |
-| `Render` | .NET 8, .NET 10 and .NET Framework 4.8 | A complete PDF as a byte array |
-| `RenderTo` | All three targets | File and synchronous response streams |
-| `RenderToAsync` | .NET 8 and .NET 10 | Asynchronous ASP.NET Core delivery |
-| `RenderPageImages` | All three targets | One PNG per printed page |
-| `RenderImage` | All three targets | All pages stacked in one PNG |
+| A PDF in memory | `render`, `renderAsync` | `Render` |
+| A PDF written straight to a file or web response | — | `RenderTo`, `RenderToAsync` |
+| A PDF written into a buffer you reuse | `renderInto` | — |
+| One PNG per page | `renderPageImages` | `RenderPageImages` |
+| The whole document as one tall PNG | `renderImage` | `RenderImage` |
+| Paged.js-compatible styles | `{ pagedJs: true }` | `RenderPagedJs*` methods |
 
-For an ASP.NET Core endpoint using an injected singleton, write to the response directly.
+`RenderToAsync` needs .NET 8 or .NET 10. PNGs use the same page layout as the PDF, so they work well as previews. Paged.js support covers [part of its CSS conventions](bindings/dotnet/README.md#paged-media) and runs no scripts.
 
-```csharp
-response.ContentType = "application/pdf";
-await renderer.RenderToAsync(html, response.Body, cancellationToken);
-```
+## Speed
 
-For a print preview, choose either per-page PNGs or one stacked image. Both use the document’s print CSS. Each call renders the document independently.
+Each pair shows **Foliwarp** / Chrome 159. The timed runs used the [published preview.8 npm package](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8). Preview.9 produced byte-identical PDFs for all three inputs.
 
-```csharp
-var pages = renderer.RenderPageImages(html, dpi: 144);
-File.WriteAllBytes("first-page.png", pages[0]);
+| | Invoice, 1 page | 4,301 orders, 101 pages | 10,000 orders, 233 pages |
+| --- | ---: | ---: | ---: |
+| Warm median | **0.128** / 28.73 ms | **2.77** / 233.13 ms | **6.08** / 620.99 ms |
+| Warm p95 | **0.186** / 33.74 ms | **3.34** / 254.52 ms | **8.79** / 685.30 ms |
+| CPU per PDF | **0.133** / 24.62 ms | **4.04** / 260.37 ms | **9.04** / 726.78 ms |
+| Process tree peak | **19.2** / 256.8 MiB | **22.5** / 1,509 MiB | **28.6** / 5,319 MiB |
+| PDFs per second, one at a time | **7,252** / 34 | **351** / 4.3 | **149** / 1.6 |
+| File size | **31.7** / 58.5 KB | **157** / 174 KB | **344** / 380 KB |
 
-// Alternatively, save one image of the entire document.
-File.WriteAllBytes("document.png", renderer.RenderImage(html));
-```
+On an Apple M5 with Node.js 24.19.0, we sent fresh HTML and the same fonts to a reused renderer or an open headless Chrome 159.0.8154.113 tab. The timer stopped when the PDF reached Node. It includes browser communication and excludes HTML generation, HTTP and disk writes.
 
-See the [complete C# page image example](bindings/dotnet/README.md#page-images) and [Rust example](examples/page_images.rs). Use separate pages for long documents and keep preview DPI modest.
+- **Templates.** The [invoice](benchmarks/print/invoice.html) has two items. Both [order tables](benchmarks/print/generate.py) use four fixed-width columns and short labels. Test your own templates before sizing a server.
+- **Memory.** We sampled Node and its child processes during repeated renders. The table reports the median of three observed peaks for each workload.
+- **Startup.** In an already running Node process, the first invoice took a median of 3.64 ms with a new Foliwarp renderer and 312.60 ms with a fresh browser. [The measurement notes](benchmarks/print/README.md#first-pdf-and-resource-use) include the initial 1.31 s Foliwarp outlier.
+- **Six concurrent callers.** In a separate Windows x64 test, one warm renderer on .NET 8 delivered **1,316 PDFs per second** across an equal mix of invoices, receipts, Arabic invoices, credit notes, 1,200-row statements and 10,000-row reports. This was an in-process test, excluding IIS and network time.
 
-See [ASP.NET Core setup and load testing](docs/aspnet-core.md), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs).
+[Run it yourself](benchmarks/print/README.md) · [Raw timings](benchmarks/print/results/measurements.jsonl) · [Older CLI, .NET and Go numbers](bindings/BENCHMARKS.md)
 
-Use `Render(html)` for standard print CSS. For templates that rely on Paged.js conventions, try [`RenderPagedJs(html)`](bindings/dotnet/README.md#paged-media) or pass `--paged-js` before the CLI command. Both paths run without JavaScript.
+## Every pixel checked
 
-[Go example](bindings/README.md#go) · [NuGet build](bindings/README.md#build-a-local-nuget-package) · [CLI and binding benchmarks](bindings/BENCHMARKS.md)
+One of these invoices came from Chrome. The other came from Foliwarp.
 
-## Print your first page
+![Two invoices side by side that look exactly the same](docs/twins.png)
 
-Install Rust 1.95 or newer with Cargo and a native compiler toolchain. On macOS, install the Xcode command line tools. The first build needs network access for crates and Rust-Skia's native libraries. A target without cached Skia binaries may require a source build.
+<details>
+<summary>Which one is Chrome?</summary>
+<br>
 
-```sh
-git clone https://github.com/CodedByYou/foliwarp.git
-cd foliwarp
-cargo build --release --locked
-./target/release/foliwarp --version
-```
+Chrome is on the left. PDFium rendered the same pixels on both sides at 96, 144, 300 and 600 DPI.
 
-Here's the sample invoice on macOS with Arial installed.
+</details>
 
-```sh
-./target/release/foliwarp render examples/invoice.html -o invoice.pdf \
-  "/System/Library/Fonts/Supplemental/Arial.ttf" \
-  "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
-```
+A fraction of a pixel can push a word onto the next line, and that line can push a signature onto page two. So we print the same HTML with both engines and compare the pages pixel by pixel.
 
-Open `invoice.pdf` and look for the signature at the bottom of the page. To try another typeface, change the CSS family in the example and pass its regular and bold font files. Use a fresh output filename for each render. The CLI refuses to overwrite existing files.
+| Test | Pages | Comparisons | Pixels that differ |
+| --- | ---: | ---: | ---: |
+| [The three documents above](benchmarks/print/README.md#output-checks), drawn with PDFium at 96, 144, 300 and 600 DPI | 335 | 1,340 | **0** |
+| [Seven layout documents](docs/chrome-159.md) with tables, columns and grids, at the same resolutions in five PDF viewer setups. Run on an earlier preview | 91 | 1,820 | **0** |
 
-For pipelines, use `-o -` to write PDF bytes to stdout. Rust callers can use `foliwarp::render_to` for in-memory HTML or `foliwarp::render_file_to` for a [file on disk](docs/memory-streaming.md#file-input). See [streaming and memory](docs/memory-streaming.md#direct-pdf-output-after-paint) for buffering and error handling. For disposable destinations, the Rust and C source builds also support [writing page content during painting](docs/memory-streaming.md#progressive-pdf-output).
+These checks cover the listed documents and viewers. Compare your own templates before you switch.
 
-## Choosing a font format
+## Know before you ship
 
-**Prefer TTF or OTF for local server fonts** when startup time matters. Foliwarp can read them directly. **Choose WOFF2** when a smaller download or deployment package matters more. If you already have WOFF2 files, load them once at startup and reuse the decoded fonts. WOFF1 is unsupported.
+Foliwarp is a **preview**. These are the limits to plan around.
 
-Use the exact font family, version and weights your template was designed for. Changing from a variable font to a static face can change the printed result even at the same nominal weight.
+- **Static HTML.** Foliwarp does not execute JavaScript. If a script draws your charts, turn them into HTML or SVG first.
+- **Self-contained input.** Put your CSS in a `<style>` block and embed images as `data:` URLs. The HTML input, including embedded assets, is limited to 15 MiB.
+- **Nesting limit.** Preview.9 rejects trees deeper than 64 elements, including implicit `html` and `body`. The renderer stays usable after the error. Sibling rows do not increase depth.
+- **Trusted templates.** The native renderer runs inside your process. Isolate untrusted HTML in a separate, resource-limited process.
+- **CSS support is still growing.** Check page breaks on your longest document. The [template tips](docs/guide.md#writing-templates) help.
+- **Arabic text can come out of `pdftotext` in the wrong order.** It looks right on the page. [What works instead](docs/preview-8.md#arabic-in-pdf-readers)
 
-## Reuse fonts across documents
+| Platform | Needs |
+| --- | --- |
+| Windows x64 | [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+| macOS on Apple silicon | Nothing extra |
+| Linux x64 and ARM64 | glibc 2.35 or newer, a recent libstdc++, Fontconfig and FreeType. Alpine is not supported |
 
-Foliwarp shares the installed font catalog across threads in each process. After installing or replacing a system font, restart the application. On IIS, recycle the application pool that hosts the renderer.
+.NET Framework 4.8 runs on Windows x64 only.
 
-For a set of invoices with the same fonts, use one process. The CLI loads each font once, then renders the inputs in order. Each document keeps its own HTML and images.
+## How it works
 
-```sh
-mkdir -p printed
-./target/release/foliwarp batch -o printed \
-  "/System/Library/Fonts/Supplemental/Arial.ttf" \
-  "/System/Library/Fonts/Supplemental/Arial Bold.ttf" \
-  -- examples/*.html
-```
+1. **Layout.** Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz), using Stylo for CSS, Taffy for box layout and Parley for text. Our [Chromium compatibility layer](docs/print-compatibility.md) adjusts intrinsic sizing, line metrics and fractional positioning before pagination.
+2. **Pages.** The [pagination code](vendor/fulgur-blitz/src/pagination_layout.rs), built on [Fulgur](https://github.com/fulgur-rs/fulgur), decides where content breaks and which table headers repeat.
+3. **Output.** The [renderer](vendor/fulgur-blitz/src/render.rs) writes the PDF with Krilla. For PNGs, Skia draws the same pages.
 
-The directory must exist. Each input gets its own PDF with the same filename stem. Use distinct names. The command stops on the first error and leaves completed PDFs in place.
+Chrome is the reference for our tests. Rendering requires no browser process.
 
-For a Rust server, build one `AssetBundle` at startup and pass `assets.clone()` to each `render` call. Clones share font bytes. Repeated renders on the same thread with the same bundle also reuse font registration. Replace the bundle when deploying new font files.
+## Documentation
 
-```rust
-let assets = foliwarp::AssetBundle::from_font_files(["regular.woff2", "bold.woff2"])?;
-let first = foliwarp::render(first_html, assets.clone())?;
-let second = foliwarp::render(second_html, assets.clone())?;
-```
-
-The CLI and `from_font_files` can decompress consecutive WOFF2 files concurrently on up to four threads, including the caller. They register faces in input order. This trades some CPU time and peak memory for faster startup. Use `add_font_file` in a loop when you prefer sequential decoding.
-
-To measure both loaders on your machine, run `cargo run --release --locked --example woff_timing -- fonts/*.woff2`. The example checks that decoded bytes and order match and reports median and p95 load time for 100 paired runs.
-
-See [Memory ownership and lifecycle](docs/memory-ownership.md) for renderer lifetimes, cache limits and concurrent use.
-
-## Writing templates
-
-- Use trusted, self-contained UTF-8 HTML up to 15 MiB, including embedded assets. Render any JavaScript-driven content to static HTML first.
-- Preview.9 rejects documents deeper than 64 nested HTML elements, including implicit `html` and `body` elements. This limit applies to the parsed tree. Sibling rows do not add depth. Preview.8 lacks this safeguard.
-- Put CSS in a `<style>` block. Set paper size and margins with `@page` and use `break-inside: avoid` for groups such as a signature and its label.
-- Supply the fonts used by your design. A different font can change line breaks and pagination. For inline images, use double-quoted sources such as `<img src="data:image/png;base64,…">`.
-- Check your own templates before deploying. This is an early release tested on Apple silicon. CSS support and complex page breaks are still evolving.
-
-### Debug malformed templates
-
-The current source build recovers from common markup errors silently. For local debugging, set `FOLIWARP_PARSER_DIAGNOSTICS=1` before starting the CLI or the process hosting the native library. The setting is read once. Each parse groups warnings by their first 256 bytes, writes up to eight examples with line numbers to standard error, and reports total and omitted counts. A render may parse more than one fragment. Messages can contain template text, so leave diagnostics disabled when processing sensitive data. Fatal errors still reach the caller in either mode.
-
-## What Foliwarp adds to Blitz
-
-A fraction of a pixel can push the last word onto another line and send a signature to page two. By the time the PDF writer sees the text, that page break has already happened. That’s why Foliwarp applies Chromium’s print rules throughout the rendering process.
-
-1. **Layout.** Blitz uses Stylo to resolve CSS, Taffy to size and position boxes, and Parley to shape text. Foliwarp’s [layout patches](vendor/blitz-dom/src/layout) adjust how the engine measures tables, positions text and rounds fractional coordinates.
-2. **Pagination.** Foliwarp’s [print layout code](vendor/fulgur-blitz/src/pagination_layout.rs) builds on Fulgur to decide where content breaks, which margins carry across a break and where split elements resume on the next page.
-3. **PDF output.** The [renderer](vendor/fulgur-blitz/src/render.rs) translates each page’s layout into PDF coordinates and drawing operations. It uses Krilla to write text, images and vector graphics, and Skia for effects such as [box shadows](vendor/fulgur-blitz/src/print_shadow.rs).
-
-Chrome 159 is the [reference for comparison](#what-zero-pixels-means). You don’t need Chromium installed to render a document.
-
-The [Rust API](src/lib.rs) exposes `render(html, assets)`, `AssetBundle` and `Engine`. Build from this workspace so Cargo applies the renderer patches in [Cargo.toml](Cargo.toml). Run `cargo test --release --locked` to check image registration, input validation and the CLI.
-
-## What zero pixels means
-
-In a separate compatibility test, we printed seven [Napkin Canvas documents](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) with Chrome 159.0.8154.113 and Foliwarp on Apple silicon. The documents exercise tables, column breaks, grid and inline layout. All 91 pages had identical dimensions, and **zero pixels differed in 1,820 comparisons**.
-
-We compared the two PDFs from each input at four resolutions using PDFium 152 in viewing and print-preview modes, PDFium 153 with default settings, Poppler and Apple Quartz. A change in any RGB channel counted. Each renderer compared the two PDFs independently. Other templates, fonts and viewers can produce different results.
-
-[91-page test details and earlier .NET timings](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
-
-### Arabic text extraction
-
-Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. For Poppler, use `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. [Reader tests and limitations](docs/preview-8.md#arabic-in-pdf-readers) · [Poppler issue #1942](https://gitlab.freedesktop.org/poppler/poppler/-/work_items/1942)
+| Guide | What's inside |
+| --- | --- |
+| [Node.js](bindings/node/README.md) | Setup, every method, system requirements |
+| [.NET](bindings/dotnet/README.md) | ASP.NET Core, .NET Framework, streams, page images, batch jobs |
+| [ASP.NET Core in production](docs/aspnet-core.md) | Concurrency limits, IIS memory, common traps |
+| [Command line, Rust, fonts and templates](docs/guide.md) | Building from source, batches, font formats, debugging templates |
+| [Python](bindings/python/README.md) · [Go, C and native builds](bindings/README.md) | Using the native library directly |
+| [Streaming](docs/memory-streaming.md) · [Memory and lifetimes](docs/memory-ownership.md) | Large files, buffers, when memory is released |
+| [Print compatibility](docs/print-compatibility.md) | The Chrome print rules Foliwarp follows |
+| [Preview.9 release notes](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.9) · [Preview.8](docs/preview-8.md) | Package sizes, nesting limits and Arabic text extraction |
 
 ## License and credits
 
-Original Foliwarp code is available under the [MIT license](LICENSE). Vendored projects retain their own licenses. See [credits and notices](THIRD_PARTY.md) for the renderer, reference projects and film.
+Foliwarp's own code is under the [MIT license](LICENSE). It builds on Blitz, Fulgur, Krilla, Taffy, Parley and Skia, which keep their own licenses. [Credits and notices](THIRD_PARTY.md)
