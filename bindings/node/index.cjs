@@ -10,7 +10,7 @@ try {
     case 'foliwarp-darwin-arm64':
     case 'foliwarp-linux-x64-gnu':
     case 'foliwarp-linux-arm64-gnu':
-      create = require(id)
+      create = require(path.join(__dirname, 'prebuilds', id.slice('foliwarp-'.length), 'foliwarp.node'))
       if (create.version !== version) throw new Error('Mismatched Foliwarp prebuild')
       break
     default:
@@ -18,7 +18,7 @@ try {
   }
 } catch (cause) {
   throw new Error('Cannot load ' + id + '@' + version +
-    '. Enable optional dependencies and check the native library requirements. ' + cause.message, { cause })
+    '. Check the native library requirements. ' + cause.message, { cause })
 }
 
 function paged(options) {

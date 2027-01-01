@@ -12,7 +12,7 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Node.js and TypeScript
 
-The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64, GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. Keep optional dependencies enabled so npm installs the native package for your platform.
+The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64, GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. One package contains all four native builds and loads the one matching your platform.
 
 ```sh
 npm install foliwarp@0.1.1-preview.8

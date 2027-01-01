@@ -1,8 +1,8 @@
 # Foliwarp for Node.js
 
-Render trusted, self-contained HTML and print CSS as PDFs or PNG previews. No browser, JavaScript execution or network resource loading. The package uses a native Node-API addon and includes TypeScript declarations. Use Node 22 or newer with optional dependencies enabled.
+Render trusted, self-contained HTML and print CSS as PDFs or PNG previews. No browser, JavaScript execution or network resource loading. The package uses a native Node-API addon and includes TypeScript declarations. Use Node 22 or newer.
 
-Install the wrapper and matching native package together with npm.
+Install the preview with npm.
 
 ```sh
 npm install foliwarp@0.1.1-preview.8
@@ -41,7 +41,7 @@ Pass `{ pagedJs: true }` as the last argument to use Paged.js CSS conventions. F
 
 ### Native dependencies
 
-The package selects the matching binary with npm optional dependencies. No compiler, browser download or postinstall script is needed.
+The npm package includes all four prebuilt binaries. Node loads only the binary for the current platform. No compiler, browser download or postinstall script is needed.
 
 | Platform | Requirements |
 | --- | --- |

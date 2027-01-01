@@ -38,13 +38,13 @@ python3 bindings/notices.py "$REL/Notices.txt" "$(rustc -vV | awk '/^host:/ {pri
 node bindings/node/pack.cjs "$REL" "$PWD/target/node-packages"
 ```
 
-Install both the wrapper and the matching native tarball in your application.
+Install the self-contained local build for the current platform.
 
 ```sh
-npm install --offline --ignore-scripts /path/to/node-packages/*.tgz
+npm install --offline --ignore-scripts /path/to/node-packages/foliwarp-0.1.1-preview.8.tgz
 ```
 
-Use a clean staging directory containing only the two tarballs for your platform. On Windows use an x64 MSVC developer shell with `NODE_SDK` set to the node-gyp directory containing `include/node` and `x64/node.lib`. Pass the folder containing `foliwarp_native.dll` and `Notices.txt` to the same packing script.
+For an npm release, extract each native tarball into its own directory. Run `node bindings/node/bundle.cjs staging mac/package win/package linux-x64/package linux-arm64/package` with the four matching directories, then run `npm pack` inside the new staging directory. Publish only the resulting self-contained tarball. On Windows use an x64 MSVC developer shell with `NODE_SDK` set to the node-gyp directory containing `include/node` and `x64/node.lib`. Pass the folder containing `foliwarp_native.dll` and `Notices.txt` to the same packing script.
 
 For .NET packaging, pass `LinuxX64Dir` and/or `LinuxArm64Dir` to `dotnet pack` with the directories containing the matching shared libraries. Include all target notices.
 

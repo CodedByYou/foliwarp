@@ -12,14 +12,14 @@ const linux = process.platform === 'linux'
 const id = 'foliwarp-' + process.platform + '-' + process.arch + (linux ? '-gnu' : '')
 if (!fs.readFileSync(path.join(__dirname,'index.cjs'),'utf8').includes("const version = '"+pkg.version+"'"))
   throw Error('Loader version out of sync')
-if (pkg.optionalDependencies[id] !== pkg.version) throw Error('Unsupported platform or missing dependency pin')
+const {stage, libs} = require('./bundle.cjs')
+if (!Object.hasOwn(libs, id.slice(pkg.name.length + 1))) throw Error('Unsupported platform')
 const lib = windows ? 'foliwarp_native.dll' : linux ? 'libfoliwarp_native.so' : 'libfoliwarp_native.dylib'
 const copy = (from, dir, name) => fs.copyFileSync(path.join(from, name), path.join(dir, name))
 for (const dir of [main, dest]) {
   fs.mkdirSync(dir, {recursive: true})
   copy(root, dir, 'LICENSE')
 }
-for (const file of ['index.d.ts', 'index.cjs', 'package.json', 'README.md']) copy(__dirname, main, file)
 copy(root, dest, 'THIRD_PARTY.md')
 fs.cpSync(path.join(root, 'licenses'), path.join(dest, 'licenses'), {recursive:true})
 for (const vendor of fs.readdirSync(path.join(root,'vendor'))) {
@@ -69,6 +69,7 @@ for (const [file, target] of [['node/addon.c',path.join(dest,'foliwarp.node')],
   }
 }
 copy(native, output, lib)
+stage(main, [dest], false)
 for (const dir of [main,dest]) {
   const args = ['pack','--ignore-scripts','--silent','--pack-destination',output]
   if (windows) run(process.execPath,[npmCli,...args],{cwd:dir,stdio:'inherit'})
