@@ -7,6 +7,8 @@ on:
 permissions:
   contents: read
   actions: read
+env:
+  FOLIWARP_TEST_NESTING: '1'
 jobs:
   smoke:
     runs-on: windows-2022

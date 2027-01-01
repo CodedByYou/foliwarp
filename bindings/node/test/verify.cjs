@@ -33,6 +33,19 @@ async function main() {
   assert.equal(esm.FoliwarpRenderer, FoliwarpRenderer)
   assert.throws(() => new FoliwarpRenderer({fonts:[font+'.missing']}))
   const r = new FoliwarpRenderer({fonts})
+  // Count the parsed tree (including the implicit html/body pair), not
+  // substrings. Errors must leave this same renderer usable.
+  const sample = '<p>Ready</p>'
+  const initial = r.render(sample)
+  const deep = '<div>'.repeat(1024) + 'nested'
+  assert.throws(() => r.render(deep), /HTML nesting/)
+  await assert.rejects(r.renderAsync(deep), /HTML nesting/)
+  assert.throws(() => r.renderPageImages(deep), /HTML nesting/)
+  assert.throws(() => r.renderImage(deep, {pagedJs: true}), /HTML nesting/)
+  assert.throws(() => r.render('<div>'.repeat(63) + 'x'), /HTML nesting/)
+  assert.ok(r.render('<div>'.repeat(62) + 'x').length)
+  assert.ok(r.render('<!--' + deep + '-->' + '<div></div>'.repeat(256) + sample).length)
+  assert.deepEqual(r.render(sample), initial)
   const html = '<!doctype html><style>@page{size:400px 300px;margin:24px}section{break-after:page}</style><section>Page 1</section><p>Page 2</p>'
   // The compatibility path can handle forced breaks differently. Compare
   // both images and PDF page counts to the previous native implementation.

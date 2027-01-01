@@ -322,6 +322,26 @@ pub(crate) fn parse_html_with_local_resources_with_link_nodes(
     system_fonts: bool,
     base_path: Option<&Path>,
 ) -> ParsedWithLocalResources {
+    // Keep the tuple contract for callers that only parse, without layout.
+    parse_document_with_links(
+        html, viewport_width, viewport_height_px, font_data, system_fonts, base_path, false,
+    ).expect("parse-only traversal has no layout limit")
+}
+
+/// Layout recurses through several engines per level. Its stack budget is
+/// smaller than the independent draw-tree walk limit, especially on host
+/// worker threads. Count actual elements, including implied html and body.
+pub(crate) const MAX_LAYOUT_DEPTH: usize = 64;
+
+pub(crate) fn parse_document_with_links(
+    html: &str,
+    viewport_width: f32,
+    viewport_height_px: u32,
+    font_data: &[Arc<fulgur_core::asset::RegisteredFont>],
+    system_fonts: bool,
+    base_path: Option<&Path>,
+    for_layout: bool,
+) -> crate::Result<ParsedWithLocalResources> {
     use std::collections::HashMap;
     use std::collections::HashSet;
 
@@ -345,7 +365,7 @@ pub(crate) fn parse_html_with_local_resources_with_link_nodes(
     // their attributes are stable, and before loading so we can filter
     // out the (wrong-media) resources that blitz's parser already
     // triggered for them.
-    let rewrites = collect_link_media_rewrites(&doc);
+    let rewrites = collect_link_media_rewrites(&doc, for_layout)?;
     let rewrite_node_ids: HashSet<usize> = rewrites.iter().map(|r| r.link_node_id).collect();
 
     // First drain: load resources that correspond to <link> elements
@@ -426,7 +446,7 @@ pub(crate) fn parse_html_with_local_resources_with_link_nodes(
         .into_iter()
         .filter(|(node_id, _)| !rewrite_node_ids.contains(node_id))
         .collect();
-    (doc, gcpm, column_css_texts, link_gcpm_by_node)
+    Ok((doc, gcpm, column_css_texts, link_gcpm_by_node))
 }
 
 // The first pass counts every byte, including a final '<' at the scan
@@ -4813,15 +4833,27 @@ pub(crate) struct LinkMediaRewrite {
 /// `<style>` elements keep the same cascade order as the original
 /// `<link>` elements — insertion order matters for stylo's origin
 /// sorting.
-pub(crate) fn collect_link_media_rewrites(doc: &HtmlDocument) -> Vec<LinkMediaRewrite> {
-    fn walk(doc: &HtmlDocument, node_id: usize, depth: usize, out: &mut Vec<LinkMediaRewrite>) {
-        if depth >= MAX_DOM_DEPTH {
-            return;
-        }
-        let Some(node) = doc.get_node(node_id) else {
-            return;
+fn collect_link_media_rewrites(
+    doc: &HtmlDocument,
+    for_layout: bool,
+) -> crate::Result<Vec<LinkMediaRewrite>> {
+    // This is the first DOM walk. Keep one sibling iterator per level
+    // instead of recursing on the host stack or queueing a wide table.
+    let mut out = Vec::new();
+    let mut levels = Vec::with_capacity(16);
+    levels.push(doc.root_node().children.iter());
+    while let Some(siblings) = levels.last_mut() {
+        let Some(&node_id) = siblings.next() else {
+            levels.pop();
+            continue;
         };
+        let Some(node) = doc.get_node(node_id) else { continue };
         if let Some(el) = node.element_data() {
+            if for_layout && levels.len() > MAX_LAYOUT_DEPTH {
+                return Err(crate::Error::HtmlParse(format!(
+                    "HTML nesting exceeds {MAX_LAYOUT_DEPTH} element levels"
+                )));
+            }
             if el.name.local.as_ref() == "link" {
                 let rel_ok = get_attr(el, "rel")
                     .map(|rel| {
@@ -4841,15 +4873,11 @@ pub(crate) fn collect_link_media_rewrites(doc: &HtmlDocument) -> Vec<LinkMediaRe
                 }
             }
         }
-        for &child in &node.children {
-            walk(doc, child, depth + 1, out);
+        if !node.children.is_empty() {
+            levels.push(node.children.iter());
         }
     }
-
-    let mut out = Vec::new();
-    let root = doc.root_element().id;
-    walk(doc, root, 0, &mut out);
-    out
+    Ok(out)
 }
 
 /// Escape a URL so it can appear inside a CSS `url("...")` literal.
@@ -8410,7 +8438,7 @@ mod tests {
             </head><body><p>hi</p></body></html>
         "#;
         let doc = parse(html, 800.0, &[]);
-        let rewrites = collect_link_media_rewrites(&doc);
+        let rewrites = collect_link_media_rewrites(&doc, true).unwrap();
 
         // a.css and e.css should be rewritten. f.css has `rel="alternate stylesheet"`
         // which tokenizes to ["alternate", "stylesheet"]; since "stylesheet" is a
@@ -8628,7 +8656,7 @@ mod tests {
             </head><body><p>hi</p></body></html>
         "#;
         let mut doc = parse(html, 800.0, &[]);
-        let rewrites = collect_link_media_rewrites(&doc);
+        let rewrites = collect_link_media_rewrites(&doc, true).unwrap();
         assert_eq!(rewrites.len(), 1);
         let original_link_node_id = rewrites[0].link_node_id;
 
