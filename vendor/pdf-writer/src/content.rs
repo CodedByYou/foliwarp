@@ -1051,6 +1051,30 @@ impl Content {
         MarkContent::start(op)
     }
 
+    /// Begin a replacement-text span without allocating a temporary UTF-16
+    /// string. Escape both bytes of each code unit, including surrogate pairs.
+    pub fn begin_actual_text(&mut self, text: &str) {
+        let buf = &mut self.buf;
+        buf.reserve(32 + 2 * text.len());
+        buf.extend(b"/Span<</ActualText(\xfe\xff");
+        let mut len = 2;
+        for unit in text.encode_utf16() {
+            len += 2;
+            for byte in unit.to_be_bytes() {
+                match byte {
+                    b'(' | b')' | b'\\' => buf.extend(&[b'\\', byte]),
+                    b'\r' => buf.extend(b"\\r"),
+                    b'\n' => buf.extend(b"\\n"),
+                    _ => buf.push(byte),
+                }
+            }
+        }
+        buf.extend(b")>>BDC\n");
+        buf.limits.register_name_len(b"ActualText".len());
+        buf.limits.register_dict_entries(1);
+        buf.limits.register_str_len(len);
+    }
+
     /// `EMC`: End a marked-content sequence. PDF 1.2+.
     #[inline]
     pub fn end_marked_content(&mut self) -> &mut Self {
