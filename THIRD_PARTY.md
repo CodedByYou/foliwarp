@@ -19,6 +19,10 @@ Blitz includes Mozilla resources. See the [MPL 2.0](licenses/MPL-2.0.txt) and th
 
 Chromium provided the print reference. [Napkin Canvas](https://github.com/rassul-red/napkin-canvas) supplied layout cases for comparisons ([MIT notice](licenses/Napkin-Canvas.txt)).
 
-## Five Pixels
+## The Progress Bar
+
+The [launch film](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/The-Progress-Bar.mp4), captions and cover image are separate from the software license. The film uses the Paper & Co. benchmark documents.
+
+## Five Pixels (archived)
 
 The film and its still are separate from the software license. The production used [Bloodshot](https://github.com/anomalyco/bloodshot) ([MIT notice](licenses/Bloodshot.txt)) and [Baku](https://github.com/anomalyco/baku). Earth imagery courtesy of Reto Stöckli, NASA Earth Observatory, [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-topography-bathymetry/). Narration and original music were generated with Sound.

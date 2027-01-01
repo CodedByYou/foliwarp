@@ -385,14 +385,15 @@ impl Engine {
         // default browser styles even though their content resolved
         // correctly.
         let (mut doc, link_gcpm, link_column_css, link_gcpm_by_node) =
-            crate::blitz_adapter::parse_html_with_local_resources_with_link_nodes(
+            crate::blitz_adapter::parse_document_with_links(
                 html,
                 self.config.content_width().as_pt().in_px().to_f32(),
                 self.config.page_height().as_pt().in_px().to_f32() as u32,
                 fonts,
                 self.system_fonts,
                 self.base_path.as_deref(),
-            );
+                true,
+            )?;
         #[cfg(feature = "chrome-print")]
         if let Some(assets) = self.assets.as_ref().filter(|a| !a.images.is_empty()) {
             // Registered assets bypass the network loader. Read headers only.

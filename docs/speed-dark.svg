@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 304" width="800" height="304" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<text x="0" y="18" font-size="17" font-weight="600" fill="#f0f6fc">Time to turn HTML into a PDF</text>
+<text x="800" y="18" text-anchor="end" font-size="13" fill="#9198a1">Shorter is better</text>
+<text x="0" y="60" font-size="14" font-weight="600" fill="#f0f6fc">Invoice<tspan dx="8" font-weight="400" fill="#9198a1">1 page</tspan></text>
+<text x="800" y="60" text-anchor="end" font-size="14" font-weight="600" fill="#f0f6fc">224× faster</text>
+<text x="100" y="86" text-anchor="end" font-size="13" fill="#9198a1">Foliwarp</text>
+<path fill="#1fc7ab" d="M112 72h1.00a1.00 1.00 0 0 1 1.00 1.00v16.00a1.00 1.00 0 0 1 -1.00 1.00H112z"/>
+<text x="122.0" y="86" font-size="13" fill="#f0f6fc">0.128 ms</text>
+<text x="100" y="110" text-anchor="end" font-size="13" fill="#9198a1">Chrome 159</text>
+<path fill="#565f6b" d="M112 96h21.90a4.00 4.00 0 0 1 4.00 4.00v10.00a4.00 4.00 0 0 1 -4.00 4.00H112z"/>
+<text x="145.9" y="110" font-size="13" fill="#f0f6fc">28.73 ms</text>
+<path d="M111.5 68V118" stroke="#3d444d"/>
+<text x="0" y="150" font-size="14" font-weight="600" fill="#f0f6fc">4,301 orders<tspan dx="8" font-weight="400" fill="#9198a1">101 pages</tspan></text>
+<text x="800" y="150" text-anchor="end" font-size="14" font-weight="600" fill="#f0f6fc">84× faster</text>
+<text x="100" y="176" text-anchor="end" font-size="13" fill="#9198a1">Foliwarp</text>
+<path fill="#1fc7ab" d="M112 162h1.25a1.25 1.25 0 0 1 1.25 1.25v15.51a1.25 1.25 0 0 1 -1.25 1.25H112z"/>
+<text x="122.5" y="176" font-size="13" fill="#f0f6fc">2.77 ms</text>
+<text x="100" y="200" text-anchor="end" font-size="13" fill="#9198a1">Chrome 159</text>
+<path fill="#565f6b" d="M112 186h206.23a4.00 4.00 0 0 1 4.00 4.00v10.00a4.00 4.00 0 0 1 -4.00 4.00H112z"/>
+<text x="330.2" y="200" font-size="13" fill="#f0f6fc">233 ms</text>
+<path d="M111.5 158V208" stroke="#3d444d"/>
+<text x="0" y="240" font-size="14" font-weight="600" fill="#f0f6fc">10,000 orders<tspan dx="8" font-weight="400" fill="#9198a1">233 pages</tspan></text>
+<text x="800" y="240" text-anchor="end" font-size="14" font-weight="600" fill="#f0f6fc">102× faster</text>
+<text x="100" y="266" text-anchor="end" font-size="13" fill="#9198a1">Foliwarp</text>
+<path fill="#1fc7ab" d="M112 252h2.74a2.74 2.74 0 0 1 2.74 2.74v12.52a2.74 2.74 0 0 1 -2.74 2.74H112z"/>
+<text x="125.5" y="266" font-size="13" fill="#f0f6fc">6.08 ms</text>
+<text x="100" y="290" text-anchor="end" font-size="13" fill="#9198a1">Chrome 159</text>
+<path fill="#565f6b" d="M112 276h556.00a4.00 4.00 0 0 1 4.00 4.00v10.00a4.00 4.00 0 0 1 -4.00 4.00H112z"/>
+<text x="680.0" y="290" font-size="13" fill="#f0f6fc">621 ms</text>
+<path d="M111.5 248V298" stroke="#3d444d"/>
+</svg>

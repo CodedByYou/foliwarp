@@ -2,19 +2,16 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const {execFileSync: run} = require('node:child_process')
-const pkg = require('./package.json')
 const root = path.resolve(__dirname, '../..')
 const [native, output] = process.argv.slice(2).map(s => path.resolve(s))
 const dest = path.join(output, 'prebuild')
 const main = path.join(output, 'wrapper')
 const windows = process.platform === 'win32'
 const linux = process.platform === 'linux'
-const id = 'foliwarp-' + process.platform + '-' + process.arch + (linux ? '-gnu' : '')
-if (!fs.readFileSync(path.join(__dirname,'index.cjs'),'utf8').includes("const version = '"+pkg.version+"'"))
-  throw Error('Loader version out of sync')
-const {stage, libs} = require('./bundle.cjs')
-if (!Object.hasOwn(libs, id.slice(pkg.name.length + 1))) throw Error('Unsupported platform')
-const lib = windows ? 'foliwarp_native.dll' : linux ? 'libfoliwarp_native.so' : 'libfoliwarp_native.dylib'
+const id = process.platform + '-' + process.arch + (linux ? '-gnu' : '')
+const {stage, libs, nativeVersion, writeNativeMetadata} = require('./bundle.cjs')
+if (!Object.hasOwn(libs, id)) throw Error('Unsupported platform')
+const lib = libs[id]
 const copy = (from, dir, name) => fs.copyFileSync(path.join(from, name), path.join(dir, name))
 for (const dir of [main, dest]) {
   fs.mkdirSync(dir, {recursive: true})
@@ -35,11 +32,7 @@ fs.mkdirSync(path.join(dest, 'vendor/krilla/icc'), {recursive:true})
 copy(root, dest, 'vendor/krilla/icc/LICENSE')
 copy(native, dest, lib)
 copy(native, dest, 'Notices.txt')
-const bin = { name: id, version: pkg.version, license: pkg.license, author: pkg.author,
-  repository: pkg.repository, description: 'Native library for ' + pkg.name + ' on ' + id.slice(9),
-  main:'./foliwarp.node', engines:pkg.engines, os:[process.platform], cpu:[process.arch],
-  ...(linux ? {libc:['glibc']} : {}) }
-fs.writeFileSync(path.join(dest,'package.json'), JSON.stringify(bin, null, 2)+'\n')
+writeNativeMetadata(dest, id)
 const include = path.join(root, 'bindings/native/include')
 const npmCli = process.env.npm_execpath || path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')
 if (windows) {
@@ -47,7 +40,7 @@ if (windows) {
   const symbols = [...fs.readFileSync(path.join(include,'foliwarp.h'),'utf8')
     .matchAll(/^(?:uint32_t|int32_t|void) (fw_\w+)\(/gm)].map(m => m[1])
   fs.writeFileSync(path.join(output,'exports.def'), ['LIBRARY '+lib,'EXPORTS',...symbols,''].join('\n'))
-  fs.writeFileSync(path.join(output,'fw-version.h'), '#define FW_NPM_VERSION '+JSON.stringify(pkg.version)+'\n')
+  fs.writeFileSync(path.join(output,'fw-version.h'), '#define FW_NPM_VERSION '+JSON.stringify(nativeVersion)+'\n')
   run('lib.exe', ['/nologo','/machine:x64','/def:exports.def','/out:fw.lib'], {cwd:output,stdio:'inherit'})
 }
 for (const [file, target] of [['node/addon.c',path.join(dest,'foliwarp.node')],
@@ -62,7 +55,7 @@ for (const [file, target] of [['node/addon.c',path.join(dest,'foliwarp.node')],
       '/IMPLIB:'+path.basename(target)+'.lib','fw.lib',path.join(sdk,'x64/node.lib')],
       {cwd:output,stdio:'inherit'})
   } else {
-    run('cc', ['-O3','-fPIC','-fvisibility=hidden','-DNAPI_VERSION=8','-DFW_NPM_VERSION='+JSON.stringify(pkg.version),
+    run('cc', ['-O3','-fPIC','-fvisibility=hidden','-DNAPI_VERSION=8','-DFW_NPM_VERSION='+JSON.stringify(nativeVersion),
       '-I'+path.resolve(process.execPath,'../../include/node'), '-I'+include,
       ...(linux ? ['-shared','-Wl,-rpath,$ORIGIN'] : ['-bundle','-undefined','dynamic_lookup','-Wl,-rpath,@loader_path']),
       source,'-L'+dest,'-lfoliwarp_native','-o',target], {stdio:'inherit'})

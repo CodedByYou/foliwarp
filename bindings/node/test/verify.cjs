@@ -1,6 +1,17 @@
 'use strict'
 const assert = require('node:assert/strict')
 const { FoliwarpRenderer } = require('foliwarp')
+// An offline install of the two local tarballs must exercise the same loader
+// as a registry install. Never ship a second copy inside the JS package.
+const fs = require('node:fs')
+const path = require('node:path')
+const wrapper = path.dirname(require.resolve('foliwarp'))
+const manifest = require('foliwarp/package.json')
+const target = process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
+const native = '@codedbyyou/foliwarp-' + target
+assert.equal(fs.existsSync(path.join(wrapper, 'prebuilds')), false)
+const fromWrapper = require('node:module').createRequire(require.resolve('foliwarp'))
+assert.equal(fromWrapper(native).version, manifest.optionalDependencies[native])
 const { cases } = require('./input.cjs')
 const { execFileSync } = require('node:child_process')
 const { resolve } = require('node:path')
@@ -22,6 +33,19 @@ async function main() {
   assert.equal(esm.FoliwarpRenderer, FoliwarpRenderer)
   assert.throws(() => new FoliwarpRenderer({fonts:[font+'.missing']}))
   const r = new FoliwarpRenderer({fonts})
+  // Count the parsed tree (including the implicit html/body pair), not
+  // substrings. Errors must leave this same renderer usable.
+  const sample = '<p>Ready</p>'
+  const initial = r.render(sample)
+  const deep = '<div>'.repeat(1024) + 'nested'
+  assert.throws(() => r.render(deep), /HTML nesting/)
+  await assert.rejects(r.renderAsync(deep), /HTML nesting/)
+  assert.throws(() => r.renderPageImages(deep), /HTML nesting/)
+  assert.throws(() => r.renderImage(deep, {pagedJs: true}), /HTML nesting/)
+  assert.throws(() => r.render('<div>'.repeat(63) + 'x'), /HTML nesting/)
+  assert.ok(r.render('<div>'.repeat(62) + 'x').length)
+  assert.ok(r.render('<!--' + deep + '-->' + '<div></div>'.repeat(256) + sample).length)
+  assert.deepEqual(r.render(sample), initial)
   const html = '<!doctype html><style>@page{size:400px 300px;margin:24px}section{break-after:page}</style><section>Page 1</section><p>Page 2</p>'
   // The compatibility path can handle forced breaks differently. Compare
   // both images and PDF page counts to the previous native implementation.

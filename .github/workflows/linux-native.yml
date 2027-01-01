@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  FOLIWARP_TEST_NESTING: '1'
 jobs:
   build:
     strategy:
@@ -127,7 +129,7 @@ jobs:
             10.0.x
       - name: Restore and run a local Linux package
         run: |
-          v=0.1.1-preview.8-linux.1
+          v=0.1.1-preview.9-linux.1
           dotnet pack bindings/dotnet/Foliwarp -c Release -o packages -p:PackageVersion=$v "-p:${{ matrix.property }}=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
           for app in ImageSmoke StreamSmoke; do
             dotnet build bindings/dotnet/$app -c Release -p:FoliwarpTestVersion=$v --source "$PWD/packages" --source https://api.nuget.org/v3/index.json
