@@ -2,32 +2,141 @@
 
 # Foliwarp
 
-**HTML and CSS in. A PDF out. No browser.**
+**HTML and CSS to PDF, without a browser.**
 
-Print invoices, statements and reports from HTML templates. Foliwarp’s Rust engine runs inside your Node.js or .NET application.
+A Rust print engine that runs inside your .NET or Node.js app.
 
+[![Current preview](https://img.shields.io/badge/release-0.1.1--preview.9-5341e8)](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.9)
+[![NuGet](https://img.shields.io/nuget/vpre/Foliwarp?label=NuGet&color=008f7a)](https://www.nuget.org/packages/Foliwarp)
 [![npm](https://img.shields.io/npm/v/foliwarp?label=npm&color=008f7a)](https://www.npmjs.com/package/foliwarp)
-[![NuGet](https://img.shields.io/nuget/vpre/Foliwarp?label=nuget&color=008f7a)](https://www.nuget.org/packages/Foliwarp)
 [![MIT license](https://img.shields.io/badge/license-MIT-59636e)](LICENSE)
 
-[Quick start](#quick-start) · [Speed](#speed) · [Pixel check](#every-pixel-checked) · [Limits](#know-before-you-ship) · [Docs](#documentation)
+**7,252 invoices/s** · **34,800 pages/s** on a 233-page report · **0 differing pixels** vs. Chrome on 335 pages
 
-[![Watch The Progress Bar — Foliwarp renders 233 pages in 6.08 ms](docs/film.jpg)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/The-Progress-Bar.mp4)
-
-[▶ The Progress Bar · 1:56](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/The-Progress-Bar.mp4) · [English subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/Foliwarp.srt)
+[Warm benchmarks on Apple M5](#speed) · [.NET](#net) · [Node.js](#nodejs) · [Pixel comparisons](#every-pixel-checked) · [Limits](#know-before-you-ship) · [Docs](#documentation)
 
 </div>
 
-**10,000 orders. 233 pages. 6.08 ms.** Headless Chrome 159 took 620.99 ms to print the same HTML. Both engines were warm, running one job at a time on an Apple M5.
+https://github.com/user-attachments/assets/91884fa4-3757-414f-9bfd-0f12ad7677ab
+
+<div align="center">
+
+**The Progress Bar** · 1:56 · [Download 1080p](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/The-Progress-Bar.mp4) · [English subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.1-preview.9/Foliwarp.srt)
+
+</div>
+
+## Speed
+
+### .NET 8 on Windows x64
+
+**1,316 PDFs per second** with six callers sharing one warm renderer. The workload mixed six equally weighted templates, from a narrow receipt to a 10,000-row report. The median peak working set for the whole process was **147.4 MiB**.
+
+<details>
+<summary>Windows results by template</summary>
+
+| Document | Median | p95 |
+| --- | ---: | ---: |
+| A4 invoice | 0.45 ms | 1.01 ms |
+| Narrow receipt | 0.43 ms | 0.87 ms |
+| Arabic invoice | 0.55 ms | 0.98 ms |
+| Credit note | 0.44 ms | 0.82 ms |
+| 1,200-row statement | 3.60 ms | 6.33 ms |
+| 10,000-row report | 15.33 ms | 24.23 ms |
+
+Six batches of 432 PDFs each, with one shared renderer and six callers. Throughput and peak working set are medians across batches. Each template contributed 432 timings. The test ran in process and excluded IIS, HTTP and database work.
+
+</details>
+
+### Foliwarp vs. Chrome 159 on Apple M5
+
+**10,000 orders. 233 pages. 6.08 ms.** In a separate Node.js benchmark, we printed one document at a time with both engines warm. Foliwarp averaged **149.4 reports per second** on the largest table, or about **34,800 pages per second**.
+
+| Document | Foliwarp median | Chrome median | Foliwarp peak | Chrome peak |
+| --- | ---: | ---: | ---: | ---: |
+| Invoice · 1 page | **0.128 ms** | 28.73 ms | **19.2 MiB** | 256.8 MiB |
+| 4,301 orders · 101 pages | **2.77 ms** | 233.13 ms | **22.5 MiB** | 1,509 MiB |
+| 10,000 orders · 233 pages | **6.08 ms** | 620.99 ms | **28.6 MiB** | 5,319 MiB |
+
+The two-item invoice ran at **7,252 PDFs/s** in Foliwarp and **34 PDFs/s** in Chrome. Peak memory includes Node.js and all child processes over repeated renders.
+
+**All 335 pages matched Chrome pixel for pixel** in PDFium at 96, 144, 300 and 600 DPI. [See the comparisons](#every-pixel-checked) · [Reproduce the benchmark](benchmarks/print/README.md)
+
+<details>
+<summary>Speed chart, p95, CPU, file sizes and test setup</summary>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
   <img src="docs/speed-light.svg" width="800" alt="Median time to PDF, Foliwarp versus Chrome 159. One page took 0.128 vs 28.73 ms, 101 pages took 2.77 vs 233.13 ms, and 233 pages took 6.08 vs 620.99 ms.">
 </picture>
 
-Across those three documents, **all 335 pages matched Chrome pixel for pixel** in PDFium at four resolutions. [See the comparisons](#every-pixel-checked) or [run the benchmark](benchmarks/print/README.md).
+Each pair shows **Foliwarp** / Chrome 159.
+
+| Metric | Invoice | 101 pages | 233 pages |
+| --- | ---: | ---: | ---: |
+| Warm p95 | **0.186** / 33.74 ms | **3.34** / 254.52 ms | **8.79** / 685.30 ms |
+| CPU per PDF | **0.133** / 24.62 ms | **4.04** / 260.37 ms | **9.04** / 726.78 ms |
+| PDFs per second, one at a time | **7,252** / 34 | **351** / 4.3 | **149** / 1.6 |
+| File size | **31.7** / 58.5 KB | **157** / 174 KB | **344** / 380 KB |
+
+We timed the [preview.8 npm package](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8) using Node.js 24.19.0 on macOS. Preview.9 produced byte-identical PDFs for these three documents.
+
+Each call submitted fresh HTML with the same fonts to a reused renderer or an open headless Chrome 159.0.8154.113 tab. Timing ended when the PDF reached Node. This includes browser communication and excludes HTML generation, HTTP and disk writes.
+
+- **Templates.** The [invoice](benchmarks/print/invoice.html) has two items. Both [order tables](benchmarks/print/generate.py) use four fixed-width columns and short labels. Test your own templates before sizing a server.
+- **Memory.** We sampled Node and its child processes during repeated renders. The table reports the median of three observed peaks for each workload.
+- **Startup.** In an already running Node process, the first invoice took a median of 3.64 ms with a new Foliwarp renderer and 312.60 ms with a fresh browser. [The measurement notes](benchmarks/print/README.md#first-pdf-and-resource-use) include the initial 1.31 s Foliwarp outlier.
+
+[Raw timings](benchmarks/print/results/measurements.jsonl) · [CPU and memory methodology](benchmarks/print/README.md#first-pdf-and-resource-use) · [Earlier CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
+
+</details>
 
 ## Quick start
+
+### .NET
+
+Install one package per application. In Visual Studio, enable **Include prerelease**.
+
+```sh
+dotnet add package Foliwarp --version 0.1.1-preview.9
+```
+
+<details>
+<summary>Deploying to one platform? The Windows x64 package is 9.30 MB.</summary>
+
+Replace `Foliwarp` in the command above with your deployment package. The C# API stays the same.
+
+| Target | NuGet package | Download |
+| --- | --- | ---: |
+| Windows x64 | [Foliwarp.win-x64](https://www.nuget.org/packages/Foliwarp.win-x64/0.1.1-preview.9) | 9.30 MB |
+| Linux x64 | [Foliwarp.linux-x64](https://www.nuget.org/packages/Foliwarp.linux-x64/0.1.1-preview.9) | 8.89 MB |
+| Linux ARM64 | [Foliwarp.linux-arm64](https://www.nuget.org/packages/Foliwarp.linux-arm64/0.1.1-preview.9) | 8.19 MB |
+| Apple silicon | [Foliwarp.osx-arm64](https://www.nuget.org/packages/Foliwarp.osx-arm64/0.1.1-preview.9) | 7.85 MB |
+| All four platforms | [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) | 33.91 MB |
+
+</details>
+
+In a .NET 8 or 10 ASP.NET Core project, put this in `Program.cs` and request `/invoice/123`.
+
+```csharp
+using Foliwarp;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton(_ => new FoliwarpRenderer());
+var app = builder.Build();
+
+app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
+    HttpResponse response, CancellationToken cancel) =>
+{
+    response.ContentType = "application/pdf";
+    await renderer.RenderToAsync($"<!doctype html><h1>Invoice {id}</h1>", response.Body, cancel);
+});
+
+app.Run();
+```
+
+The application owns the singleton and disposes it at shutdown. Each request writes its PDF directly to the response. For .NET Framework 4.8 on Windows x64, see the [classic ASP.NET example](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet).
+
+[.NET guide](bindings/dotnet/README.md) · [ASP.NET Core in production](docs/aspnet-core.md)
 
 ### Node.js
 
@@ -60,97 +169,34 @@ try {
 
 npm selects the native build for your platform, so keep optional dependencies enabled. Each preview.9 download is under 10 MB. [Node.js and TypeScript guide](bindings/node/README.md)
 
-### .NET
-
-**The Windows x64 NuGet package is 9.30 MB.** Install one package per application. All five packages expose the same C# API.
-
-| Target | NuGet package | Download |
-| --- | --- | ---: |
-| Windows x64 | [Foliwarp.win-x64](https://www.nuget.org/packages/Foliwarp.win-x64/0.1.1-preview.9) | 9.30 MB |
-| Linux x64 | [Foliwarp.linux-x64](https://www.nuget.org/packages/Foliwarp.linux-x64/0.1.1-preview.9) | 8.89 MB |
-| Linux ARM64 | [Foliwarp.linux-arm64](https://www.nuget.org/packages/Foliwarp.linux-arm64/0.1.1-preview.9) | 8.19 MB |
-| Apple silicon | [Foliwarp.osx-arm64](https://www.nuget.org/packages/Foliwarp.osx-arm64/0.1.1-preview.9) | 7.85 MB |
-| All four platforms | [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) | 33.91 MB |
-
-In Visual Studio, select **Include prerelease**, or use the CLI. For a single target, replace `Foliwarp` with the package name above.
-
-```sh
-dotnet add package Foliwarp --version 0.1.1-preview.9
-```
-
-In a .NET 8 or 10 ASP.NET Core project, put this in `Program.cs` and request `/invoice/123`.
-
-```csharp
-using Foliwarp;
-
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSingleton(_ => new FoliwarpRenderer());
-var app = builder.Build();
-
-app.MapGet("/invoice/{id:int}", async (int id, FoliwarpRenderer renderer,
-    HttpResponse response, CancellationToken cancel) =>
-{
-    response.ContentType = "application/pdf";
-    await renderer.RenderToAsync($"<!doctype html><h1>Invoice {id}</h1>", response.Body, cancel);
-});
-
-app.Run();
-```
-
-The application owns the singleton and disposes it at shutdown. Each request writes its PDF directly to the response. For .NET Framework 4.8 on Windows x64, see the [classic ASP.NET example](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet).
-
-[.NET guide](bindings/dotnet/README.md) · [ASP.NET Core in production](docs/aspnet-core.md)
-
-### Other ways to use Foliwarp
-
-[Command line](docs/guide.md#command-line) · [Rust](docs/guide.md#rust) · [Python](bindings/python/README.md) · [Go](bindings/README.md#go) · [C](bindings/README.md). See each guide for build instructions.
-
 ### Reuse the renderer on a server
 
 Create **one renderer per font set** at startup. It can handle concurrent requests. Keep it alive until shutdown, and supply the same font files on every host so a system font substitution won't change a line or page break.
-
-```js
-const renderer = new FoliwarpRenderer({ fonts: ['./Regular.ttf', './Bold.ttf'] })
-```
 
 ```csharp
 builder.Services.AddSingleton(_ => new FoliwarpRenderer("Regular.ttf", "Bold.ttf"));
 ```
 
+```js
+const renderer = new FoliwarpRenderer({ fonts: ['./Regular.ttf', './Bold.ttf'] })
+```
+
+### Other ways to use Foliwarp
+
+[Command line](docs/guide.md#command-line) · [Rust](docs/guide.md#rust) · [Python](bindings/python/README.md) · [Go](bindings/README.md#go) · [C](bindings/README.md). See each guide for build instructions.
+
 ## Output options
 
-| You want | Node.js | .NET |
+| You want | .NET | Node.js |
 | --- | --- | --- |
-| A PDF in memory | `render`, `renderAsync` | `Render` |
-| A PDF written straight to a file or web response | — | `RenderTo`, `RenderToAsync` |
-| A PDF written into a buffer you reuse | `renderInto` | — |
-| One PNG per page | `renderPageImages` | `RenderPageImages` |
-| The whole document as one tall PNG | `renderImage` | `RenderImage` |
-| Paged.js-compatible styles | `{ pagedJs: true }` | `RenderPagedJs*` methods |
+| A PDF in memory | `Render` | `render`, `renderAsync` |
+| A PDF written straight to a file or web response | `RenderTo`, `RenderToAsync` | — |
+| A PDF written into a buffer you reuse | — | `renderInto` |
+| One PNG per page | `RenderPageImages` | `renderPageImages` |
+| The whole document as one tall PNG | `RenderImage` | `renderImage` |
+| Paged.js-compatible styles | `RenderPagedJs*` methods | `{ pagedJs: true }` |
 
 `RenderToAsync` needs .NET 8 or .NET 10. PNGs use the same page layout as the PDF, so they work well as previews. Paged.js support covers [part of its CSS conventions](bindings/dotnet/README.md#paged-media) and runs no scripts.
-
-## Speed
-
-Each pair shows **Foliwarp** / Chrome 159. The timed runs used the [published preview.8 npm package](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8). Preview.9 produced byte-identical PDFs for all three inputs.
-
-| | Invoice, 1 page | 4,301 orders, 101 pages | 10,000 orders, 233 pages |
-| --- | ---: | ---: | ---: |
-| Warm median | **0.128** / 28.73 ms | **2.77** / 233.13 ms | **6.08** / 620.99 ms |
-| Warm p95 | **0.186** / 33.74 ms | **3.34** / 254.52 ms | **8.79** / 685.30 ms |
-| CPU per PDF | **0.133** / 24.62 ms | **4.04** / 260.37 ms | **9.04** / 726.78 ms |
-| Process tree peak | **19.2** / 256.8 MiB | **22.5** / 1,509 MiB | **28.6** / 5,319 MiB |
-| PDFs per second, one at a time | **7,252** / 34 | **351** / 4.3 | **149** / 1.6 |
-| File size | **31.7** / 58.5 KB | **157** / 174 KB | **344** / 380 KB |
-
-On an Apple M5 with Node.js 24.19.0, we sent fresh HTML and the same fonts to a reused renderer or an open headless Chrome 159.0.8154.113 tab. The timer stopped when the PDF reached Node. It includes browser communication and excludes HTML generation, HTTP and disk writes.
-
-- **Templates.** The [invoice](benchmarks/print/invoice.html) has two items. Both [order tables](benchmarks/print/generate.py) use four fixed-width columns and short labels. Test your own templates before sizing a server.
-- **Memory.** We sampled Node and its child processes during repeated renders. The table reports the median of three observed peaks for each workload.
-- **Startup.** In an already running Node process, the first invoice took a median of 3.64 ms with a new Foliwarp renderer and 312.60 ms with a fresh browser. [The measurement notes](benchmarks/print/README.md#first-pdf-and-resource-use) include the initial 1.31 s Foliwarp outlier.
-- **Six concurrent callers.** In a separate Windows x64 test, one warm renderer on .NET 8 delivered **1,316 PDFs per second** across an equal mix of invoices, receipts, Arabic invoices, credit notes, 1,200-row statements and 10,000-row reports. This was an in-process test, excluding IIS and network time.
-
-[Run it yourself](benchmarks/print/README.md) · [Raw timings](benchmarks/print/results/measurements.jsonl) · [Older CLI, .NET and Go numbers](bindings/BENCHMARKS.md)
 
 ## Every pixel checked
 
@@ -206,8 +252,8 @@ Chrome is the reference for our tests. Rendering requires no browser process.
 
 | Guide | What's inside |
 | --- | --- |
-| [Node.js](bindings/node/README.md) | Setup, every method, system requirements |
 | [.NET](bindings/dotnet/README.md) | ASP.NET Core, .NET Framework, streams, page images, batch jobs |
+| [Node.js](bindings/node/README.md) | Setup, every method, system requirements |
 | [ASP.NET Core in production](docs/aspnet-core.md) | Concurrency limits, IIS memory, common traps |
 | [Command line, Rust, fonts and templates](docs/guide.md) | Building from source, batches, font formats, debugging templates |
 | [Python](bindings/python/README.md) · [Go, C and native builds](bindings/README.md) | Using the native library directly |
