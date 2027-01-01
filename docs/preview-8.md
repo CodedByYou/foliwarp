@@ -1,8 +1,10 @@
 # Foliwarp 0.1.1-preview.8 candidate
 
+**Release held.** The default plain-text check still fails on both tested Poppler versions.
+
 ## What changed
 
-* **Arabic copy and search.** When multiple glyphs paint a single source cluster, the writer maps the advancing glyph and records one logical replacement for the run. Mixed lines can now carry the original text across visual runs, including Latin labels and Arabic-Indic digits. The painting order stays unchanged.
+* **Arabic copy and search.** When multiple glyphs paint a single source cluster, the writer maps the advancing glyph and records one logical replacement for the run. Mixed lines can now carry the original text across visual runs, including Latin labels and Arabic-Indic digits. The writer serializes logical replacements directly as escaped UTF-16BE strings. It reuses already verified character IDs for contiguous RTL runs on one baseline and keeps the original glyph order and positions.
 * **Large inputs.** Eligible file-backed tables use an incremental reader. The Rust and C APIs also offer [progressive output](memory-streaming.md#progressive-pdf-output) to a discardable destination. A failed render may leave a partial PDF. Use the ordinary API when the response must be atomic.
 * **Repeated work.** The page compressor reuses the same comparison bytes until it finds a longer match. This preserves the search order and encoded output. Renderers also share immutable font resources. Custom fonts and complex CSS continue through the general layout path when a specialization cannot prove eligibility.
 * **Packages.** The Node.js binding ships TypeScript declarations. It requires a matching native package. Build the native library and wrapper from the same source revision. Existing .NET streaming methods retain their contract.
@@ -23,12 +25,13 @@ On Apple silicon, the test uses 19 strings with each of two Noto Sans Arabic ver
 | PDFium | 19/19 | 19/19 |
 | Poppler word records | 19/19 | 19/19 |
 | Plain `pdftotext` 26.02.0 | 0/19 | 0/19 |
+| Plain `pdftotext` 26.12.0 | 0/19 | 0/19 |
 
 These counts compare exact Unicode strings. Results depend on the font and reader. For example, a separate check of `السلام ABC 45` returned `السلام 45 ABC` in PDFKit on both fonts. Selection may cover a whole replacement span. These checks do not establish PDF/UA compliance. Request tags explicitly in the Rust builder and verify reading order with your target assistive technology.
 
 ### Extracting Arabic with stock Poppler
 
-**Check your extraction pipeline before upgrading.** Plain UTF-8 output from `pdftotext` 26.02.0 reorders text already stored in logical order. Even after removing directional controls, the default command returned none of the 19 source strings on either font. The prior candidate recovered 15 on 2.009 and four on 2.013 with this command. The [Python example](../examples/poppler_text.py) reads the same tool’s word records before the extra direction pass. It recovered all 38 source strings.
+**Check your extraction pipeline before upgrading.** Plain UTF-8 output from `pdftotext` 26.02.0 and 26.12.0 reorders text already stored in logical order. Even after removing directional controls, the default command returned none of the 19 source strings on either font. An earlier build on 26.02.0 recovered 15 on 2.009 and four on 2.013 with this command. The [Python example](../examples/poppler_text.py) reads the same tool’s word records before the extra direction pass. It recovered all 38 source strings.
 
 ```sh
 python3 examples/poppler_text.py report.pdf > report.txt
@@ -41,9 +44,11 @@ Use `pdftotext -bbox-layout report.pdf report.xhtml` for the original word boxes
 Set `FOLIWARP_LIBRARY` to the native renderer and `FOLIWARP_FONT` to IBM Plex Sans Regular. From the repository root, run the command below with Python, curl and Poppler installed. It downloads both public test fonts into a temporary directory and verifies their SHA-256 digests. Install `pypdfium2` to include PDFium. On macOS with Swift installed, the test also checks PDFKit.
 
 ```sh
-python3 bindings/python/check_arabic.py
+python3 bindings/python/check_arabic.py --require-plain
 ```
+
+The release check includes the unmodified `pdftotext` command. It ignores directional embedding controls but compares Arabic letters, marks, digits and spaces in source order. For example, a single ligature with the source `لا` (U+0644 U+0627) comes back as `ال` (U+0627 U+0644). Reversing the replacement text breaks PDFium and Poppler word extraction. Running the script without `--require-plain` is useful for isolating other reader failures.
 
 ## Scope of verification
 
-The [reproducible print benchmark](../benchmarks/print/README.md) uses original HTML. Its pixel check compares against Chrome 159.0.8154.113 under PDFium. A separate local regression run compared 1,844 inputs to earlier Foliwarp output. Of these, 1,816 were byte-identical. The other 28 matched visually when rasterized with PDFium, Poppler and Quartz at 96, 144, 300 and 600 DPI. These tests measure appearance. Reading order, tagging, PDF bytes and performance are separate checks.
+The [reproducible print benchmark](../benchmarks/print/README.md) uses original HTML. Its pixel check compares against Chrome 159.0.8154.113 under PDFium. A separate local regression run compared 1,844 inputs to earlier Foliwarp output. Of these, 1,813 were byte-identical to the previous preview.8 candidate. The other 31 matched visually when rasterized with PDFium, Poppler and Quartz at 96, 144, 300 and 600 DPI. These tests measure appearance. Reading order, tagging, PDF bytes and performance are separate checks.

@@ -135,6 +135,19 @@ class BindingTests(unittest.TestCase):
                     lo, hi = (float(w.get(axis + end)) for end in ("Min", "Max"))
                     self.assertTrue(0 <= lo < hi <= float(page.get(dimension)), w.attrib)
 
+        if os.environ.get("FOLIWARP_REQUIRE_PLAIN_TEXT") == "1":
+            # Check the consumer's default UTF-8 output separately. A correct
+            # bbox result alone cannot detect a second visual-order pass.
+            raw = subprocess.check_output(["pdftotext", "-", "-"], input=pdf)
+            pages = raw.decode("utf-8").split("\f")
+            if pages and not pages[-1].strip():
+                pages.pop()
+            self.assertEqual(len(pages), len(lines))
+            controls = dict.fromkeys(range(0x202A, 0x202F))
+            for index, (actual, source) in enumerate(zip(pages, lines), 1):
+                with self.subTest(plain_page=index):
+                    self.assertEqual(actual.strip().translate(controls), source)
+
     def test_font_file_replacement_only_affects_new_handles(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

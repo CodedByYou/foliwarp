@@ -1,4 +1,5 @@
 """Run the cross-page Arabic integration test using two pinned public fonts."""
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -10,6 +11,11 @@ from zipfile import ZipFile
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-plain", action="store_true",
+                        help="Also require stock pdftotext to return logical Unicode")
+    args = parser.parse_args()
+    failed = []
     if not shutil.which("pdftotext"):
         sys.exit("Poppler is required")
     for key in ("FOLIWARP_FONT", "FOLIWARP_LIBRARY"):
@@ -38,10 +44,15 @@ def main():
                 sys.exit("Unexpected Arabic test font " + version)
             print("Testing Noto Sans Arabic " + version, flush=True)
             font.write_bytes(contents)
-            subprocess.run([
+            result = subprocess.run([
                 sys.executable, str(Path(__file__).with_name("test_foliwarp.py")),
                 "BindingTests.test_mixed_rtl_source_and_selection_stay_on_their_page", "-v",
-            ], env=dict(os.environ, FOLIWARP_ARABIC_FONT=str(font)), check=True)
+            ], env=dict(os.environ, FOLIWARP_ARABIC_FONT=str(font),
+                        FOLIWARP_REQUIRE_PLAIN_TEXT="1" if args.require_plain else "0"))
+            if result.returncode:
+                failed.append(version)
+    if failed:
+        sys.exit("Arabic checks failed for " + ", ".join(failed))
 
 
 if __name__ == "__main__":
