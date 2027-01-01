@@ -84,6 +84,9 @@ class BindingTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FOLIWARP_ARABIC_FONT") and shutil.which("pdftotext"),
                          "requires Noto Sans Arabic and Poppler")
     def test_mixed_rtl_source_and_selection_stay_on_their_page(self):
+        import json
+        from pathlib import Path
+        import sys
         from xml.etree import ElementTree
 
         lines = [
@@ -100,6 +103,10 @@ class BindingTests(unittest.TestCase):
         with foliwarp.Renderer(os.environ["FOLIWARP_FONT"], os.environ["FOLIWARP_ARABIC_FONT"],
                                library=os.environ["FOLIWARP_LIBRARY"]) as renderer:
             pdf = renderer.render(html)
+        if sys.platform == "darwin" and shutil.which("swift"):
+            reader = Path(__file__).with_name("check_pdfkit.swift")
+            extracted = subprocess.check_output(["swift", str(reader)], input=pdf)
+            self.assertEqual(json.loads(extracted), lines)
         xml = subprocess.check_output(["pdftotext", "-bbox-layout", "-", "-"], input=pdf)
         pages = ElementTree.fromstring(xml).findall(".//{*}page")
         self.assertEqual(len(pages), len(lines))

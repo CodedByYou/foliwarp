@@ -18,7 +18,7 @@ Render trusted, self-contained HTML to PDF or PNG in your application. Foliwarp 
 
 **New in preview.7** — [Render each printed page as a PNG](#page-images) or stack all pages into one image. The PDF APIs remain available. Large PDFs can start writing during final assembly.
 
-**Upgrading from preview.7** — Check copy and search in mixed-direction documents. The writer can group several visual runs into one logical line for extraction. Some readers select that line as one unit. Test with your fonts and preferred PDF reader. The .NET methods still use the existing buffered and streaming contracts.
+**Upgrading from preview.7** — Check copy and search in mixed-direction documents. The writer can group several visual runs into one logical line for extraction. Some readers select that line as one unit. Test with your fonts and preferred PDF reader. Plain `pdftotext` can reverse Arabic that is already in logical order. For Poppler extraction, use `pdftotext -bbox-layout` to read the words before the extra direction pass. The .NET methods still use the existing buffered and streaming contracts.
 
 **Upgrading from preview.6** — Compare page breaks in long tables, nested columns and documents with running headers. Supply the same font files across machines. On Windows x64, renderers can share read-only pages of uncompressed system fonts. Restart the process or recycle its IIS application pool after updating installed fonts.
 

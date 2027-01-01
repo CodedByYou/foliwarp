@@ -11,18 +11,21 @@
 
 PDFs carry both positioned glyphs and semantic information. A character such as an Arabic letter with detached dots may take several glyphs to draw. The writer uses one logical `/ActualText` replacement when the source ranges prove that grouping is safe. A line containing independent links, missing source ranges, non-text objects or separate source buffers stays on the existing run path.
 
-On the Apple silicon test host, PDFium and Poppler's bounding-box output returned the original strings for all 11 focused examples, including “الفاتورة 123 ABC” and “المجموع ١٢٣٤”. Selection can cover the whole replacement span. Apple PDFKit returned the same text as the previous build on all 11 examples, including incorrect letters or marks on nine. Avoid relying on PDFKit alone for Arabic extraction. This does not establish PDF/UA compliance. Request tags explicitly in the Rust builder and verify reading order with your target assistive technology.
+Some TrueType fonts reuse a base outline for multiple letters, then place the dots or vowels separately. When two clusters need different Unicode mappings for that outline, the writer assigns distinct character IDs pointing to the same subset glyph. Their advances and outlines stay identical. The extra mapping is local to that PDF. CFF and Type 3 fonts retain their existing paths.
 
-Poppler 26.02.0 applies another direction pass in plain UTF-8 output. For extraction pipelines, use the word records before this pass.
+On macOS, Apple PDFKit, PDFium and Poppler's bounding-box output returned all 11 original strings with the unhinted Noto Sans Arabic 2.013 test font, including “الفاتورة 123 ABC” and “المجموع ١٢٣٤”. Results depend on shaping and reader behavior. A second font version still produced a lam-alef ordering error in PDFKit. Selection can cover the whole replacement span. These checks do not establish PDF/UA compliance. Request tags explicitly in the Rust builder and verify reading order with your target assistive technology.
+
+### Extracting Arabic with stock Poppler
+
+Plain UTF-8 output from `pdftotext` 26.02.0 reorders text that was already stored in logical order. It recovered 6 of these 11 samples on preview.7 and none on this candidate after stripping directional controls. The following [helper](../examples/poppler_text.py) uses Poppler's word records before that extra step. All 11 samples passed through this route.
 
 ```sh
-pdftotext -bbox-layout report.pdf report.xhtml
 python3 examples/poppler_text.py report.pdf > report.txt
 ```
 
-The [example](../examples/poppler_text.py) uses the same Poppler command and preserves spaces inside each replacement. It follows Poppler's geometric line grouping. It cannot reconstruct arbitrary HTML structure or infer the intended order of unrelated columns. Avoid reversing Arabic strings by hand. That can corrupt numbers, punctuation and vowel marks.
+Use `pdftotext -bbox-layout report.pdf report.xhtml` for the original word boxes. The helper follows geometric line grouping. It cannot infer arbitrary HTML structure or the reading order of unrelated columns. Reversing the stored Unicode to compensate for one reader can break search, digits and combining marks in other readers.
 
-To repeat the integration test, set `FOLIWARP_LIBRARY` to the native renderer, `FOLIWARP_FONT` to IBM Plex Sans Regular and `FOLIWARP_ARABIC_FONT` to Noto Sans Arabic Regular, then run the following from `bindings/python` with Poppler on PATH.
+To repeat the integration test, set `FOLIWARP_LIBRARY` to the native renderer, `FOLIWARP_FONT` to IBM Plex Sans Regular and `FOLIWARP_ARABIC_FONT` to the unhinted Noto Sans Arabic Regular 2.013, then run the following from `bindings/python` with Poppler on PATH. On macOS with Swift installed the test also reads each page through PDFKit.
 
 ```sh
 python3 -m unittest test_foliwarp.BindingTests.test_mixed_rtl_source_and_selection_stay_on_their_page
