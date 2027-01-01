@@ -12,15 +12,21 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 ## Node.js and TypeScript
 
-The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64, GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. This branch builds local npm tarballs. The published NuGet preview.7 does not include Linux binaries.
+The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64, GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. Keep optional dependencies enabled so npm installs the native package for your platform.
+
+```sh
+npm install foliwarp@0.1.1-preview.8
+```
 
 ## Use Foliwarp from C#, Go or Python
 
 **Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.
 
-**Preview.8 candidate** · [Changes and validation](docs/preview-8.md) · [Reproduce the Chrome benchmark](benchmarks/print/README.md)
+**Preview.8** · [Changes and validation](docs/preview-8.md) · [Reproduce the Chrome benchmark](benchmarks/print/README.md)
 
-[NuGet preview.7](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) adds PNG previews of printed pages. It also improves streaming, pagination and Windows font memory use. Check page breaks in long tables and multi-column templates when upgrading.
+[NuGet preview.8](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.8) includes native libraries for Windows x64, Apple silicon and glibc Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64.
+
+**Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
 
 | C# API | Targets | Use it for |
 | --- | --- | --- |
@@ -30,10 +36,10 @@ The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64,
 | `RenderPageImages` | All three targets | One PNG per printed page |
 | `RenderImage` | All three targets | All pages stacked in one PNG |
 
-For preview.7, enable **Include prerelease** in Visual Studio or run the following command.
+For preview.8, enable **Include prerelease** in Visual Studio or run the following command.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.7
+dotnet add package Foliwarp --version 0.1.1-preview.8
 ```
 
 For an ASP.NET Core endpoint using an injected singleton, write to the response directly.

@@ -100,19 +100,19 @@ Release detaches all views of the backing buffer. Copy before releasing if a con
 
 Foliwarp supports byte arrays and synchronous stream delivery on .NET 8, .NET 10 and .NET Framework 4.8. Use asynchronous writes on .NET 8 and .NET 10 for ASP.NET Core.
 
-### Install preview.7
+### Install preview.8
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.7) and install `0.1.1-preview.7`. Use PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.8) and install `0.1.1-preview.8`. Use PackageReference.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.7
+dotnet add package Foliwarp --version 0.1.1-preview.8
 ```
 
 You can also add the package reference directly to your project file.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Foliwarp" Version="0.1.1-preview.7" />
+  <PackageReference Include="Foliwarp" Version="0.1.1-preview.8" />
 </ItemGroup>
 ```
 

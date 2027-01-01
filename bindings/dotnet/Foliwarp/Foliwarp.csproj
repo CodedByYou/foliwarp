@@ -7,14 +7,14 @@
     <AllowUnsafeBlocks Condition="'$(TargetFramework)' != 'net48'">true</AllowUnsafeBlocks>
     <Version>0.1.1-preview.8</Version>
     <Authors>CodedByYou</Authors>
-    <Description>In-process HTML to PDF and PNG rendering with Foliwarp. Preview for Windows x64 and Apple silicon.</Description>
-    <PackageReleaseNotes>Improved Arabic cluster mapping and mixed-direction text extraction, shared font resources and long-table rendering. Existing .NET streaming APIs retain their delivery behavior. Test selection and copy in your target PDF viewer.</PackageReleaseNotes>
+    <Description>In-process HTML to PDF and PNG rendering with Foliwarp. Preview for Windows x64, Apple silicon and glibc Linux x64 and ARM64.</Description>
+    <PackageReleaseNotes>Improved Arabic cluster mapping and mixed-direction text extraction, shared font resources and long-table rendering. Existing .NET streaming APIs retain their delivery behavior. Plain pdftotext can reverse Arabic. Use pdftotext -bbox-layout for word records.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/CodedByYou/foliwarp</RepositoryUrl>
     <PackageProjectUrl>https://github.com/CodedByYou/foliwarp</PackageProjectUrl>
-    <PackageTags>html;pdf;rust;osx-arm64;win-x64;net48;net8.0;net10.0</PackageTags>
+    <PackageTags>html;pdf;rust;osx-arm64;win-x64;linux-x64;linux-arm64;net48;net8.0;net10.0</PackageTags>
     <DebugType>none</DebugType>
     <NativeDir Condition="'$(NativeDir)' == ''">$(MSBuildThisFileDirectory)../../../target/release</NativeDir>
     <WindowsNativeDir Condition="'$(WindowsNativeDir)' == ''">$(NativeDir)</WindowsNativeDir>
@@ -35,7 +35,7 @@
     <None Include="../README.md" Pack="true" PackagePath="README.md" />
     <None Include="../../../LICENSE;../../../THIRD_PARTY.md" Pack="true" PackagePath="/" />
     <None Include="../../../vendor/**/LICENSE*;../../../vendor/**/NOTICE.md" Pack="true" PackagePath="vendor/" />
-    <None Include="../../../licenses/MPL-2.0.txt;../../../licenses/Napkin-Canvas.txt" Pack="true" PackagePath="licenses/" />
+    <None Include="../../../licenses/MPL-2.0.txt;../../../licenses/Napkin-Canvas.txt;../../../licenses/Skia.txt;../../../licenses/Bloodshot.txt" Pack="true" PackagePath="licenses/" />
     <None Include="$(Notices)" Condition="'$(Notices)' != ''" Pack="true" PackagePath="notices/" />
   </ItemGroup>
   <Target Name="CheckNative" BeforeTargets="GenerateNuspec">

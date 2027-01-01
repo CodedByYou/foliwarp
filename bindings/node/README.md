@@ -2,11 +2,13 @@
 
 Render trusted, self-contained HTML and print CSS as PDFs or PNG previews. No browser, JavaScript execution or network resource loading. The package uses a native Node-API addon and includes TypeScript declarations. Use Node 22 or newer with optional dependencies enabled.
 
-For a source build, follow the Node.js section of `bindings/README.md` in the repository. After publication, install the matching wrapper and native binary together.
+Install the wrapper and matching native package together with npm.
 
 ```sh
 npm install foliwarp@0.1.1-preview.8
 ```
+
+**Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
 
 ```ts
 import { FoliwarpRenderer } from 'foliwarp'

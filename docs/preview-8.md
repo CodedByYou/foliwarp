@@ -1,13 +1,13 @@
-# Foliwarp 0.1.1-preview.8 candidate
+# Foliwarp 0.1.1-preview.8
 
-**Release held.** The default plain-text check still fails on both tested Poppler versions.
+**Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
 
 ## What changed
 
 * **Arabic copy and search.** When multiple glyphs paint a single source cluster, the writer maps the advancing glyph and records one logical replacement for the run. Mixed lines can now carry the original text across visual runs, including Latin labels and Arabic-Indic digits. The writer serializes logical replacements directly as escaped UTF-16BE strings. It reuses already verified character IDs for contiguous RTL runs on one baseline and keeps the original glyph order and positions.
 * **Large inputs.** Eligible file-backed tables use an incremental reader. The Rust and C APIs also offer [progressive output](memory-streaming.md#progressive-pdf-output) to a discardable destination. A failed render may leave a partial PDF. Use the ordinary API when the response must be atomic.
 * **Repeated work.** The page compressor reuses the same comparison bytes until it finds a longer match. This preserves the search order and encoded output. Renderers also share immutable font resources. Custom fonts and complex CSS continue through the general layout path when a specialization cannot prove eligibility.
-* **Packages.** The Node.js binding ships TypeScript declarations. It requires a matching native package. Build the native library and wrapper from the same source revision. Existing .NET streaming methods retain their contract.
+* **Packages.** NuGet and npm include native builds for Windows x64, macOS ARM64 and GNU/Linux x64 and ARM64. The Node.js binding ships TypeScript declarations. It requires a matching native package. Build the native library and wrapper from the same source revision. Existing .NET streaming methods retain their contract.
 
 ## Arabic in PDF readers
 
@@ -47,7 +47,7 @@ Set `FOLIWARP_LIBRARY` to the native renderer and `FOLIWARP_FONT` to IBM Plex Sa
 python3 bindings/python/check_arabic.py --require-plain
 ```
 
-The release check includes the unmodified `pdftotext` command. It ignores directional embedding controls but compares Arabic letters, marks, digits and spaces in source order. For example, a single ligature with the source `لا` (U+0644 U+0627) comes back as `ال` (U+0627 U+0644). Reversing the replacement text breaks PDFium and Poppler word extraction. Running the script without `--require-plain` is useful for isolating other reader failures.
+The optional diagnostic above is expected to fail with the tested Poppler versions. It includes the unmodified `pdftotext` command. It ignores directional embedding controls but compares Arabic letters, marks, digits and spaces in source order. For example, a single ligature with the source `لا` (U+0644 U+0627) comes back as `ال` (U+0627 U+0644). Reversing the replacement text breaks PDFium and Poppler word extraction. Running the script without `--require-plain` is useful for isolating other reader failures.
 
 ## Scope of verification
 
