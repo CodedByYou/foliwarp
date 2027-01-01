@@ -6,8 +6,8 @@
 
 A Rust print engine that runs inside your .NET or Node.js app.
 
-[![Current preview](https://img.shields.io/badge/release-0.1.1--preview.9-5341e8)](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.9)
-[![NuGet](https://img.shields.io/nuget/vpre/Foliwarp?label=NuGet&color=008f7a)](https://www.nuget.org/packages/Foliwarp)
+[![Stable release](https://img.shields.io/badge/release-0.1.1-5341e8)](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1)
+[![NuGet](https://img.shields.io/nuget/v/Foliwarp?label=NuGet&color=008f7a)](https://www.nuget.org/packages/Foliwarp)
 [![npm](https://img.shields.io/npm/v/foliwarp?label=npm&color=008f7a)](https://www.npmjs.com/package/foliwarp)
 [![MIT license](https://img.shields.io/badge/license-MIT-59636e)](LICENSE)
 
@@ -78,7 +78,7 @@ Each pair shows **Foliwarp** / Chrome 159.
 | PDFs per second, one at a time | **7,252** / 34 | **351** / 4.3 | **149** / 1.6 |
 | File size | **31.7** / 58.5 KB | **157** / 174 KB | **344** / 380 KB |
 
-We timed the [preview.8 npm package](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8) using Node.js 24.19.0 on macOS. Preview.9 produced byte-identical PDFs for these three documents.
+We timed the [preview.8 npm package](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8) using Node.js 24.19.0 on macOS. Version 0.1.1 produced byte-identical PDFs for these three documents.
 
 Each call submitted fresh HTML with the same fonts to a reused renderer or an open headless Chrome 159.0.8154.113 tab. Timing ended when the PDF reached Node. This includes browser communication and excludes HTML generation, HTTP and disk writes.
 
@@ -94,10 +94,10 @@ Each call submitted fresh HTML with the same fonts to a reused renderer or an op
 
 ### .NET
 
-Install one package per application. In Visual Studio, enable **Include prerelease**.
+Install one package per application. In Visual Studio, open **Manage NuGet Packages → Browse** and search for **Foliwarp**.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.9
+dotnet add package Foliwarp
 ```
 
 <details>
@@ -107,11 +107,11 @@ Replace `Foliwarp` in the command above with your deployment package. The C# API
 
 | Target | NuGet package | Download |
 | --- | --- | ---: |
-| Windows x64 | [Foliwarp.win-x64](https://www.nuget.org/packages/Foliwarp.win-x64/0.1.1-preview.9) | 9.30 MB |
-| Linux x64 | [Foliwarp.linux-x64](https://www.nuget.org/packages/Foliwarp.linux-x64/0.1.1-preview.9) | 8.89 MB |
-| Linux ARM64 | [Foliwarp.linux-arm64](https://www.nuget.org/packages/Foliwarp.linux-arm64/0.1.1-preview.9) | 8.19 MB |
-| Apple silicon | [Foliwarp.osx-arm64](https://www.nuget.org/packages/Foliwarp.osx-arm64/0.1.1-preview.9) | 7.85 MB |
-| All four platforms | [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) | 33.91 MB |
+| Windows x64 | [Foliwarp.win-x64](https://www.nuget.org/packages/Foliwarp.win-x64/0.1.1) | 9.30 MB |
+| Linux x64 | [Foliwarp.linux-x64](https://www.nuget.org/packages/Foliwarp.linux-x64/0.1.1) | 8.89 MB |
+| Linux ARM64 | [Foliwarp.linux-arm64](https://www.nuget.org/packages/Foliwarp.linux-arm64/0.1.1) | 8.19 MB |
+| Apple silicon | [Foliwarp.osx-arm64](https://www.nuget.org/packages/Foliwarp.osx-arm64/0.1.1) | 7.85 MB |
+| All four platforms | [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1) | 33.91 MB |
 
 </details>
 
@@ -167,7 +167,7 @@ try {
 }
 ```
 
-npm selects the native build for your platform, so keep optional dependencies enabled. Each preview.9 download is under 10 MB. [Node.js and TypeScript guide](bindings/node/README.md)
+npm selects the native build for your platform, so keep optional dependencies enabled. Each platform download is under 10 MB. [Node.js and TypeScript guide](bindings/node/README.md)
 
 ### Reuse the renderer on a server
 
@@ -223,11 +223,11 @@ These checks cover the listed documents and viewers. Compare your own templates 
 
 ## Know before you ship
 
-Foliwarp is a **preview**. These are the limits to plan around.
+Foliwarp 0.1.1 supports trusted, self-contained HTML and print CSS.
 
 - **Static HTML.** Foliwarp does not execute JavaScript. If a script draws your charts, turn them into HTML or SVG first.
 - **Self-contained input.** Put your CSS in a `<style>` block and embed images as `data:` URLs. The HTML input, including embedded assets, is limited to 15 MiB.
-- **Nesting limit.** Preview.9 rejects trees deeper than 64 elements, including implicit `html` and `body`. The renderer stays usable after the error. Sibling rows do not increase depth.
+- **Nesting limit.** Foliwarp rejects trees deeper than 64 elements, including implicit `html` and `body`. The renderer stays usable after the error. Sibling rows do not increase depth.
 - **Trusted templates.** The native renderer runs inside your process. Isolate untrusted HTML in a separate, resource-limited process.
 - **CSS support is still growing.** Check page breaks on your longest document. The [template tips](docs/guide.md#writing-templates) help.
 - **Arabic text can come out of `pdftotext` in the wrong order.** It looks right on the page. [What works instead](docs/preview-8.md#arabic-in-pdf-readers)
@@ -259,7 +259,7 @@ Chrome is the reference for our tests. Rendering requires no browser process.
 | [Python](bindings/python/README.md) · [Go, C and native builds](bindings/README.md) | Using the native library directly |
 | [Streaming](docs/memory-streaming.md) · [Memory and lifetimes](docs/memory-ownership.md) | Large files, buffers, when memory is released |
 | [Print compatibility](docs/print-compatibility.md) | The Chrome print rules Foliwarp follows |
-| [Preview.9 release notes](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1-preview.9) · [Preview.8](docs/preview-8.md) | Package sizes, nesting limits and Arabic text extraction |
+| [0.1.1 release notes](https://github.com/CodedByYou/foliwarp/releases/tag/v0.1.1) · [Preview.8](docs/preview-8.md) | Package sizes, nesting limits and Arabic text extraction |
 
 ## License and credits
 

@@ -6,9 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks Condition="'$(TargetFramework)' != 'net48'">true</AllowUnsafeBlocks>
-    <Version>0.1.1-preview.9</Version>
+    <Version>0.1.1</Version>
     <Authors>CodedByYou</Authors>
-    <Description>In-process HTML to PDF and PNG rendering with Foliwarp. Preview for Windows x64, Apple silicon and glibc Linux x64 and ARM64.</Description>
+    <Description>In-process HTML to PDF and PNG rendering with Foliwarp for Windows x64, Apple silicon and glibc Linux x64 and ARM64.</Description>
     <Description Condition="'$(FoliwarpRuntime)' != ''">In-process HTML to PDF and PNG rendering for $(FoliwarpRuntime) only. Includes the Foliwarp managed API and one native library. Install this package alone. Choose Foliwarp for cross-platform deployment.</Description>
     <PackageReleaseNotes>Reject HTML trees deeper than 64 elements before recursive layout. Applications can handle the error and reuse the renderer. Single-platform packages are now available alongside the multi-platform package.</PackageReleaseNotes>
     <PackageId>Foliwarp</PackageId>

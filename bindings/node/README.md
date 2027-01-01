@@ -2,10 +2,10 @@
 
 Render trusted, self-contained HTML and print CSS as PDFs or PNG previews. No browser, JavaScript execution or network resource loading. The package uses a native Node-API addon and includes TypeScript declarations. Use Node 22 or newer.
 
-Install the preview with npm.
+Install with npm.
 
 ```sh
-npm install foliwarp@0.1.1-preview.9
+npm install foliwarp
 ```
 
 **Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
@@ -41,7 +41,7 @@ Pass `{ pagedJs: true }` as the last argument to use Paged.js CSS conventions. F
 
 ### Native dependencies
 
-Starting with npm preview.9, npm installs only the native package for the target OS and CPU. No compiler, browser download or postinstall script is needed.
+npm installs only the native package for the target OS and CPU. No compiler, browser download or postinstall script is needed.
 
 Keep optional dependencies enabled. In Docker, run `npm ci --include=optional` inside the target image. Copying `node_modules` from a different platform can leave the required binary missing. If you bundle your server, keep `foliwarp` external and deploy its installed dependencies.
 

@@ -100,19 +100,19 @@ Release detaches all views of the backing buffer. Copy before releasing if a con
 
 Foliwarp supports byte arrays and synchronous stream delivery on .NET 8, .NET 10 and .NET Framework 4.8. Use asynchronous writes on .NET 8 and .NET 10 for ASP.NET Core.
 
-### Install preview.9
+### Install 0.1.1
 
-In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, check **Include prerelease**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.9) and install `0.1.1-preview.9`. Use PackageReference.
+In Visual Studio, right-click the project and choose **Manage NuGet Packages**. Open **Browse**, select **nuget.org**, then search for [Foliwarp](https://www.nuget.org/packages/Foliwarp/0.1.1) and install `0.1.1`. Use PackageReference.
 
 ```sh
-dotnet add package Foliwarp --version 0.1.1-preview.9
+dotnet add package Foliwarp --version 0.1.1
 ```
 
 You can also add the package reference directly to your project file.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Foliwarp" Version="0.1.1-preview.9" />
+  <PackageReference Include="Foliwarp" Version="0.1.1" />
 </ItemGroup>
 ```
 
@@ -141,7 +141,7 @@ foreach ($tfm in 'net48','net8.0','net10.0') {
 
 ## Build a local NuGet package
 
-Use the .NET 10 SDK to build the multi-target package, even when the consuming application targets .NET 8. Build the native renderer for the deployment platform first. The package includes only the native libraries available at pack time. The commands below give local builds a separate version. For a new build of the same checkout, pass a fresh version such as `-p:PackageVersion=0.1.1-preview.9.local.2` to `dotnet pack` and install that version to avoid a stale NuGet cache.
+Use the .NET 10 SDK to build the multi-target package, even when the consuming application targets .NET 8. Build the native renderer for the deployment platform first. The package includes only the native libraries available at pack time. The commands below give local builds a separate version. For a new build of the same checkout, pass a fresh version such as `-p:PackageVersion=0.1.1.local.2` to `dotnet pack` and install that version to avoid a stale NuGet cache.
 
 Keep local verification packages private. Native binaries can embed absolute source and dependency paths. Before distributing a package, build in a clean checkout, remap private build paths and inspect the unpacked libraries and license notices.
 
@@ -151,10 +151,10 @@ From the repository root on macOS with Apple silicon, run the following commands
 cargo build --release --locked -p foliwarp-native
 mkdir -p target/packages
 python3 bindings/notices.py target/Dependencies.txt
-dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.9.local.1 \
+dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-local.1 \
   -p:Notices="$PWD/target/Dependencies.txt" -o target/packages
 dotnet add /path/to/MyApp.csproj package Foliwarp \
-  --version 0.1.1-preview.9.local.1 --source "$PWD/target/packages"
+  --version 0.1.1-local.1 --source "$PWD/target/packages"
 ```
 
 On Windows x64, use PowerShell from the repository root with Rust, the MSVC build tools, Python and the .NET 10 SDK installed.
@@ -163,8 +163,8 @@ On Windows x64, use PowerShell from the repository root with Rust, the MSVC buil
 cargo build --release --locked -p foliwarp-native
 New-Item -ItemType Directory -Force target/packages | Out-Null
 python bindings/notices.py target/Dependencies.txt x86_64-pc-windows-msvc
-dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-preview.9.local.1 "-p:Notices=$PWD/target/Dependencies.txt" -o target/packages
-dotnet add C:/path/to/MyApp.csproj package Foliwarp --version 0.1.1-preview.9.local.1 --source "$PWD/target/packages"
+dotnet pack bindings/dotnet/Foliwarp -c Release -p:PackageVersion=0.1.1-local.1 "-p:Notices=$PWD/target/Dependencies.txt" -o target/packages
+dotnet add C:/path/to/MyApp.csproj package Foliwarp --version 0.1.1-local.1 --source "$PWD/target/packages"
 ```
 
 Replace the application path in the last command. If the application needs other feeds, add the package folder as a local NuGet source alongside the existing sources and select the local version. Keep that source available for later restores. To pack both platforms from a Mac, also pass `-p:WindowsNativeDir=/path/to/windows/release` with the corresponding Windows x64 build. For [ASP.NET Core](../docs/aspnet-core.md), use a singleton. For a one-off job, a scoped renderer is enough.

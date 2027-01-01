@@ -63,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           $env:NUGET_PACKAGES += '-stream'
-          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.9
+          dotnet build bindings/dotnet/StreamSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "bindings/dotnet/StreamSmoke/bin/Release/net48/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -74,7 +74,7 @@ jobs:
       - name: Render PNGs with the installed package
         shell: pwsh
         run: |
-          dotnet build bindings/dotnet/ImageSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.9
+          dotnet build bindings/dotnet/ImageSmoke -c Release --source $env:FEED -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($tfm in 'net48','net8.0','net10.0') {
             & "bindings/dotnet/ImageSmoke/bin/Release/$tfm/ImageSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
@@ -97,7 +97,7 @@ jobs:
           python -m pip install --only-binary=:all: PyMuPDF
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $id = '${{ matrix.id }}'.ToLowerInvariant()
-          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/$id/0.1.1-preview.9/runtimes/win-x64/native/foliwarp_native.dll"
+          $env:FOLIWARP_LIBRARY = "${env:NUGET_PACKAGES}-stream/$id/0.1.1/runtimes/win-x64/native/foliwarp_native.dll"
           $env:FOLIWARP_FONT = "$env:WINDIR/Fonts/arial.ttf"
           python -m unittest discover -s bindings/python
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -136,7 +136,7 @@ jobs:
             for app in ImageSmoke StreamSmoke; do
               dir="bindings/dotnet/$app"
               sed -i "s/;net48//g; s/Include=\"Foliwarp\"/Include=\"$id\"/" "$dir/$app.csproj"
-              dotnet build "$dir" -c Release --source https://api.nuget.org/v3/index.json -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1-preview.9
+              dotnet build "$dir" -c Release --source https://api.nuget.org/v3/index.json -p:RestoreNoCache=true -p:FoliwarpTestVersion=0.1.1
               for tfm in net8.0 net10.0; do
                 dotnet "$dir/bin/Release/$tfm/$app.dll" "$FONT"
               done
