@@ -84,6 +84,9 @@ class BindingTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FOLIWARP_ARABIC_FONT") and shutil.which("pdftotext"),
                          "requires Noto Sans Arabic and Poppler")
     def test_mixed_rtl_source_and_selection_stay_on_their_page(self):
+        import json
+        from pathlib import Path
+        import sys
         from xml.etree import ElementTree
 
         lines = [
@@ -91,6 +94,8 @@ class BindingTests(unittest.TestCase):
             "تقارير مالية", "مرحبا بكم", "بسم الله الرحمن الرحيم",
             "سلام عليكم", "الفاتورة 123 ABC", "اللَّهِ", "المبلغ",
             "نماذج", "المجموع ١٢٣٤",
+            # A standalone ligature has no adjacent glyph to infer RTL from.
+            "لا", "لأ", "لآ", "لإ", "السلام", "سلام", "بلا", "لا لا",
         ]
         # A later sheet exercises translated CSS coordinates alongside a run
         # for which converting the point origin to CSS would change its value.
@@ -100,6 +105,25 @@ class BindingTests(unittest.TestCase):
         with foliwarp.Renderer(os.environ["FOLIWARP_FONT"], os.environ["FOLIWARP_ARABIC_FONT"],
                                library=os.environ["FOLIWARP_LIBRARY"]) as renderer:
             pdf = renderer.render(html)
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            pass
+        else:
+            with pdfium.PdfDocument(pdf) as doc:
+                self.assertEqual(len(doc), len(lines))
+                for index, line in enumerate(lines):
+                    page = doc[index]
+                    text = page.get_textpage()
+                    try:
+                        self.assertEqual(text.get_text_range().strip(), line)
+                    finally:
+                        text.close()
+                        page.close()
+        if sys.platform == "darwin" and shutil.which("swift"):
+            reader = Path(__file__).with_name("check_pdfkit.swift")
+            extracted = subprocess.check_output(["swift", str(reader)], input=pdf)
+            self.assertEqual(json.loads(extracted), lines)
         xml = subprocess.check_output(["pdftotext", "-bbox-layout", "-", "-"], input=pdf)
         pages = ElementTree.fromstring(xml).findall(".//{*}page")
         self.assertEqual(len(pages), len(lines))

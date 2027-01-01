@@ -858,6 +858,7 @@ dependencies = [
  "stylo",
  "taffy",
  "thiserror 2.0.21",
+ "unicode-bidi",
  "unicode-properties",
  "unicode-segmentation",
  "usvg",

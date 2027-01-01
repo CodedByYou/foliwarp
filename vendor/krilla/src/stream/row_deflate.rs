@@ -326,26 +326,31 @@ fn compress_into(b: &[u8], back: &mut Vec<u16>, tokens: &mut Vec<Token>, encoded
             if best >= 80 {
                 break;
             }
-            for _ in 0..11 {
-                if j < min || a + best >= b.len() {
-                    break;
-                }
-                // Compare the entire suffix of the proposed improvement.
-                // For a short match the index key spans eight bytes.
-                // Skipping a shorter collision is always safe.
-                let suffix = best.saturating_sub(7);
-                if load(b, j + suffix) == load(b, a + suffix) {
-                    let z = match_len(b, a, j);
-                    if z > best + (a - start) {
-                        best = z;
-                        off = a - j;
-                        start = a;
-                        if z >= 80 {
-                            break;
+            // All links in the chain compare against the same suffix until
+            // a longer match wins. Keep the probe in a register across misses.
+            // For short matches use the full eight bytes of the index key.
+            if j >= min && a + best < b.len() {
+                let mut suffix = best.saturating_sub(7);
+                let mut probe = load(b, a + suffix);
+                for _ in 0..11 {
+                    if load(b, j + suffix) == probe {
+                        let z = match_len(b, a, j);
+                        if z > best + (a - start) {
+                            best = z;
+                            off = a - j;
+                            start = a;
+                            if best >= 80 || a + best >= b.len() {
+                                break;
+                            }
+                            suffix = best.saturating_sub(7);
+                            probe = load(b, a + suffix);
                         }
                     }
+                    j = back[j] as usize;
+                    if j < min {
+                        break;
+                    }
                 }
-                j = back[j] as usize;
             }
             if best >= 48 || best < 4 {
                 break;
