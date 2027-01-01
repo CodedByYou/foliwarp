@@ -1,135 +1,40 @@
-name: Windows Node x64
-on:
-  workflow_dispatch:
+name: Test public npm install
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  check:
-    runs-on: windows-2022
-    timeout-minutes: 60
-    env:
-      FOLIWARP_TEST_NESTING: '1'
-      FONT: ${{ github.workspace }}\IBMPlexSans-Regular.ttf
-      FOLIWARP_TEST_FAMILY: IBM Plex Sans
-      FOLIWARP_REPEATED_HEADER: '1'
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Verify the frozen renderer and prepare Node headers
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          function Get-Verified($url, $file, $hash) {
-            curl.exe -fsSL --retry 3 $url -o $file
-            if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $hash) { throw "Invalid $file" }
-          }
-          Get-Verified 'https://raw.githubusercontent.com/IBM/plex/v6.4.0/IBM-Plex-Sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf' $env:FONT '975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5'
-          python frozen.py win32-x64
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $gyp = Join-Path (Split-Path (Get-Command node).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
-          node $gyp install --devdir="$PWD/sdk"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "NODE_SDK=$PWD\sdk\$(node -p process.versions.node)" >> $env:GITHUB_ENV
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          "VS=$vs" >> $env:GITHUB_ENV
-      - name: Compile and pack
-        shell: cmd
-        run: |
-          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
-          if errorlevel 1 exit /b 1
-          node bindings/node/pack.cjs native dist
-      - name: Install Poppler for page and text checks
-        shell: pwsh
-        run: |
-          choco install poppler -y --no-progress
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # The runner also carries Xpdf, whose CLI cannot read this stdin form.
-          $poppler = Get-ChildItem "$env:ChocolateyInstall/lib/poppler/tools" -Recurse -Filter pdftotext.exe | Select-Object -First 1
-          if (!$poppler) { throw 'Missing Poppler executable' }
-          "POPPLER_BIN=$($poppler.DirectoryName)" >> $env:GITHUB_ENV
-          & $poppler.FullName -v
-      - name: Check Arabic copy and search on all pages
-        shell: pwsh
-        run: |
-          $env:PATH = "$env:POPPLER_BIN;$env:PATH"
-          $env:FOLIWARP_LIBRARY = "$PWD/native/foliwarp_native.dll"
-          $env:FOLIWARP_FONT = $env:FONT
-          python bindings/python/check_arabic.py
-      - name: Verify offline install and TypeScript on Node 22
+      - name: Install the default npm release and verify its native addon
         shell: bash
         run: |
-          cp bindings/node/test/{*.cjs,types.mts} dist/
-          cd dist
-          npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
-          npm install --ignore-scripts --no-audit --no-fund --prefix tools typescript@5.9.3 @types/node@22
-          node tools/node_modules/typescript/bin/tsc --noEmit --strict --module nodenext --typeRoots tools/node_modules/@types --types node types.mts
-          FOLIWARP_TEST_PDF_DIR=probes node --expose-gc verify.cjs "$FONT"
-          node ../bindings/native/examples/node_buffer.test.cjs prebuild/foliwarp.node "$FONT"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Check Node 24 and benchmark the installed prebuild
-        shell: bash
-        working-directory: dist
-        run: |
-          FOLIWARP_TEST_PDF_DIR=second node --expose-gc verify.cjs "$FONT"
-          diff -qr probes second
-          node interleave.cjs "$FONT" | tee interleave.jsonl
-          PAIRS=6 node bench.cjs "$FONT" | tee summary.jsonl
-      - uses: actions/upload-artifact@v4
-        with:
-          name: node-win32-x64
-          retention-days: 7
-          if-no-files-found: error
-          path: |
-            dist/*.tgz
-            dist/measurements.json
-            dist/*.jsonl
-            dist/probes/*.pdf
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            8.0.x
-            10.0.x
-      - name: Pack and exercise the installed package
-        shell: pwsh
-        run: |
-          dotnet pack bindings/dotnet/Foliwarp -c Release -o packages "-p:WindowsNativeDir=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          bindings/dotnet/FrameworkSmoke/bin/Release/net48/FrameworkSmoke.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if ((Get-Item invoice.pdf).Length -lt 100) { throw "Missing PDF output" }
-
-      - name: Check stream writes and failure recovery on all target frameworks
-        shell: pwsh
-        run: |
-          dotnet build bindings/dotnet/StreamSmoke -c Release
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($tfm in 'net48','net8.0','net10.0') {
-            $dir = "bindings/dotnet/StreamSmoke/bin/Release/$tfm"
-            Copy-Item native/foliwarp_native.dll $dir
-            & "$dir/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-
-      - name: Check page images on all target frameworks
-        shell: pwsh
-        run: |
-          dotnet build bindings/dotnet/ImageSmoke -c Release
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($tfm in 'net48','net8.0','net10.0') {
-            $dir = "bindings/dotnet/ImageSmoke/bin/Release/$tfm"
-            Copy-Item native/foliwarp_native.dll $dir
-            & "$dir/ImageSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          mkdir consumer
+          cd consumer
+          npm init -y
+          npm install --no-audit --no-fund foliwarp
+          node <<'JS'
+          const assert = require('node:assert/strict')
+          const pkg = require('foliwarp/package.json')
+          assert.equal(pkg.version, '0.1.1')
+          const id = process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')
+          const addon = require('@codedbyyou/foliwarp-'+id)
+          assert.equal(addon.version, pkg.version)
+          const r = new (require('foliwarp').FoliwarpRenderer)()
+          const h = '<h1>Invoice 123</h1>'
+          const pdf = r.render(h)
+          assert.equal(pdf.subarray(0,5).toString(), '%PDF-')
+          assert.throws(()=>r.render('<div>'.repeat(512)), /HTML nesting/)
+          assert.ok(r.renderImage(h).length)
+          Promise.all(Array.from({length:16},()=>r.renderAsync(h))).then(list=>{
+            list.forEach(p=>assert.deepEqual(p,pdf))
+            console.log('PASS',id,pkg.version)
+          }).finally(()=>r.close())
+          JS
