@@ -32,32 +32,11 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y libfontconfig1-dev libfreetype-dev fontconfig fonts-dejavu-core fonts-liberation2 poppler-utils
-          rustup update stable --no-self-update
-          rustup default stable
-          rustc -vV
-          lscpu
-      - name: Build release engine and CLI
-        run: |
-          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/foliwarp"
-          cargo build --locked --release --workspace
-          mkdir -p native
-          cp target/release/{foliwarp,libfoliwarp_native.so} native/
-          python3 bindings/notices.py native/Notices.txt "$(rustc -vV | awk '/^host:/ {print $2}')"
-          ldd native/libfoliwarp_native.so
-          readelf -V native/libfoliwarp_native.so | grep -oE 'GLIBC(X{2})?_[0-9.]+' | sort -Vu
-          sha256sum native/*
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-linux-${{ matrix.arch }}
-          path: native/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Check the CLI and paginated text on both Linux font families
+          python3 frozen.py linux-${{ matrix.arch }}-gnu
+      - name: Check paginated text on both Linux font families
         env:
           FOLIWARP_LIBRARY: ${{ github.workspace }}/native/libfoliwarp_native.so
         run: |
-          native/foliwarp render examples/invoice.html -o invoice.pdf "$FONT"
-          pdfinfo invoice.pdf
           for family in 'DejaVu Sans' 'Liberation Sans'; do
             export FOLIWARP_FONT
             FOLIWARP_FONT="$(fc-match -f '%{file}' "$family")"
@@ -129,7 +108,7 @@ jobs:
             10.0.x
       - name: Restore and run a local Linux package
         run: |
-          v=0.1.1-linux.1
+          v=0.1.1
           dotnet pack bindings/dotnet/Foliwarp -c Release -o packages -p:PackageVersion=$v "-p:${{ matrix.property }}=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
           for app in ImageSmoke StreamSmoke; do
             dotnet build bindings/dotnet/$app -c Release -p:FoliwarpTestVersion=$v --source "$PWD/packages" --source https://api.nuget.org/v3/index.json

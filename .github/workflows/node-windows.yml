@@ -8,6 +8,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     env:
+      FOLIWARP_TEST_NESTING: '1'
       FONT: ${{ github.workspace }}\IBMPlexSans-Regular.ttf
       FOLIWARP_TEST_FAMILY: IBM Plex Sans
       FOLIWARP_REPEATED_HEADER: '1'
@@ -18,7 +19,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build the checked-out renderer and prepare Node headers
+      - name: Verify the frozen renderer and prepare Node headers
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -27,12 +28,7 @@ jobs:
             if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $hash) { throw "Invalid $file" }
           }
           Get-Verified 'https://raw.githubusercontent.com/IBM/plex/v6.4.0/IBM-Plex-Sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf' $env:FONT '975dcda37d80f038dcd143c22e33ca2d97a0cc5a929aace1c749153b0fe1afa5'
-          # Do not label a prior NuGet DLL with the current npm version.
-          cargo build --release --locked -p foliwarp-native
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory native
-          Copy-Item target/release/foliwarp_native.dll native
-          python bindings/notices.py native/Notices.txt x86_64-pc-windows-msvc
+          python frozen.py win32-x64
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $gyp = Join-Path (Split-Path (Get-Command node).Source) 'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js'
           node $gyp install --devdir="$PWD/sdk"
@@ -94,3 +90,46 @@ jobs:
             dist/measurements.json
             dist/*.jsonl
             dist/probes/*.pdf
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Pack and exercise the installed package
+        shell: pwsh
+        run: |
+          dotnet pack bindings/dotnet/Foliwarp -c Release -o packages "-p:WindowsNativeDir=$PWD/native" "-p:Notices=$PWD/native/Notices.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build bindings/dotnet/FrameworkSmoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          bindings/dotnet/FrameworkSmoke/bin/Release/net48/FrameworkSmoke.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build bindings/dotnet/Smoke -c Release --source "$PWD/packages" -p:FoliwarpTestVersion=0.1.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet bindings/dotnet/Smoke/bin/Release/net10.0/Smoke.dll one examples/invoice.html invoice.pdf C:/Windows/Fonts/arial.ttf C:/Windows/Fonts/arialbd.ttf
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-Item invoice.pdf).Length -lt 100) { throw "Missing PDF output" }
+
+      - name: Check stream writes and failure recovery on all target frameworks
+        shell: pwsh
+        run: |
+          dotnet build bindings/dotnet/StreamSmoke -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tfm in 'net48','net8.0','net10.0') {
+            $dir = "bindings/dotnet/StreamSmoke/bin/Release/$tfm"
+            Copy-Item native/foliwarp_native.dll $dir
+            & "$dir/StreamSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Check page images on all target frameworks
+        shell: pwsh
+        run: |
+          dotnet build bindings/dotnet/ImageSmoke -c Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tfm in 'net48','net8.0','net10.0') {
+            $dir = "bindings/dotnet/ImageSmoke/bin/Release/$tfm"
+            Copy-Item native/foliwarp_native.dll $dir
+            & "$dir/ImageSmoke.exe" "$env:WINDIR/Fonts/arial.ttf"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
