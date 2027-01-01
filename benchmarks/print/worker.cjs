@@ -62,7 +62,7 @@ async function run(){
   if(engine==='chrome') service=await chrome()
   else{
     const r=new (require('foliwarp').FoliwarpRenderer)({fonts})
-    service={version:'0.1.1-preview.8 candidate',render:()=>r.render(html),close:()=>r.close(),cpu:()=>({})}
+    service={version:require('foliwarp/package.json').version,render:()=>r.render(html),close:()=>r.close(),cpu:()=>({})}
   }
   try{
     const first=await service.render()

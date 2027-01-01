@@ -31,6 +31,8 @@ These counts compare exact Unicode strings. Results depend on the font and reade
 
 ### Extracting Arabic with stock Poppler
 
+[Poppler issue #1942](https://gitlab.freedesktop.org/poppler/poppler/-/work_items/1942) includes a minimal reproduction.
+
 **Check your extraction pipeline before upgrading.** Plain UTF-8 output from `pdftotext` 26.02.0 and 26.12.0 reorders text already stored in logical order. Even after removing directional controls, the default command returned none of the 19 source strings on either font. An earlier build on 26.02.0 recovered 15 on 2.009 and four on 2.013 with this command. The [Python example](../examples/poppler_text.py) reads the same tool’s word records before the extra direction pass. It recovered all 38 source strings.
 
 ```sh

@@ -2,6 +2,11 @@ import json,statistics as st,math,csv,sys,subprocess,os,hashlib
 from pathlib import Path
 load=lambda p: [json.loads(r) for r in Path(p).read_text().splitlines()]
 rows=load('measurements.jsonl')
+if '--final' in sys.argv:
+ for row in rows + load('probes.jsonl') + load('preloaded.jsonl'):
+  expected={'chrome':'Chrome/159.0.8154.113','foliwarp':'0.1.1-preview.8'}
+  if row['version'] != expected[row['engine']]:
+   raise SystemExit('Unexpected build: ' + row['version'])
 for row in load('preloaded.jsonl'):
  assert row['engine']=='chrome' and row['trial'].startswith('loaded')
  row.update(engine='preloaded',trial='run'+row['trial'][6:])

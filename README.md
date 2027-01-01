@@ -2,7 +2,7 @@
 
 Render HTML and CSS to PDF in Rust, without launching a browser.
 
-**Pixel-perfect parity with Chrome 159 on 91 benchmark pages.** Every page matched at 96, 144, 300 and 600 DPI across five rendering configurations. [See the results and test conditions](#what-zero-pixels-means).
+**All 335 pages matched Chrome 159 at four resolutions** in the [preview.8 print benchmark](benchmarks/print/README.md). We compared every pixel using PDFium at 96, 144, 300 and 600 DPI.
 
 Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](https://github.com/fulgur-rs/fulgur). Its [Chromium print compatibility layer](docs/print-compatibility.md) applies Chrome’s layout, pagination and painting rules throughout the pipeline. The CLI takes your HTML and fonts and writes a PDF in one process.
 
@@ -10,23 +10,53 @@ Foliwarp builds on [Blitz](https://github.com/DioxusLabs/blitz) and [Fulgur](htt
 
 [Watch Five Pixels (MP4)](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.mp4) · [Subtitles](https://github.com/CodedByYou/foliwarp/releases/download/v0.1.0/Foliwarp.srt) · [Example invoice](examples/invoice.html)
 
-## Node.js and TypeScript
+## Install preview.8
 
-The [Node.js preview](bindings/node/README.md) supports Node 22+ on Windows x64, GNU/Linux x64, GNU/Linux ARM64 and Apple silicon. It provides synchronous and asynchronous PDFs, caller-owned buffers and PNG page previews. One package contains all four native builds and loads the one matching your platform.
+[**npm**](https://www.npmjs.com/package/foliwarp/v/0.1.1-preview.8) · [Node.js 22+ and TypeScript examples](bindings/node/README.md)
 
 ```sh
 npm install foliwarp@0.1.1-preview.8
 ```
 
-## Use Foliwarp from C#, Go or Python
+[**NuGet**](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.8) · [.NET 8, .NET 10 and .NET Framework 4.8 examples](bindings/dotnet/README.md)
 
-**Load fonts once and reuse one renderer per process and font set.** A single renderer can serve concurrent requests. The [Go binding](bindings/README.md#go) uses cgo. The [Python binding](bindings/python/README.md) uses the standard library and the native renderer.
+```sh
+dotnet add package Foliwarp --version 0.1.1-preview.8
+```
 
-**Preview.8** · [Changes and validation](docs/preview-8.md) · [Reproduce the Chrome benchmark](benchmarks/print/README.md)
+In Visual Studio, enable **Include prerelease** and search for **Foliwarp**. Both packages include native builds for Windows x64, macOS on Apple silicon and GNU/Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64. [Release notes](docs/preview-8.md)
 
-[NuGet preview.8](https://www.nuget.org/packages/Foliwarp/0.1.1-preview.8) includes native libraries for Windows x64, Apple silicon and glibc Linux x64 and ARM64. .NET Framework 4.8 requires Windows x64.
+## HTML to PDF against Chrome 159
 
-**Arabic text extraction.** Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. If your application depends on text order, test your fonts and readers before upgrading. For Poppler, run `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. Across 38 Noto Sans Arabic samples, the word records, PDFium and Apple PDFKit recovered all 38 source strings. Plain Poppler 26.02 and 26.12 recovered none. Selection may cover an entire line.
+| Input | Pages | Foliwarp median / p95 | Chrome median / p95 |
+| --- | ---: | ---: | ---: |
+| [Paper & Co. invoice](benchmarks/print/invoice.html) | 1 | 0.128 / 0.186 ms | 28.73 / 33.74 ms |
+| 4,301 orders | 101 | 2.77 / 3.34 ms | 233.13 / 254.52 ms |
+| 10,000 orders | 233 | 6.08 / 8.79 ms | 620.99 / 685.30 ms |
+
+These are warm, sequential calls on an Apple M5 running Node.js 24.19.0. Each call sends the same HTML to a reused Foliwarp renderer or an open headless Chrome 159.0.8154.113 tab and ends when the PDF is in memory. The invoice has two items. Both order tables use four fixed-layout columns. Other templates, fonts and machines can give different results.
+
+[Reproduce the benchmark](benchmarks/print/README.md) · [First render, CPU, memory and PDF size](benchmarks/print/README.md#first-pdf-and-resource-use) · [Raw timings](benchmarks/print/results/measurements.jsonl) · [Pixel counts](benchmarks/print/results/pixels.csv)
+
+## Reuse a renderer
+
+**Load fonts once per process and font set.** A single renderer can serve concurrent requests. Close or dispose it at shutdown.
+
+```ts
+import { FoliwarpRenderer } from 'foliwarp'
+
+// At startup
+const renderer = new FoliwarpRenderer({ fonts: ['./Regular.ttf', './Bold.ttf'] })
+
+// For each request
+export function renderPdf(html: string) {
+  return renderer.renderAsync(html)
+}
+```
+
+[Node.js lifecycle and PNG examples](bindings/node/README.md) · [Go with cgo](bindings/README.md#go) · [Python](bindings/python/README.md)
+
+## C# and ASP.NET Core
 
 | C# API | Targets | Use it for |
 | --- | --- | --- |
@@ -35,12 +65,6 @@ npm install foliwarp@0.1.1-preview.8
 | `RenderToAsync` | .NET 8 and .NET 10 | Asynchronous ASP.NET Core delivery |
 | `RenderPageImages` | All three targets | One PNG per printed page |
 | `RenderImage` | All three targets | All pages stacked in one PNG |
-
-For preview.8, enable **Include prerelease** in Visual Studio or run the following command.
-
-```sh
-dotnet add package Foliwarp --version 0.1.1-preview.8
-```
 
 For an ASP.NET Core endpoint using an injected singleton, write to the response directly.
 
@@ -61,7 +85,7 @@ File.WriteAllBytes("document.png", renderer.RenderImage(html));
 
 See the [complete C# page image example](bindings/dotnet/README.md#page-images) and [Rust example](examples/page_images.rs). Use separate pages for long documents and keep preview DPI modest.
 
-See [ASP.NET Core setup and load testing](docs/aspnet-core.md), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs). The .NET bindings support Windows x64 and Apple silicon. Framework 4.8 requires Windows x64.
+See [ASP.NET Core setup and load testing](docs/aspnet-core.md), [classic ASP.NET on .NET Framework 4.8](bindings/dotnet/README.md#net-framework-48-with-classic-aspnet) and [batch jobs](bindings/dotnet/README.md#console-and-batch-jobs).
 
 Use `Render(html)` for standard print CSS. For templates that rely on Paged.js conventions, try [`RenderPagedJs(html)`](bindings/dotnet/README.md#paged-media) or pass `--paged-js` before the CLI command. Both paths run without JavaScript.
 
@@ -151,23 +175,15 @@ The [Rust API](src/lib.rs) exposes `render(html, assets)`, `AssetBundle` and `En
 
 ## What zero pixels means
 
-We printed seven [Napkin Canvas documents](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) with Chrome 159.0.8154.113 and Foliwarp on Apple silicon. The documents exercise tables, column breaks, grid and inline layout. All 91 pages had identical dimensions, and **zero pixels differed in 1,820 comparisons**.
+In a separate compatibility test, we printed seven [Napkin Canvas documents](https://github.com/rassul-red/napkin-canvas/tree/540dd75773fc2e11c77b47d7dc47c6c49dc617ca/pkg/layout/fixtures/pages) with Chrome 159.0.8154.113 and Foliwarp on Apple silicon. The documents exercise tables, column breaks, grid and inline layout. All 91 pages had identical dimensions, and **zero pixels differed in 1,820 comparisons**.
 
 We compared the two PDFs from each input at four resolutions using PDFium 152 in viewing and print-preview modes, PDFium 153 with default settings, Poppler and Apple Quartz. A change in any RGB channel counted. Each renderer compared the two PDFs independently. Other templates, fonts and viewers can produce different results.
 
-### Time to a PDF in memory
+[91-page test details and earlier .NET timings](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
 
-**2.80 ms median with a reused renderer** across seven documents of 4–20 pages. These are elapsed times on Apple silicon with macOS, .NET 10 and Foliwarp `0.1.1-preview.3`.
+### Arabic text extraction
 
-| What the timer includes | Samples | Median | p95 |
-| --- | ---: | ---: | ---: |
-| Render HTML with fonts already loaded | 5,040 | 2.80 ms | 14.52 ms |
-| Create a renderer, load four fonts and render | 2,520 | 4.49 ms | 14.94 ms |
-| Launch a new process, read HTML, load fonts and render | 210 | 39.64 ms | 52.03 ms |
-
-The first two tests ran inside a running process. All three ended when the PDF bytes were available. For server capacity planning, measure request latency and CPU time per completed request separately. Template generation, queueing and response delivery add work outside `Render(html)`.
-
-[ASP.NET Core streaming and integration pitfalls](docs/aspnet-core.md) · [Per-document results and methodology](docs/chrome-159.md) · [CLI, .NET and Go benchmarks](bindings/BENCHMARKS.md)
+Plain `pdftotext` can reverse Arabic letters or move numbers on mixed-direction lines. For Poppler, use `pdftotext -bbox-layout report.pdf report.xhtml` and read the word records. [Reader tests and limitations](docs/preview-8.md#arabic-in-pdf-readers) · [Poppler issue #1942](https://gitlab.freedesktop.org/poppler/poppler/-/work_items/1942)
 
 ## License and credits
 
